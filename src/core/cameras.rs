@@ -6,7 +6,7 @@ use anyhow::{anyhow, Context, Result};
 use ffmpeg::{codec, encoder, format, frame, media, picture, util, Dictionary, Rational};
 use ffmpeg_next as ffmpeg;
 use image::codecs::jpeg::JpegEncoder;
-use image::ColorType;
+use image::{ColorType, ImageDecoder, ImageReader, Limits};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -34,6 +34,10 @@ const MAX_LIVE_CAMERA_JOBS: usize = 2;
 const MAX_LOCAL_MEDIA_JOBS: usize = 2;
 const REMUX_KEYFRAME_WAIT_S: u64 = 10;
 const SNAPSHOT_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_SNAPSHOT_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SNAPSHOT_DIMENSION: u32 = 8192;
+const MAX_SNAPSHOT_PIXELS: u64 = 8192 * 4096;
+const MAX_SNAPSHOT_DECODE_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub struct CameraJobStats {
@@ -434,17 +438,53 @@ async fn fetch_snapshot_bytes(snapshot_url: &str, safe_url: &str) -> Result<Vec<
         return Err(anyhow!("Snapshot URL вернул статус {}", response.status()));
     }
 
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| {
-            SnapshotSourceError(anyhow!(
-                "Не удалось прочитать snapshot response {}: {}",
-                safe_url,
-                sanitize_camera_error_text(&error.to_string())
-            ))
-        })?
-        .to_vec();
+    read_snapshot_body(response, safe_url, MAX_SNAPSHOT_BODY_BYTES).await
+}
+
+async fn read_snapshot_body(
+    mut response: reqwest::Response,
+    safe_url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    let too_large = || {
+        SnapshotSourceError(anyhow!(
+            "Snapshot URL {} exceeded {} bytes",
+            safe_url,
+            max_bytes
+        ))
+    };
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        return Err(too_large().into());
+    }
+
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        SnapshotSourceError(anyhow!(
+            "Не удалось прочитать snapshot response {}: {}",
+            safe_url,
+            sanitize_camera_error_text(&error.to_string())
+        ))
+    })? {
+        let next_len = bytes
+            .len()
+            .checked_add(chunk.len())
+            .filter(|&len| len <= max_bytes)
+            .ok_or_else(too_large)?;
+        if next_len > bytes.capacity() {
+            let capacity = bytes
+                .capacity()
+                .saturating_mul(2)
+                .max(next_len)
+                .min(max_bytes);
+            bytes
+                .try_reserve_exact(capacity - bytes.len())
+                .context("Could not allocate snapshot buffer")?;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
     if bytes.is_empty() {
         return Err(SnapshotSourceError(anyhow!("Snapshot URL вернул пустой файл")).into());
     }
@@ -454,7 +494,26 @@ async fn fetch_snapshot_bytes(snapshot_url: &str, safe_url: &str) -> Result<Vec<
 
 fn validate_snapshot(bytes: Vec<u8>) -> Result<Vec<u8>> {
     check_native_cancelled()?;
-    let image = image::load_from_memory(&bytes);
+    let image = (|| -> Result<()> {
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(MAX_SNAPSHOT_DIMENSION);
+        limits.max_image_height = Some(MAX_SNAPSHOT_DIMENSION);
+        limits.max_alloc = Some(MAX_SNAPSHOT_DECODE_BYTES);
+        let mut reader = ImageReader::new(Cursor::new(&bytes)).with_guessed_format()?;
+        reader.limits(limits.clone());
+        let mut decoder = reader.into_decoder()?;
+        let (width, height) = decoder.dimensions();
+        anyhow::ensure!(
+            u64::from(width) * u64::from(height) <= MAX_SNAPSHOT_PIXELS,
+            "Snapshot exceeds {} pixels",
+            MAX_SNAPSHOT_PIXELS
+        );
+        // Account for the output itself even for decoders with best-effort allocation limits.
+        limits.reserve(decoder.total_bytes())?;
+        decoder.set_limits(limits)?;
+        image::DynamicImage::from_decoder(decoder)?;
+        Ok(())
+    })();
     check_native_cancelled()?;
     image
         .context("Snapshot URL returned an invalid image")
@@ -1863,6 +1922,77 @@ pub(crate) fn tmp_output_path(output_path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::ImageEncoder;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn snapshot_response(response: &'static [u8]) -> Result<reqwest::Response> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/snapshot", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            socket.read(&mut [0; 1024]).await?;
+            socket.write_all(response).await
+        });
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()?
+            .get(url)
+            .send()
+            .await?;
+        server.await??;
+        Ok(response)
+    }
+
+    #[tokio::test]
+    async fn snapshot_body_rejects_oversize_content_length_without_reading_body() -> Result<()> {
+        let response = snapshot_response(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n").await?;
+        let error = read_snapshot_body(response, "local", 8).await.unwrap_err();
+        assert!(is_snapshot_source_error(&error));
+        assert!(error.to_string().contains("exceeded 8 bytes"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn snapshot_body_caps_chunked_responses_at_exact_byte_limit() -> Result<()> {
+        let response = snapshot_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n12345\r\n3\r\n678\r\n0\r\n\r\n",
+        )
+        .await?;
+        assert_eq!(response.content_length(), None);
+        assert_eq!(read_snapshot_body(response, "local", 8).await?, b"12345678");
+
+        let response = snapshot_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n12345\r\n4\r\n6789\r\n0\r\n\r\n",
+        )
+        .await?;
+        let error = read_snapshot_body(response, "local", 8).await.unwrap_err();
+        assert!(is_snapshot_source_error(&error));
+        assert!(error.to_string().contains("exceeded 8 bytes"));
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_decode_checks_dimensions_before_decoding() -> Result<()> {
+        fn png(width: u32) -> Result<Vec<u8>> {
+            let mut output = Vec::new();
+            image::codecs::png::PngEncoder::new(&mut output).write_image(
+                &vec![0; width as usize],
+                width,
+                1,
+                image::ExtendedColorType::L8,
+            )?;
+            Ok(output)
+        }
+
+        assert!(validate_snapshot(png(MAX_SNAPSHOT_DIMENSION)?).is_ok());
+        let large = png(MAX_SNAPSHOT_DIMENSION + 1)?;
+        assert!(image::load_from_memory(&large).is_ok());
+        assert!(is_snapshot_source_error(
+            &validate_snapshot(large).unwrap_err()
+        ));
+        Ok(())
+    }
 
     #[test]
     fn frame_duration_uses_stream_time_base() {
