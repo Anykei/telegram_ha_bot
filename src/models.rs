@@ -40,7 +40,8 @@ impl UserSession {
 
 pub struct DialogueAdmission {
     pub(crate) generation: String,
-    pub(crate) form: Option<PublishedForm>,
+    pub(crate) form: Option<Arc<PublishedForm>>,
+    pub(crate) input_suspended: bool,
     form_transitions: Arc<AtomicUsize>,
 }
 
@@ -49,6 +50,7 @@ impl DialogueAdmission {
         Self {
             generation,
             form: None,
+            input_suspended: false,
             form_transitions: Arc::default(),
         }
     }

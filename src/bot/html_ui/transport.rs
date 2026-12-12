@@ -67,10 +67,24 @@ pub async fn call(bot: &Bot, method: &str, body: Value) -> Result<Value> {
                 return Err(RequestError::Api(error).into());
             }
         }
+        if result["ok"] == false && (400..500).contains(&code) && !status.is_server_error() {
+            return Err(TelegramRequestRejected(format!("Telegram {method}: {reason}")).into());
+        }
         anyhow::bail!("Telegram {method}: {reason}");
     }
     Ok(result["result"].clone())
 }
+
+#[derive(Debug)]
+pub(super) struct TelegramRequestRejected(String);
+
+impl std::fmt::Display for TelegramRequestRejected {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TelegramRequestRejected {}
 
 fn widget_edit_error(reason: &str) -> Option<ApiError> {
     let reason = reason.to_ascii_lowercase();

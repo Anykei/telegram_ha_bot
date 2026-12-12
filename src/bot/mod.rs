@@ -133,7 +133,11 @@ pub fn schema() -> UpdateHandler<anyhow::Error> {
                 }
                 _ => {}
             }
-            if config.form_transition_is_pending(user_id, &generation)
+            let input_suspended = config
+                .dialogue_generations
+                .get(&user_id)
+                .is_some_and(|entry| entry.generation == generation && entry.input_suspended);
+            if (input_suspended || config.form_transition_is_pending(user_id, &generation))
                 && matches!(&update.kind, UpdateKind::Message(msg)
                     if msg.text().is_some_and(|text| !text.trim_start().starts_with('/')))
             {

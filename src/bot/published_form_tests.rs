@@ -191,6 +191,183 @@ async fn wait_for_publication(config: &AppConfig) -> Result<()> {
 }
 
 #[tokio::test]
+async fn applied_help_cannot_leave_temperature_input_armed_when_context_save_fails() -> Result<()> {
+    let (config, storage, form) = temperature_menu().await?;
+    open_temperature_form(&config, &storage, 8501, form.clone()).await?;
+    let old_temperature = bedroom_temperature(&config).await?;
+    assert_eq!(old_temperature, Some(22.0));
+
+    sqlx::query(
+        "CREATE TRIGGER fail_help_save BEFORE UPDATE OF current_context ON users
+         BEGIN SELECT RAISE(ABORT, 'fixture: context save failed'); END",
+    )
+    .execute(&config.db)
+    .await?;
+    let (bot, help) = router::control_tests::mock_telegram_edits(vec![
+        temperature_card_reply(),
+        (200, json!({"ok":true,"result":true})),
+    ])
+    .await?;
+    assert!(dispatch(&config, &bot, &storage, text(8502, "/help")).await?);
+    let requests = tokio::time::timeout(Duration::from_secs(5), help).await???;
+    assert!(requests[0]["method"]
+        .as_str()
+        .unwrap()
+        .to_ascii_lowercase()
+        .contains("editmessage"));
+    assert_eq!(
+        config
+            .sessions
+            .get(&config.root_user)
+            .unwrap()
+            .current_context,
+        form.to_string(),
+        "the context must still be stale for this regression",
+    );
+    sqlx::query("DROP TRIGGER fail_help_save")
+        .execute(&config.db)
+        .await?;
+
+    let (bot, stale) =
+        router::control_tests::mock_telegram_edits(vec![temperature_card_reply()]).await?;
+    dispatch(&config, &bot, &storage, text(8503, "23")).await?;
+    wait_for_publication(&config).await?;
+    assert_eq!(
+        bedroom_temperature(&config).await?,
+        old_temperature,
+        "an input from the hidden form must not reach HA",
+    );
+    assert!(!config.published_form_is_current(config.root_user));
+    stale.abort();
+    config.climate_controls.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_replacement_keeps_the_form_and_uncertain_replacement_suspends_it() -> Result<()> {
+    for unknown in [false, true] {
+        let (config, storage, form) = temperature_menu().await?;
+        open_temperature_form(&config, &storage, 8511, form.clone()).await?;
+        assert_eq!(bedroom_temperature(&config).await?, Some(22.0));
+        let bad = (
+            400,
+            json!({"ok":false,"error_code":400,"description":"Bad Request: can't parse entities"}),
+        );
+        let edit = if unknown {
+            // A response was received, but it does not identify the edited message.
+            (200, json!({"ok":true,"result":true}))
+        } else {
+            bad.clone()
+        };
+        let (bot, help) = router::control_tests::mock_telegram_edits(vec![edit, bad]).await?;
+        assert!(dispatch(&config, &bot, &storage, text(8512, "/help"))
+            .await
+            .is_err());
+        let requests = tokio::time::timeout(Duration::from_secs(5), help).await???;
+        assert!(requests[0]["method"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("editmessage"));
+        assert!(requests[1]["method"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("sendphoto"));
+        assert_eq!(config.published_form_is_current(config.root_user), !unknown);
+
+        if unknown {
+            let (bot, server) = router::control_tests::mock_telegram_edits(vec![]).await?;
+            assert!(!dispatch(&config, &bot, &storage, text(8513, "23")).await?);
+            assert!(!dispatch(&config, &bot, &storage, text(8514, "переключи Торшер")).await?);
+            assert_eq!(bedroom_temperature(&config).await?, Some(22.0));
+            assert_eq!(
+                config
+                    .ha_client
+                    .fetch_states_by_ids(&["light.floor_lamp".into()])
+                    .await?[0]
+                    .state,
+                "off"
+            );
+            server.await??;
+            open_temperature_form(&config, &storage, 8515, form).await?;
+        }
+
+        let (bot, server) =
+            router::control_tests::mock_telegram_edits(vec![temperature_card_reply()]).await?;
+        assert!(dispatch(&config, &bot, &storage, text(8516, "23")).await?);
+        tokio::time::timeout(Duration::from_secs(5), server).await???;
+        wait_for_publication(&config).await?;
+        assert_eq!(bedroom_temperature(&config).await?, Some(23.0));
+        config.climate_controls.shutdown().await?;
+    }
+    Ok(())
+}
+
+async fn temperature_menu() -> Result<(Arc<AppConfig>, Arc<InMemStorage<State>>, Payload)> {
+    use crate::bot::router::ControlPayload;
+
+    let mut config = crate::test_support::config().await;
+    let (events, _) = tokio::sync::mpsc::channel(16);
+    let ha = Arc::new(crate::ha::mock::MockHa::open(config.db.clone(), events).await?);
+    ha.seed_inventory().await?;
+    Arc::get_mut(&mut config).unwrap().ha_client = ha;
+    let user = config.root_user;
+    db::add_user(user, &config.db).await?;
+    let (room, device): (i64, i64) =
+        sqlx::query_as("SELECT room_id, id FROM devices WHERE entity_id='climate.bedroom'")
+            .fetch_one(&config.db)
+            .await?;
+    crate::core::update_user_state_with_mode(
+        &config,
+        user,
+        7,
+        &Payload::Control(ControlPayload::DeviceControl { room, device }).to_string(),
+        UiMessageMode::Photo,
+    )
+    .await;
+    Ok((
+        config,
+        InMemStorage::new(),
+        Payload::TemperatureInput { room, device },
+    ))
+}
+
+fn temperature_card_reply() -> (u16, Value) {
+    (
+        200,
+        json!({"ok":true,"result":{"message_id":7,"date":1,
+           "chat":{"id":1,"type":"private"},"text":"OK"}}),
+    )
+}
+
+async fn open_temperature_form(
+    config: &Arc<AppConfig>,
+    storage: &Arc<InMemStorage<State>>,
+    update: u32,
+    form: Payload,
+) -> Result<()> {
+    let replies = vec![
+        (200, json!({"ok":true,"result":true})),
+        temperature_card_reply(),
+    ];
+    let (bot, server) = router::control_tests::mock_telegram_edits(replies).await?;
+    assert!(dispatch(config, &bot, storage, callback(update, form)).await?);
+    tokio::time::timeout(Duration::from_secs(5), server).await???;
+    wait_for_publication(config).await?;
+    assert!(config.published_form_is_current(config.root_user));
+    Ok(())
+}
+
+async fn bedroom_temperature(config: &AppConfig) -> Result<Option<f32>> {
+    let states = config
+        .ha_client
+        .fetch_states_by_ids(&["climate.bedroom".into()])
+        .await?;
+    Ok(states[0].attributes.temperature)
+}
+
+#[tokio::test]
 async fn text_cannot_execute_during_a_form_transition() -> Result<()> {
     use super::telegram_message_tests;
 

@@ -20,7 +20,7 @@ use anyhow::{Context, Result};
 use dashmap::DashMap;
 pub(super) use presentation::supported;
 use presentation::{Page, Prepared};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     sync::{
@@ -380,12 +380,27 @@ pub(super) async fn deliver(
         }
     };
     let id = if let Some(message) = message {
-        transport::call(
+        let result = deliver_view_request(
             bot,
+            config,
+            user,
+            &generation,
+            Some(message),
             "editMessageWidgetData",
             json!({"chat_id":chat.0,"message_id":message.0,"chat_data":data}),
         )
-        .await?;
+        .await;
+        if !matches!(
+            result
+                .as_ref()
+                .err()
+                .and_then(|error| error.downcast_ref::<teloxide::RequestError>()),
+            Some(teloxide::RequestError::Api(
+                teloxide::ApiError::MessageNotModified
+            )),
+        ) {
+            result?;
+        }
         message
     } else {
         let html = renderer(view);
@@ -400,7 +415,9 @@ pub(super) async fn deliver(
                 "Тестовый дом · Устройства виртуальные"
             });
         }
-        let sent = transport::call(bot, "sendWidget", request).await?;
+        let sent =
+            deliver_view_request(bot, config, user, &generation, None, "sendWidget", request)
+                .await?;
         MessageId(
             sent["message_id"]
                 .as_i64()
@@ -454,6 +471,29 @@ pub(super) async fn deliver(
         },
     );
     Ok(DeliveryResult::Delivered(id))
+}
+
+async fn deliver_view_request(
+    bot: &Bot,
+    config: &AppConfig,
+    user: u64,
+    generation: &str,
+    message: Option<MessageId>,
+    method: &str,
+    body: Value,
+) -> Result<Value> {
+    let form = handlers::FormDelivery::capture(config, user, generation, message);
+    let result = transport::call(bot, method, body).await;
+    let may_have_changed = result.as_ref().err().is_none_or(|error| {
+        !error.is::<transport::TelegramRequestRejected>()
+            && error
+                .downcast_ref::<teloxide::RequestError>()
+                .is_none_or(handlers::telegram_may_have_changed_view)
+    });
+    if may_have_changed {
+        form.invalidate().await;
+    }
+    result
 }
 
 /// Resolve a server-issued key only after the normal admission middleware.

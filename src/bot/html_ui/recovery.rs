@@ -53,13 +53,6 @@ pub(super) async fn home(bot: &Bot, query: &CallbackQuery, config: &Arc<AppConfi
     // A data edit cannot revive a closed JS runtime or change graph/range HTML.
     // Publish the replacement first; a failed delivery leaves the old anchor intact.
     let result = async {
-        let dialogue = config
-            .active_dialogues
-            .get(&user)
-            .map(|entry| entry.clone());
-        if let Some(dialogue) = dialogue {
-            handlers::close_input_form(config, user, &dialogue).await?;
-        }
         if !handlers::send_new_view_inner(
             bot,
             message.chat().id,

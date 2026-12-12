@@ -177,13 +177,18 @@ pub async fn handle_command(
         }
         Command::Start => {
             db::command_choices::cancel_all(user_id, &config.db).await?;
-            let message = config
-                .sessions
-                .get(&user_id)
-                .map(|s| MessageId(s.last_menu_id));
-            if let Some(message) = message {
-                if bot.delete_message(chat_id, message).await.is_ok() {
-                    close_input_form(&config, user_id, &dialogue).await?;
+            {
+                let ui_lock = config.ui_lock_for(user_id);
+                let _guard = ui_lock.lock().await;
+                let generation = db::admission_generation(user_id, &config.db).await?;
+                let message = config
+                    .sessions
+                    .get(&user_id)
+                    .map(|s| MessageId(s.last_menu_id));
+                if let (Some(generation), Some(message)) = (generation, message) {
+                    let form = FormDelivery::capture(&config, user_id, &generation, Some(message));
+                    let deleted = bot.delete_message(chat_id, message).await;
+                    form.observe(&deleted).await;
                 }
             }
 
@@ -2766,6 +2771,108 @@ pub(super) async fn close_input_form(
     Ok(())
 }
 
+/// A Telegram request can change a screen even when its response is lost.
+/// Remember the exact form that was current before sending the request.
+pub(super) struct FormDelivery<'a> {
+    config: &'a AppConfig,
+    user: u64,
+    generation: &'a str,
+    original: Option<Arc<PublishedForm>>,
+}
+
+impl<'a> FormDelivery<'a> {
+    pub(super) fn capture(
+        config: &'a AppConfig,
+        user: u64,
+        generation: &'a str,
+        message: Option<MessageId>,
+    ) -> Self {
+        let original = config
+            .dialogue_generations
+            .get(&user)
+            .filter(|admission| admission.generation == generation)
+            .and_then(|admission| admission.form.clone())
+            .filter(|form| {
+                message.is_none_or(|message| form.message == message.0)
+                    && is_current_session(config, user, MessageId(form.message), &form.context)
+            });
+        Self {
+            config,
+            user,
+            generation,
+            original,
+        }
+    }
+
+    async fn observe<T>(self, outcome: &Result<T, RequestError>) {
+        if outcome
+            .as_ref()
+            .err()
+            .is_none_or(telegram_may_have_changed_view)
+        {
+            self.invalidate().await;
+        }
+    }
+
+    pub(super) async fn invalidate(self) {
+        let Some(original) = self.original else {
+            return;
+        };
+        let _lifecycle = self.config.admission_lifecycle.lock().await;
+        {
+            let Some(mut admission) = self.config.dialogue_generations.get_mut(&self.user) else {
+                return;
+            };
+            if admission.generation != self.generation
+                || !admission
+                    .form
+                    .as_ref()
+                    .is_some_and(|form| Arc::ptr_eq(form, &original))
+            {
+                return;
+            }
+            admission.form = None;
+            admission.input_suspended = true;
+        }
+        let dialogue = self
+            .config
+            .active_dialogues
+            .get(&self.user)
+            .map(|entry| entry.clone());
+        if let Some(dialogue) = dialogue {
+            if let Err(error) = dialogue.exit().await {
+                log::warn!(
+                    "Could not close the previous input for user {}: {error}",
+                    self.user
+                );
+            }
+        }
+    }
+}
+
+pub(super) fn telegram_may_have_changed_view(error: &RequestError) -> bool {
+    use teloxide::ApiError;
+    match error {
+        RequestError::Api(
+            ApiError::MessageNotModified
+            | ApiError::MessageToEditNotFound
+            | ApiError::MessageToDeleteNotFound
+            | ApiError::MessageIdInvalid,
+        ) => true,
+        // Teloxide discards the response's error code. An unknown error
+        // description does not prove a rejection unless it identifies one.
+        RequestError::Api(ApiError::Unknown(description)) => {
+            !["Bad Request:", "Forbidden:", "Too Many Requests:"]
+                .iter()
+                .any(|prefix| description.starts_with(prefix))
+        }
+        RequestError::Api(_) | RequestError::RetryAfter(_) | RequestError::MigrateToChatId(_) => {
+            false
+        }
+        RequestError::Network(_) | RequestError::InvalidJson { .. } | RequestError::Io(_) => true,
+    }
+}
+
 /// Called only after Telegram confirms delivery and the session is committed.
 /// The delivery holds ui_lock through publication of the corresponding input.
 async fn publish_form(
@@ -2788,7 +2895,7 @@ async fn publish_form(
         && !config
             .dialogue_generations
             .get(&user_id)
-            .is_some_and(|entry| entry.form.is_some())
+            .is_some_and(|entry| entry.form.is_some() || entry.input_suspended)
     {
         return Ok(());
     }
@@ -2811,12 +2918,19 @@ async fn publish_form(
         if admission.generation != generation {
             *admission = DialogueAdmission::new(generation.to_owned());
         }
-        admission.form = Some(PublishedForm {
+        admission.form = Some(Arc::new(PublishedForm {
             message: message_id.0,
             context: context.to_owned(),
-        });
-    } else if config.clear_form_binding(user_id) && dialogue.get().await?.is_some() {
-        dialogue.exit().await?;
+        }));
+        admission.input_suspended = false;
+    } else {
+        if dialogue.get().await?.is_some() {
+            dialogue.exit().await?;
+        }
+        if let Some(mut admission) = config.dialogue_generations.get_mut(&user_id) {
+            admission.form = None;
+            admission.input_suspended = false;
+        }
     }
     Ok(())
 }
@@ -3056,7 +3170,7 @@ pub(crate) async fn update_view_cancellable(
 }
 
 fn is_current_session(
-    config: &Arc<AppConfig>,
+    config: &AppConfig,
     user_id: u64,
     message_id: MessageId,
     context: &str,
@@ -3169,10 +3283,12 @@ async fn edit_existing_view(
             config.sessions.get(&user_id).map(|session| session.ui_message_mode)
         );
         let text = view.get_plain_text();
+        let form = FormDelivery::capture(config, user_id, &generation, Some(message_id));
         let res = bot
             .edit_message_text(chat_id, message_id, text)
             .reply_markup(kb)
             .await;
+        form.observe(&res).await;
 
         return match res {
             Ok(_) => Ok(EditViewResult::Updated(UiMessageMode::Text)),
@@ -3203,10 +3319,12 @@ async fn edit_existing_view(
             .parse_mode(ParseMode::MarkdownV2),
     );
 
+    let form = FormDelivery::capture(config, user_id, &generation, Some(message_id));
     let res = bot
         .edit_message_media(chat_id, message_id, media)
         .reply_markup(kb)
         .await;
+    form.observe(&res).await;
 
     match res {
         Ok(_) => Ok(EditViewResult::Updated(UiMessageMode::Photo)),
@@ -3652,12 +3770,14 @@ async fn send_new_view_with_mode(
         {
             return Ok(false);
         }
+        let form = FormDelivery::capture(&config, user_id, &generation, None);
         let sent = bot
             .send_message(chat_id, view.get_plain_text())
             .reply_markup(view.kb)
-            .await?;
+            .await;
+        form.observe(&sent).await;
 
-        (sent.id, UiMessageMode::Text)
+        (sent?.id, UiMessageMode::Text)
     } else {
         let image = resolve_view_image(&mut view, user_id, &config).await;
         if view_admission(&view, &config, user_id, chat_id)
@@ -3667,13 +3787,15 @@ async fn send_new_view_with_mode(
         {
             return Ok(false);
         }
+        let form = FormDelivery::capture(&config, user_id, &generation, None);
         let sent = bot
             .send_photo(chat_id, InputFile::memory(image))
             .caption(&text)
             .parse_mode(ParseMode::MarkdownV2)
             .reply_markup(view.kb)
-            .await?;
-        (sent.id, UiMessageMode::Photo)
+            .await;
+        form.observe(&sent).await;
+        (sent?.id, UiMessageMode::Photo)
     };
 
     if cancellation.is_some_and(|token| token.is_cancelled())
