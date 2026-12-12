@@ -3970,6 +3970,31 @@ pub async fn render_ui_background(ctx: RenderContext) -> Result<View> {
         )],
     ];
 
+    if let Some(camera) = cameras
+        .iter()
+        .find(|camera| Some(camera.id) == selected && camera.snapshot_url.is_some())
+    {
+        let fallback = crate::db::settings::get_i64(
+            crate::db::settings::UI_BACKGROUND_RTSP_FALLBACK_CAMERA_ID,
+            &ctx.config.db,
+        )
+        .await?;
+        let enabled = fallback == Some(camera.id);
+        let label = if enabled {
+            "admin.ui_background.rtsp_off"
+        } else {
+            "admin.ui_background.rtsp_on"
+        };
+        rows.push(vec![InlineKeyboardButton::callback(
+            t(ctx.lang, label),
+            Payload::Admin(AdminPayload::SetUiBackgroundRtspFallback {
+                camera: camera.id,
+                enabled: !enabled,
+            })
+            .to_string(),
+        )]);
+    }
+
     for camera in cameras {
         let marker = if Some(camera.id) == selected {
             "✅"

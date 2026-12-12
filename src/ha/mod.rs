@@ -9,7 +9,7 @@ mod templates;
 
 pub use client::{HAClient, HomeAssistantClient};
 
-pub use event_listener::spawn_event_listener;
+pub(crate) use event_listener::{spawn_event_listener, CurrentStates};
 
 pub use models::{NotifyEvent, Room};
 

@@ -178,6 +178,7 @@ async fn setup() -> anyhow::Result<(Arc<AppConfig>, Arc<FakeHa>)> {
         html_ui: Default::default(),
         db,
         ha_client: ha.clone(),
+        ha_current_states: None,
         ha_url: "http://unused.invalid".into(),
         ha_token: "unused".into(),
         root_user: 1,
@@ -217,7 +218,7 @@ async fn setup() -> anyhow::Result<(Arc<AppConfig>, Arc<FakeHa>)> {
         recording_sends_in_progress: DashMap::new(),
         name_aliases: DashMap::new(),
         state_aliases: DashMap::new(),
-        ui_background_cache: tokio::sync::Mutex::new(None),
+        ui_background_cache: Default::default(),
         camera_snapshot_cache: tokio::sync::Mutex::new(Default::default()),
         camera_pre_roll_registry: Arc::new(
             crate::core::camera_pre_roll::CameraPreRollRegistry::new(),
@@ -2205,12 +2206,54 @@ async fn archive_pages_keep_filter_on_back_and_refresh_without_revealing_denied_
 }
 
 #[tokio::test]
+async fn background_rtsp_requires_opt_in_for_the_selected_camera() -> anyhow::Result<()> {
+    let (config, _) = setup().await?;
+    let camera = camera_for_ui_tests(&config).await?;
+    sqlx::query("UPDATE cameras SET snapshot_url = 'http://unused.invalid/photo' WHERE id = ?")
+        .bind(camera)
+        .execute(&config.db)
+        .await?;
+    let root = config.root_user;
+    let key = db::settings::UI_BACKGROUND_RTSP_FALLBACK_CAMERA_ID;
+    let enable = Payload::Admin(AdminPayload::SetUiBackgroundRtspFallback {
+        camera,
+        enabled: true,
+    });
+    router(enable.clone(), root, config.clone()).await?;
+    assert_eq!(db::settings::get_i64(key, &config.db).await?, None);
+
+    let selected = router(
+        Payload::Admin(AdminPayload::SetUiBackgroundCamera {
+            camera: Some(camera),
+        }),
+        root,
+        config.clone(),
+    )
+    .await?;
+    assert!(callbacks(&selected).contains(&enable));
+    assert_eq!(db::settings::get_i64(key, &config.db).await?, None);
+    router(enable.clone(), 42, config.clone()).await?;
+    assert_eq!(db::settings::get_i64(key, &config.db).await?, None);
+
+    let enabled = router(enable, root, config.clone()).await?;
+    let disable = Payload::Admin(AdminPayload::SetUiBackgroundRtspFallback {
+        camera,
+        enabled: false,
+    });
+    assert!(callbacks(&enabled).contains(&disable));
+    assert_eq!(db::settings::get_i64(key, &config.db).await?, Some(camera));
+    router(disable, root, config.clone()).await?;
+    assert_eq!(db::settings::get_i64(key, &config.db).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
 async fn background_graph_snapshot_and_long_text_switch_back_to_camera_background(
 ) -> anyhow::Result<()> {
     let (config, ha) = setup().await?;
     let camera = camera_for_ui_tests(&config).await?;
     db::settings::set_i64(db::settings::UI_BACKGROUND_CAMERA_ID, camera, &config.db).await?;
-    *config.ui_background_cache.lock().await = Some(crate::models::UiBackgroundCache {
+    config.ui_background_cache.lock().await.cache = Some(crate::models::UiBackgroundCache {
         camera_id: camera,
         captured_at: Some(Utc::now()),
         failed_at: None,

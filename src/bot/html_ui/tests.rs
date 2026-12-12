@@ -608,6 +608,50 @@ async fn opaque_keys_are_bound_to_current_message_and_claimed_once() -> Result<(
 }
 
 #[tokio::test]
+async fn passive_html_home_keeps_its_revision_until_data_or_claim_changes() -> Result<()> {
+    let (config, _) = config().await?;
+    let fake = FakeTelegram::new().await?;
+    let original = publish(&fake, &config, Payload::Home).await?;
+    let message = MessageId(original.message);
+    let context = Payload::Home.to_string();
+    fake.clear();
+
+    handlers::refresh_current_view(&fake.bot, &config, 1, ChatId(1), message, &context).await?;
+    assert!(fake.calls().is_empty());
+    assert_eq!(
+        config.html_ui.sessions.get(&1).unwrap().pages[0].rev,
+        original.pages[0].rev
+    );
+
+    db::subscriptions::toggle_subscription(1, "light.living", &config.db).await?;
+    db::device_event_log::EventLogger::record_event(
+        "light.living",
+        "on",
+        chrono::Utc::now(),
+        &config.db,
+    )
+    .await?;
+    handlers::refresh_current_view(&fake.bot, &config, 1, ChatId(1), message, &context).await?;
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "editMessageWidgetData");
+    let changed_revision = config.html_ui.sessions.get(&1).unwrap().pages[0]
+        .rev
+        .clone();
+    assert_ne!(changed_revision, original.pages[0].rev);
+
+    // A reply to an accepted button must release the old revision's claim.
+    config.html_ui.sessions.get_mut(&1).unwrap().claimed = true;
+    fake.clear();
+    handlers::refresh_current_view(&fake.bot, &config, 1, ChatId(1), message, &context).await?;
+    assert_eq!(fake.calls().len(), 1);
+    let session = config.html_ui.sessions.get(&1).unwrap();
+    assert!(!session.claimed);
+    assert_ne!(session.pages[0].rev, changed_revision);
+    Ok(())
+}
+
+#[tokio::test]
 async fn background_refresh_resynchronizes_old_buttons_without_denial_or_execution() -> Result<()> {
     let (config, ha) = config().await?;
     let fake = FakeTelegram::new().await?;
@@ -621,7 +665,7 @@ async fn background_refresh_resynchronizes_old_buttons_without_denial_or_executi
         ChatId(1),
         Some(MessageId(old.message)),
         &view,
-        None,
+        DeliveryContext::Direct(None),
     )
     .await?;
     let latest = config.html_ui.sessions.get(&1).unwrap().clone();

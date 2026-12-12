@@ -587,6 +587,7 @@ mod tests {
         let (recording_tx, _recording_rx) =
             tokio::sync::mpsc::channel::<crate::core::camera_recording::RecordingJob>(1);
         let config = Arc::new(crate::models::AppConfig {
+            ha_current_states: None,
             html_ui: Default::default(),
             ha_client,
             ha_url: "http://ha.local".to_string(),
@@ -629,7 +630,7 @@ mod tests {
             recording_sends_in_progress: DashMap::new(),
             name_aliases: DashMap::new(),
             state_aliases: DashMap::<String, HashMap<String, String>>::new(),
-            ui_background_cache: tokio::sync::Mutex::new(None),
+            ui_background_cache: Default::default(),
             camera_snapshot_cache: tokio::sync::Mutex::new(HashMap::new()),
             camera_pre_roll_registry: Arc::new(
                 crate::core::camera_pre_roll::CameraPreRollRegistry::new(),

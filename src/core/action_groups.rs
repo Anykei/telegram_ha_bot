@@ -875,6 +875,7 @@ mod tests {
         Arc::new(AppConfig {
             html_ui: Default::default(),
             ha_client: Arc::new(FakeHaClient { calls }),
+            ha_current_states: None,
             ha_url: "http://ha".to_string(),
             ha_token: "token".to_string(),
             db,
@@ -915,7 +916,7 @@ mod tests {
             recording_sends_in_progress: DashMap::new(),
             name_aliases: DashMap::new(),
             state_aliases: DashMap::new(),
-            ui_background_cache: tokio::sync::Mutex::new(None),
+            ui_background_cache: Default::default(),
             camera_snapshot_cache: tokio::sync::Mutex::new(HashMap::new()),
             camera_pre_roll_registry: Arc::new(
                 crate::core::camera_pre_roll::CameraPreRollRegistry::new(),

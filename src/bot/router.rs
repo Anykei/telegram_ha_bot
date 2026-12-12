@@ -1061,6 +1061,10 @@ pub enum AdminPayload {
         camera: i64,
         enabled: bool,
     },
+    SetUiBackgroundRtspFallback {
+        camera: i64,
+        enabled: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
@@ -1179,6 +1183,7 @@ fn legacy_admin_mutation(payload: &AdminPayload) -> bool {
             | AdminPayload::CycleRecordingStorageQuota { .. }
             | AdminPayload::SetUiBackgroundCamera { .. }
             | AdminPayload::CycleUiBackgroundInterval
+            | AdminPayload::SetUiBackgroundRtspFallback { .. }
             | AdminPayload::CycleUserRole { .. }
             | AdminPayload::CycleUserLanguage { .. }
             | AdminPayload::ResetUserAccess { .. }
@@ -4571,6 +4576,19 @@ async fn router_admin_inner(mut ctx: RenderContext, payload: AdminPayload) -> an
             ));
             Ok(view)
         }
+        AdminPayload::SetUiBackgroundRtspFallback { camera, enabled } => {
+            let selected = crate::core::ui_background::selected_camera_id(&ctx.config).await;
+            if selected == Some(camera) {
+                let key = db::settings::UI_BACKGROUND_RTSP_FALLBACK_CAMERA_ID;
+                if enabled {
+                    db::settings::set_i64(key, camera, &ctx.config.db).await?;
+                } else {
+                    db::settings::delete(key, &ctx.config.db).await?;
+                }
+                crate::core::ui_background::clear(&ctx.config).await;
+            }
+            super::screens::admin::list_actions::render_ui_background(ctx).await
+        }
         AdminPayload::UserProfile { id } => {
             Ok(super::screens::admin::list_actions::render_user_profile(ctx, id).await?)
         }
@@ -5688,6 +5706,10 @@ mod tests {
             AdminPayload::SetUiBackgroundCamera { camera: None },
             AdminPayload::SetUiBackgroundCamera { camera: Some(2) },
             AdminPayload::CycleUiBackgroundInterval,
+            AdminPayload::SetUiBackgroundRtspFallback {
+                camera: 2,
+                enabled: true,
+            },
             AdminPayload::UserProfile { id: 9 },
             AdminPayload::CycleUserRole { id: 9 },
             AdminPayload::CycleUserLanguage { id: 9 },
@@ -6211,6 +6233,9 @@ mod tests {
             AdminPayload::UiBackground => "AdminPayload::UiBackground",
             AdminPayload::SetUiBackgroundCamera { .. } => "AdminPayload::SetUiBackgroundCamera",
             AdminPayload::CycleUiBackgroundInterval => "AdminPayload::CycleUiBackgroundInterval",
+            AdminPayload::SetUiBackgroundRtspFallback { .. } => {
+                "AdminPayload::SetUiBackgroundRtspFallback"
+            }
             AdminPayload::UserProfile { .. } => "AdminPayload::UserProfile",
             AdminPayload::CycleUserRole { .. } => "AdminPayload::CycleUserRole",
             AdminPayload::CycleUserLanguage { .. } => "AdminPayload::CycleUserLanguage",
@@ -6490,6 +6515,7 @@ mod tests {
         let app_config = Arc::new(AppConfig {
             html_ui: Default::default(),
             ha_client: ha_client.clone(),
+            ha_current_states: None,
             ha_url: paths.ha_url.clone(),
             ha_token: paths.ha_token.clone(),
             db: db_pool,
@@ -6537,7 +6563,7 @@ mod tests {
             name_aliases: DashMap::new(),
 
             state_aliases: DashMap::new(),
-            ui_background_cache: tokio::sync::Mutex::new(None),
+            ui_background_cache: Default::default(),
             camera_snapshot_cache: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             camera_pre_roll_registry: Arc::new(
                 crate::core::camera_pre_roll::CameraPreRollRegistry::new(),

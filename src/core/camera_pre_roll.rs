@@ -178,6 +178,7 @@ enum PreRollOutput {
     Interactive {
         path: PathBuf,
         owner: Option<crate::core::cameras::TemporaryMedia>,
+        deadline: Option<Instant>,
     },
     Archive(PathBuf),
 }
@@ -338,6 +339,28 @@ impl CameraPreRollRegistry {
             PreRollOutput::Interactive {
                 path: output_path,
                 owner,
+                deadline: None,
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn write_background_preview(
+        &self,
+        camera_id: i64,
+        now: DateTime<Utc>,
+        owner: crate::core::cameras::TemporaryMedia,
+        deadline: Instant,
+    ) -> Result<PreRollWriteResult> {
+        self.write_selected_to_file(
+            camera_id,
+            3,
+            now,
+            now,
+            PreRollOutput::Interactive {
+                path: owner.path(),
+                owner: Some(owner),
+                deadline: Some(deadline),
             },
         )
         .await
@@ -369,9 +392,13 @@ impl CameraPreRollRegistry {
         end_at: DateTime<Utc>,
         output: PreRollOutput,
     ) -> Result<PreRollWriteResult> {
-        let (output_path, owner, archive) = match output {
-            PreRollOutput::Interactive { path, owner } => (path, owner, false),
-            PreRollOutput::Archive(path) => (path, None, true),
+        let (output_path, owner, archive, deadline) = match output {
+            PreRollOutput::Interactive {
+                path,
+                owner,
+                deadline,
+            } => (path, owner, false, deadline),
+            PreRollOutput::Archive(path) => (path, None, true, None),
         };
         #[cfg(test)]
         if archive {
@@ -404,6 +431,8 @@ impl CameraPreRollRegistry {
             // Dedicated mux capacity waits without expiring at the interactive
             // 2s threshold, and cannot compete with the main camera capture.
             crate::core::cameras::run_archive_pre_roll_job(write_job).await
+        } else if let Some(deadline) = deadline {
+            crate::core::cameras::run_local_media_job_until(deadline, write_job).await
         } else {
             crate::core::cameras::run_local_media_job(write_job).await
         }

@@ -322,6 +322,21 @@ pub(crate) fn is_capacity_error(error: &anyhow::Error) -> bool {
     error.downcast_ref::<CameraCapacityBusy>().is_some()
 }
 
+#[derive(Debug)]
+struct SnapshotSourceError(anyhow::Error);
+
+impl std::fmt::Display for SnapshotSourceError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, formatter)
+    }
+}
+
+impl std::error::Error for SnapshotSourceError {}
+
+pub(super) fn is_snapshot_source_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<SnapshotSourceError>().is_some()
+}
+
 pub async fn capture_snapshot(camera: &Camera) -> Result<Vec<u8>> {
     if let Some(snapshot_url) = camera.snapshot_url.as_deref() {
         let _permit = tokio::time::timeout(
@@ -342,12 +357,54 @@ pub async fn capture_snapshot(camera: &Camera) -> Result<Vec<u8>> {
     .await
 }
 
+pub(super) async fn capture_preview_stream(camera: &Camera, deadline: Instant) -> Result<Vec<u8>> {
+    let camera = camera.clone();
+    run_isolated_job_with_deadline(
+        CameraJobPool::LiveCamera,
+        Duration::from_secs(20),
+        Some(deadline),
+        move || capture_snapshot_blocking(&camera),
+    )
+    .await
+}
+
+pub(super) async fn capture_preview_http(snapshot_url: &str, deadline: Instant) -> Result<Vec<u8>> {
+    let _permit = tokio::time::timeout(
+        bounded_wait(Some(deadline), Duration::from_secs(2))?,
+        CameraJobPool::LiveCamera.semaphore().acquire_owned(),
+    )
+    .await
+    .map_err(|_| anyhow!(CameraCapacityBusy))??;
+    anyhow::ensure!(
+        !NATIVE_STOPPING.load(Ordering::Acquire),
+        "Native media is shutting down"
+    );
+    let safe_url = safe_stream_label(snapshot_url);
+    let wait = bounded_wait(Some(deadline), SNAPSHOT_HTTP_TIMEOUT)?;
+    let bytes = tokio::time::timeout(wait, fetch_snapshot_bytes(snapshot_url, &safe_url))
+        .await
+        .map_err(|_| {
+            if wait < SNAPSHOT_HTTP_TIMEOUT {
+                anyhow!("Истекло время обновления кадра.")
+            } else {
+                SnapshotSourceError(anyhow!(
+                    "Snapshot URL {} не ответил за {}с",
+                    safe_url,
+                    SNAPSHOT_HTTP_TIMEOUT.as_secs()
+                ))
+                .into()
+            }
+        })??;
+
+    run_local_media_job_until(deadline, move || validate_snapshot(bytes)).await
+}
+
 async fn fetch_snapshot(snapshot_url: &str) -> Result<Vec<u8>> {
     let safe_url = safe_stream_label(snapshot_url);
-    match tokio::time::timeout(
-        SNAPSHOT_HTTP_TIMEOUT,
-        fetch_snapshot_inner(snapshot_url, &safe_url),
-    )
+    match tokio::time::timeout(SNAPSHOT_HTTP_TIMEOUT, async {
+        let bytes = fetch_snapshot_bytes(snapshot_url, &safe_url).await?;
+        run_local_media_job(move || validate_snapshot(bytes)).await
+    })
     .await
     {
         Ok(result) => result,
@@ -359,13 +416,18 @@ async fn fetch_snapshot(snapshot_url: &str) -> Result<Vec<u8>> {
     }
 }
 
-async fn fetch_snapshot_inner(snapshot_url: &str, safe_url: &str) -> Result<Vec<u8>> {
+async fn fetch_snapshot_bytes(snapshot_url: &str, safe_url: &str) -> Result<Vec<u8>> {
     let response = reqwest::get(snapshot_url).await.map_err(|error| {
-        anyhow!(
+        let message = anyhow!(
             "Не удалось запросить snapshot URL {}: {}",
             safe_url,
             sanitize_camera_error_text(&error.to_string())
-        )
+        );
+        if error.is_connect() || error.is_timeout() {
+            SnapshotSourceError(message).into()
+        } else {
+            message
+        }
     })?;
 
     if !response.status().is_success() {
@@ -376,24 +438,28 @@ async fn fetch_snapshot_inner(snapshot_url: &str, safe_url: &str) -> Result<Vec<
         .bytes()
         .await
         .map_err(|error| {
-            anyhow!(
+            SnapshotSourceError(anyhow!(
                 "Не удалось прочитать snapshot response {}: {}",
                 safe_url,
                 sanitize_camera_error_text(&error.to_string())
-            )
+            ))
         })?
         .to_vec();
     if bytes.is_empty() {
-        return Err(anyhow!("Snapshot URL вернул пустой файл"));
+        return Err(SnapshotSourceError(anyhow!("Snapshot URL вернул пустой файл")).into());
     }
 
-    run_local_media_job(move || {
-        check_native_cancelled()?;
-        image::load_from_memory(&bytes).context("Snapshot URL returned an invalid image")?;
-        check_native_cancelled()?;
-        Ok(bytes)
-    })
-    .await
+    Ok(bytes)
+}
+
+fn validate_snapshot(bytes: Vec<u8>) -> Result<Vec<u8>> {
+    check_native_cancelled()?;
+    let image = image::load_from_memory(&bytes);
+    check_native_cancelled()?;
+    image
+        .context("Snapshot URL returned an invalid image")
+        .map_err(SnapshotSourceError)?;
+    Ok(bytes)
 }
 
 pub async fn capture_clip(camera: &Camera, seconds: u32) -> Result<Vec<u8>> {
@@ -545,6 +611,16 @@ pub(crate) async fn extract_owned_video_preview(owner: TemporaryMedia) -> Result
     .await
 }
 
+pub(super) async fn extract_background_preview(
+    owner: TemporaryMedia,
+    deadline: Instant,
+) -> Result<Vec<u8>> {
+    run_local_media_job_until(deadline, move || {
+        extract_video_preview_blocking(&owner.path())
+    })
+    .await
+}
+
 pub async fn extract_video_preview(input_path: PathBuf) -> Result<Vec<u8>> {
     run_isolated_job(
         CameraJobPool::LocalMedia,
@@ -583,7 +659,41 @@ pub(crate) async fn run_local_media_job<T: Send + 'static>(
     run_isolated_job(CameraJobPool::LocalMedia, Duration::from_secs(180), job).await
 }
 
+pub(super) async fn run_local_media_job_until<T: Send + 'static>(
+    deadline: Instant,
+    job: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    run_isolated_job_with_deadline(
+        CameraJobPool::LocalMedia,
+        Duration::from_secs(180),
+        Some(deadline),
+        job,
+    )
+    .await
+}
+
+fn bounded_wait(deadline: Option<Instant>, limit: Duration) -> Result<Duration> {
+    let remaining = deadline
+        .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or(limit);
+    anyhow::ensure!(!remaining.is_zero(), "Истекло время обновления кадра.");
+    Ok(remaining.min(limit))
+}
+
 async fn run_isolated_job<T, F>(pool: CameraJobPool, timeout: Duration, job: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    run_isolated_job_with_deadline(pool, timeout, None, job).await
+}
+
+async fn run_isolated_job_with_deadline<T, F>(
+    pool: CameraJobPool,
+    timeout: Duration,
+    deadline: Option<Instant>,
+    job: F,
+) -> Result<T>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T> + Send + 'static,
@@ -603,9 +713,12 @@ where
         )
         .await?
     } else {
-        tokio::time::timeout(Duration::from_secs(2), semaphore.acquire_owned())
-            .await
-            .map_err(|_| anyhow!(CameraCapacityBusy))??
+        tokio::time::timeout(
+            bounded_wait(deadline, Duration::from_secs(2))?,
+            semaphore.acquire_owned(),
+        )
+        .await
+        .map_err(|_| anyhow!(CameraCapacityBusy))??
     };
     anyhow::ensure!(
         !NATIVE_STOPPING.load(Ordering::Acquire),
@@ -621,7 +734,8 @@ where
             // The real native job owns capacity until all I/O and file handles finish.
             let _permit = permit;
             let _file_owner = file_owner;
-            let deadline = Instant::now() + timeout;
+            let job_deadline = Instant::now() + timeout;
+            let deadline = deadline.map_or(job_deadline, |deadline| deadline.min(job_deadline));
             let result = with_native_control(thread_cancel, Some(deadline), || {
                 check_native_cancelled()?;
                 let value = job()?;

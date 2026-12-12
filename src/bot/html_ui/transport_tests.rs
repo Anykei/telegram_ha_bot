@@ -238,3 +238,52 @@ async fn polling_continues_with_classic_updates_at_the_same_offset_after_widget_
         .is_some_and(|method| method.starts_with("POST /custom-bot-api/bot123:test/getUpdates "))));
     Ok(())
 }
+
+#[tokio::test]
+async fn polling_observes_flood_wait_without_advancing_the_offset() -> Result<()> {
+    let (bot, server) = crate::bot::router::control_tests::mock_telegram_edits(vec![
+        (
+            200,
+            json!({"ok":true,"result":[{"update_id":41,"message":message()}]}),
+        ),
+        (
+            429,
+            json!({"ok":false,"error_code":429,"description":"Too Many Requests",
+            "parameters":{"retry_after":3}}),
+        ),
+        (
+            200,
+            json!({"ok":true,"result":[{"update_id":42,"message":message()}]}),
+        ),
+    ])
+    .await?;
+    let mut listener = listener(bot, || panic!("Flood wait does not disable widgets"));
+    let updates = listener.as_stream();
+    futures_util::pin_mut!(updates);
+    assert_eq!(
+        updates.next().await.context("Missing first update")??.id.0,
+        41
+    );
+    let started = tokio::time::Instant::now();
+    let error = tokio::time::timeout(Duration::from_secs(8), updates.next())
+        .await?
+        .context("Missing flood-wait response")?
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<RequestError>(),
+        Some(RequestError::RetryAfter(seconds)) if seconds.seconds() == 3
+    ));
+    assert!(started.elapsed() >= Duration::from_secs(3));
+    assert_eq!(
+        updates.next().await.context("Missing second update")??.id.0,
+        42
+    );
+    let requests = server.await??;
+    assert_eq!(requests[1]["offset"], json!(42));
+    assert_eq!(requests[2]["offset"], json!(42));
+    assert_eq!(
+        requests[1]["allowed_updates"],
+        requests[2]["allowed_updates"]
+    );
+    Ok(())
+}

@@ -40,6 +40,7 @@ impl UserSession {
 pub struct AppConfig {
     pub html_ui: crate::bot::html_ui::HtmlUi,
     pub ha_client: Arc<dyn HomeAssistantClient>,
+    pub ha_current_states: Option<Arc<crate::ha::CurrentStates>>,
     pub ha_url: String,
     pub ha_token: String,
     pub db: sqlx::SqlitePool,
@@ -87,7 +88,7 @@ pub struct AppConfig {
 
     pub name_aliases: DashMap<String, String>,
     pub state_aliases: DashMap<String, std::collections::HashMap<String, String>>,
-    pub ui_background_cache: Mutex<Option<UiBackgroundCache>>,
+    pub ui_background_cache: Mutex<crate::core::ui_background::UiBackgroundState>,
     pub camera_snapshot_cache: Mutex<HashMap<i64, CameraSnapshotCache>>,
     pub camera_pre_roll_registry: Arc<crate::core::camera_pre_roll::CameraPreRollRegistry>,
     pub runtime_status: RwLock<RuntimeStatus>,

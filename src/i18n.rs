@@ -244,6 +244,10 @@ pub fn t(lang: Language, key: &str) -> &str {
 
         (Language::Ru, "system.ok") => "Все спокойно",
         (Language::En, "system.ok") => "All quiet",
+        (Language::Ru, "system.ha_state_stale") => "Данные Home Assistant могут быть устаревшими",
+        (Language::En, "system.ha_state_stale") => "Home Assistant data may be out of date",
+        (Language::Ru, "system.event_log_unavailable") => "Журнал событий недоступен",
+        (Language::En, "system.event_log_unavailable") => "Event log unavailable",
         (Language::Ru, "system.label") => "Система",
         (Language::En, "system.label") => "System",
         (Language::Ru, "system.shutdown.label") => "Система",
@@ -319,6 +323,10 @@ pub fn t(lang: Language, key: &str) -> &str {
         (Language::En, "admin.ui_background.stock_button") => "🖼 Stock image",
         (Language::Ru, "admin.ui_background.interval") => "⏱ Интервал",
         (Language::En, "admin.ui_background.interval") => "⏱ Interval",
+        (Language::Ru, "admin.ui_background.rtsp_on") => "Включить резерв RTSP",
+        (Language::En, "admin.ui_background.rtsp_on") => "Enable RTSP fallback",
+        (Language::Ru, "admin.ui_background.rtsp_off") => "Выключить резерв RTSP",
+        (Language::En, "admin.ui_background.rtsp_off") => "Disable RTSP fallback",
         (Language::Ru, "admin.ui_background.hint") => {
             "Только для обычного вида: фон HTML-карточек не меняется. Кадр обновляется не чаще одного раза в выбранный интервал. Если свежего кадра еще нет, бот показывает предыдущий кадр или стоковую картинку."
         }

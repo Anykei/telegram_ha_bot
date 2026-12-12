@@ -1,20 +1,32 @@
 use crate::db::models::AggregatedAlert;
 
 use anyhow::Result;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 
 pub struct EventLogger;
 
 impl EventLogger {
-    pub async fn record_event(eid: &str, state: &str, pool: &SqlitePool) -> Result<()> {
+    pub async fn record_event(
+        eid: &str,
+        state: &str,
+        received_at: DateTime<Utc>,
+        pool: &SqlitePool,
+    ) -> Result<()> {
+        let mut connection =
+            crate::db::log_slow_operation("device_event_log.record_event.acquire", pool.acquire())
+                .await?;
         let query = sqlx::query(
             "INSERT INTO device_event_log (entity_id, state, created_at) VALUES (?, ?, ?)",
         )
         .bind(eid)
         .bind(state)
-        .bind(Utc::now());
-        crate::db::log_slow_operation("device_event_log.record_event", query.execute(pool)).await?;
+        .bind(received_at);
+        crate::db::log_slow_operation(
+            "device_event_log.record_event.insert_and_commit",
+            query.execute(&mut *connection),
+        )
+        .await?;
         Ok(())
     }
 
@@ -28,17 +40,28 @@ impl EventLogger {
 
         let rows = sqlx::query_as::<sqlx::Sqlite, AggregatedAlert>(
             r#"
-        SELECT
-            log.entity_id,
-            log.state as last_state,
-            COUNT(*) as event_count,
-            MAX(log.created_at) as last_updated
-        FROM device_event_log as log
-        JOIN subscriptions as sub ON log.entity_id = sub.entity_id
-        WHERE sub.user_id = ?
-          AND DATETIME(log.created_at) >= DATETIME(?)
-        GROUP BY log.entity_id
-        ORDER BY last_updated DESC
+        WITH recent AS (
+            SELECT log.entity_id, COUNT(*) AS event_count,
+                   MAX(JULIANDAY(log.created_at)) AS event_time
+            FROM device_event_log AS log
+            JOIN subscriptions AS sub ON log.entity_id = sub.entity_id
+            WHERE sub.user_id = ?1
+              AND DATETIME(log.created_at) >= DATETIME(?2)
+            GROUP BY log.entity_id
+        )
+        SELECT recent.entity_id, latest.state AS last_state,
+               recent.event_count, latest.created_at AS last_updated
+        FROM recent
+        JOIN device_event_log AS latest ON latest.id = (
+            SELECT candidate.id
+            FROM device_event_log AS candidate
+            WHERE candidate.entity_id = recent.entity_id
+              AND JULIANDAY(candidate.created_at) = recent.event_time
+              AND DATETIME(candidate.created_at) >= DATETIME(?2)
+            ORDER BY candidate.id DESC
+            LIMIT 1
+        )
+        ORDER BY recent.event_time DESC, latest.id DESC
         "#,
         )
         .bind(user_id as i64)
@@ -59,21 +82,28 @@ impl EventLogger {
         let horizon = Utc::now() - chrono::Duration::minutes(minutes as i64);
         // Even an empty DELETE waits for SQLite's writer. Leave idle cleanup
         // read-only and keep the same timestamp comparison for legacy rows.
-        let expired: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM device_event_log WHERE DATETIME(created_at) < DATETIME(?))",
+        let expired: bool = crate::db::log_slow_operation(
+            "device_event_log.purge.check",
+            sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM device_event_log WHERE DATETIME(created_at) < DATETIME(?))",
+            )
+            .bind(horizon)
+            .fetch_one(pool),
         )
-        .bind(horizon)
-        .fetch_one(pool)
         .await?;
         if !expired {
             return Ok(0);
         }
 
-        let result =
+        let mut connection =
+            crate::db::log_slow_operation("device_event_log.purge.acquire", pool.acquire()).await?;
+        let result = crate::db::log_slow_operation(
+            "device_event_log.purge.delete_and_commit",
             sqlx::query("DELETE FROM device_event_log WHERE DATETIME(created_at) < DATETIME(?)")
                 .bind(horizon)
-                .execute(pool)
-                .await?;
+                .execute(&mut *connection),
+        )
+        .await?;
 
         Ok(result.rows_affected())
     }
@@ -84,6 +114,39 @@ mod tests {
     use super::*;
     use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn alert_uses_latest_instant_across_timestamp_formats() -> Result<()> {
+        let config = crate::test_support::config().await;
+        let pool = &config.db;
+        crate::db::add_user(42, pool).await?;
+        crate::db::rooms::sync_rooms_from_ha("hall", "Hall", pool).await?;
+        crate::db::devices::sync_device("light.hall", "hall", "Light", "light", pool).await?;
+        crate::db::subscriptions::toggle_subscription(42, "light.hall", pool).await?;
+
+        let latest = Utc::now() - chrono::Duration::minutes(1);
+        let oldest = latest - chrono::Duration::minutes(2);
+        EventLogger::record_event("light.hall", "off", oldest, pool).await?;
+        sqlx::query(
+            "INSERT INTO device_event_log (entity_id, state, created_at) VALUES
+                ('light.hall', 'off', ?), ('light.hall', 'on', ?)",
+        )
+        .bind(
+            latest
+                .with_timezone(&chrono::FixedOffset::east_opt(3600).unwrap())
+                .to_rfc3339(),
+        )
+        .bind(latest.format("%Y-%m-%d %H:%M:%S%.f").to_string())
+        .execute(pool)
+        .await?;
+
+        let alerts = EventLogger::fetch_active_alerts(42, 5, pool).await?;
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].last_state, "on");
+        assert_eq!(alerts[0].event_count, 3);
+        assert_eq!(alerts[0].last_updated, latest);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn event_purge_handles_mixed_timestamps_and_skips_idle_writer_lock() -> Result<()> {
@@ -112,7 +175,7 @@ mod tests {
         .bind(Utc::now() - chrono::Duration::hours(2))
         .execute(&pool)
         .await?;
-        EventLogger::record_event("sqlx-fresh", "on", &pool).await?;
+        EventLogger::record_event("sqlx-fresh", "on", Utc::now(), &pool).await?;
 
         assert_eq!(EventLogger::purge_old_events(60, &pool).await?, 2);
         let remaining: Vec<String> =

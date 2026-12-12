@@ -126,10 +126,13 @@ async fn main() -> Result<()> {
     };
 
     let (recording_tx, recording_rx) = mpsc::channel::<core::camera_recording::RecordingJob>(32);
+    let ha_current_states =
+        (!options.ha_mock_enabled).then(|| Arc::new(ha::CurrentStates::default()));
 
     let app_config = Arc::new(AppConfig {
         html_ui: crate::bot::html_ui::HtmlUi::new(options.html_widgets_enabled),
         ha_client: ha_client.clone(),
+        ha_current_states: ha_current_states.clone(),
         ha_url: paths.ha_url.clone(),
         ha_token: paths.ha_token.clone(),
         db: db_pool,
@@ -174,7 +177,7 @@ async fn main() -> Result<()> {
         name_aliases: DashMap::new(),
 
         state_aliases: DashMap::new(),
-        ui_background_cache: tokio::sync::Mutex::new(None),
+        ui_background_cache: Default::default(),
         camera_snapshot_cache: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         camera_pre_roll_registry: Arc::new(core::camera_pre_roll::CameraPreRollRegistry::new()),
         runtime_status: tokio::sync::RwLock::new(RuntimeStatus::default()),
@@ -212,17 +215,18 @@ async fn main() -> Result<()> {
             }
         };
 
-    let event_listener_handle = if options.ha_mock_enabled {
-        // Mock mutations feed the same notification/live-refresh pipeline directly.
-        drop(tx);
-        tokio::spawn(async {})
-    } else {
+    let event_listener_handle = if let Some(current_states) = ha_current_states {
         ha::spawn_event_listener(
             paths.ha_url.clone(),
             paths.ha_token.clone(),
             cancel_token.clone(),
             tx,
+            current_states,
         )
+    } else {
+        // Mock mutations feed the same notification/live-refresh pipeline directly.
+        drop(tx);
+        tokio::spawn(async {})
     };
 
     info!("✅ Run Dispatcher...");

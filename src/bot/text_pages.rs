@@ -44,6 +44,17 @@ pub(crate) async fn source_payload(view: &View, user: u64, config: &AppConfig) -
     Ok(view.payload.for_refresh())
 }
 
+pub(super) async fn is_home_page(screen: i64, user: u64, config: &AppConfig) -> Result<bool> {
+    let Some(context) = db::ui_text_pages::context(screen, user, &config.db).await? else {
+        return Ok(false);
+    };
+    let saved: PageContext = serde_json::from_str(&context)?;
+    Ok(matches!(
+        Payload::from_string(&saved.source),
+        Ok(Payload::Home)
+    ))
+}
+
 pub fn text_len(text: &str) -> usize {
     text.encode_utf16().count()
 }

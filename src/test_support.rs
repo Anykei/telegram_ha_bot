@@ -59,6 +59,7 @@ pub async fn config() -> Arc<AppConfig> {
     Arc::new(AppConfig {
         html_ui: Default::default(),
         ha_client: Arc::new(NoNetworkHa),
+        ha_current_states: None,
         ha_url: "http://unused.invalid".into(),
         ha_token: "unused".into(),
         db,

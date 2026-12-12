@@ -12,7 +12,9 @@ pub(crate) mod commands;
 pub mod devices;
 pub(crate) mod maintenance;
 mod notification;
-pub(crate) use notification::enqueue_current_refresh;
+pub(crate) use notification::{enqueue_current_refresh, enqueue_view_refresh};
+#[cfg(test)]
+mod header_tests;
 pub(crate) mod notification_delivery;
 pub(crate) mod presentation;
 pub(crate) mod types;
@@ -151,10 +153,35 @@ impl AppConfig {
             }
         }
 
-        // 2. Получаем активные алерты
-        match db::device_event_log::EventLogger::fetch_active_alerts(user_id, window_mins, &self.db)
-            .await
-        {
+        // The journal determines which subscriptions appear and how many events
+        // they have. The live view only supplies the current value for those rows.
+        let alerts =
+            db::device_event_log::EventLogger::fetch_active_alerts(user_id, window_mins, &self.db)
+                .await;
+        let mut current_by_entity = HashMap::new();
+        let mut ha_states_fresh = false;
+        if let Some(current_states) = &self.ha_current_states {
+            let current = current_states.read().await;
+            ha_states_fresh = current.fresh;
+            if !current.fresh {
+                items.push(HeaderItem {
+                    icon: "⚠️".into(),
+                    label: t(lang, "system.label").into(),
+                    value: t(lang, "system.ha_state_stale").into(),
+                    last_update: current.last_snapshot_at.unwrap_or_else(Utc::now),
+                    ..Default::default()
+                });
+            }
+            if let Ok(alerts) = &alerts {
+                for alert in alerts {
+                    if let Some(state) = current.by_entity.get(&alert.entity_id) {
+                        current_by_entity.insert(alert.entity_id.clone(), state.clone());
+                    }
+                }
+            }
+        }
+
+        match alerts {
             Ok(alerts) => {
                 for alert in alerts {
                     // The rendered alert keeps the identity it disclosed. A
@@ -170,8 +197,15 @@ impl AppConfig {
                     };
                     // А. Определяем домен и класс (для иконок)
                     let domain = alert.entity_id.split('.').next().unwrap_or("");
-                    // В идеале alert должен содержать device_class из БД, если нет — используем ""
-                    let class = "";
+                    let current = current_by_entity.get(&alert.entity_id);
+                    let class = current
+                        .and_then(|state| state.device_class.as_deref())
+                        .unwrap_or_default();
+                    let raw_state = match current {
+                        Some(state) => state.state.as_str(),
+                        None if ha_states_fresh => "unavailable",
+                        None => alert.last_state.as_str(),
+                    };
 
                     // Б. Получаем локализованное имя устройства (Алиас)
                     let name = self
@@ -200,14 +234,14 @@ impl AppConfig {
                     let inverted = db::devices::is_state_inverted(&alert.entity_id, &self.db)
                         .await
                         .unwrap_or(false);
-                    let logical_state = StateFormatter::logical_state(&alert.last_state, inverted);
+                    let logical_state = StateFormatter::logical_state(raw_state, inverted);
                     let state_alias =
-                        self.state_alias_for_display(&alert.entity_id, &alert.last_state, inverted);
+                        self.state_alias_for_display(&alert.entity_id, raw_state, inverted);
                     let icon = StateFormatter::get_icon(domain, class, &logical_state);
                     let human_state = StateFormatter::format_state_value_with_alias(
                         domain,
                         class,
-                        &alert.last_state,
+                        raw_state,
                         inverted,
                         state_alias.as_deref(),
                     );
@@ -235,6 +269,13 @@ impl AppConfig {
             }
             Err(e) => {
                 error!("Ошибка БД при сборе данных для шапки: {}", e);
+                items.push(HeaderItem {
+                    icon: "⚠️".into(),
+                    label: t(lang, "system.label").into(),
+                    value: t(lang, "system.event_log_unavailable").into(),
+                    last_update: Utc::now(),
+                    ..Default::default()
+                });
             }
         }
 

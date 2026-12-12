@@ -17,6 +17,7 @@ use teloxide::{Bot, RequestError};
 use super::html_ui::media_pending::{
     Outcome as VideoOutcome, Receipt as VideoReceipt, Target as VideoTarget, UploadUncertain,
 };
+use super::html_ui::DeliveryContext;
 use super::models::View;
 use crate::bot::router::{
     router, AdminPayload, CameraPayload, CommandPayload, ControlPayload, DeviceCmd, Payload,
@@ -2203,7 +2204,13 @@ pub async fn refresh_current_view(
     let result =
         refresh_current_view_inner(bot, config, user_id, chat_id, message_id, context, &token)
             .await;
+    let retry = !token.is_cancelled()
+        && is_current_session(config, user_id, message_id, context)
+        && ui_refresh_is_blocked(config, user_id);
     config.finish_view_update(user_id, &token);
+    if retry {
+        crate::core::enqueue_view_refresh(config, user_id, message_id, context).await?;
+    }
     result
 }
 
@@ -2222,6 +2229,9 @@ async fn refresh_current_view_inner(
             user_id,
             context
         );
+        return Ok(());
+    }
+    if ui_refresh_is_blocked(config, user_id) {
         return Ok(());
     }
 
@@ -2260,10 +2270,15 @@ async fn refresh_current_view_inner(
     };
     // Graphs are refreshed by their controls. Re-uploading them on every heartbeat
     // competes with navigation for Telegram's edit quota.
-    if !replace_restored_view
-        && (payload.is_chart_navigation() || matches!(payload, Payload::TextPage { .. }))
-    {
-        return Ok(());
+    if !replace_restored_view {
+        if payload.is_chart_navigation() {
+            return Ok(());
+        }
+        if let Payload::TextPage { screen, .. } = &payload {
+            if !super::text_pages::is_home_page(*screen, user_id, config).await? {
+                return Ok(());
+            }
+        }
     }
     let view = tokio::select! {
         biased;
@@ -2285,6 +2300,11 @@ async fn refresh_current_view_inner(
         );
         return Ok(());
     }
+    if ui_refresh_is_blocked(config, user_id)
+        || (!replace_restored_view && config.html_ui.input_is_open(user_id, message_id.0))
+    {
+        return Ok(());
+    }
 
     if replace_restored_view {
         let result = reanchor_view_cancellable(
@@ -2300,14 +2320,7 @@ async fn refresh_current_view_inner(
         match result {
             Ok(true) => reset_view_dialogue(config, user_id, &generation, token).await?,
             Ok(false) => {}
-            Err(error) => {
-                if let Some(RequestError::RetryAfter(retry_after)) =
-                    error.downcast_ref::<RequestError>()
-                {
-                    block_user_ui_refresh(config, user_id, retry_after.chrono_duration());
-                }
-                return Err(error);
-            }
+            Err(error) => return handle_live_refresh_error(config, user_id, Err(error)),
         }
         return Ok(());
     }
@@ -2319,7 +2332,7 @@ async fn refresh_current_view_inner(
         chat_id,
         message_id,
         &view,
-        Some(token),
+        DeliveryContext::Background(token),
     )
     .await;
     if token.is_cancelled() {
@@ -2331,7 +2344,7 @@ async fn refresh_current_view_inner(
         }
         return Ok(());
     }
-    match result {
+    let result = match result {
         Ok(EditViewResult::Updated(mode)) => {
             crate::core::update_user_state_for_admission(
                 config,
@@ -2364,17 +2377,7 @@ async fn refresh_current_view_inner(
             clear_ghost_session(config, user_id).await;
             Ok(())
         }
-        Err(RequestError::RetryAfter(retry_after)) => {
-            let blocked_until =
-                block_user_ui_refresh(config, user_id, retry_after.chrono_duration());
-            log_telegram_retry_after(
-                "Live refresh",
-                user_id,
-                retry_after.seconds(),
-                blocked_until,
-            );
-            Ok(())
-        }
+        Err(error @ RequestError::RetryAfter(_)) => Err(error.into()),
         Err(e) => {
             log_telegram_refresh_error("Live refresh", user_id, &e);
             reanchor_view_cancellable(
@@ -2389,7 +2392,29 @@ async fn refresh_current_view_inner(
             .await
             .map(|_| ())
         }
+    };
+    handle_live_refresh_error(config, user_id, result)
+}
+
+fn handle_live_refresh_error(
+    config: &Arc<AppConfig>,
+    user_id: u64,
+    result: Result<()>,
+) -> Result<()> {
+    let Err(error) = &result else {
+        return result;
+    };
+    if let Some(RequestError::RetryAfter(retry_after)) = error.downcast_ref::<RequestError>() {
+        let blocked_until = block_user_ui_refresh(config, user_id, retry_after.chrono_duration());
+        log_telegram_retry_after(
+            "Live refresh",
+            user_id,
+            retry_after.seconds(),
+            blocked_until,
+        );
+        return Ok(());
     }
+    result
 }
 
 pub(super) async fn reset_view_dialogue(
@@ -2539,7 +2564,7 @@ pub(crate) async fn update_view_cancellable(
             chat_id,
             message_id,
             &view,
-            cancellation,
+            DeliveryContext::Direct(cancellation),
         )
         .await;
         if cancellation.is_some_and(|token| token.is_cancelled()) {
@@ -2666,8 +2691,9 @@ async fn edit_existing_view(
     chat_id: ChatId,
     message_id: MessageId,
     view: &View,
-    cancellation: Option<&tokio_util::sync::CancellationToken>,
+    delivery: DeliveryContext<'_>,
 ) -> std::result::Result<EditViewResult, RequestError> {
+    let cancellation = delivery.cancellation();
     let Some(generation) = view_admission(view, config, user_id, chat_id)
         .await
         .ok()
@@ -2692,7 +2718,7 @@ async fn edit_existing_view(
             chat_id,
             Some(message_id),
             view,
-            cancellation,
+            delivery,
         )
         .await
         {
@@ -2921,13 +2947,23 @@ fn block_user_ui_refresh(
 ) -> DateTime<Utc> {
     let extra_delay_s =
         i64::try_from(config.telegram_retry_after_extra_delay_s).unwrap_or(i64::MAX);
-    let blocked_until = Utc::now() + retry_after + chrono::Duration::seconds(extra_delay_s);
+    let mut blocked_until = Utc::now() + retry_after + chrono::Duration::seconds(extra_delay_s);
 
     if let Some(mut session) = config.sessions.get_mut(&user_id) {
+        if let Some(previous) = session.ui_refresh_blocked_until {
+            blocked_until = blocked_until.max(previous);
+        }
         session.ui_refresh_blocked_until = Some(blocked_until);
     }
 
     blocked_until
+}
+
+fn ui_refresh_is_blocked(config: &AppConfig, user_id: u64) -> bool {
+    config
+        .sessions
+        .get(&user_id)
+        .is_some_and(|session| session.is_ui_refresh_blocked(Utc::now()))
 }
 
 fn is_missing_message_error(error: &RequestError) -> bool {
@@ -3046,8 +3082,16 @@ pub(crate) async fn send_new_view_inner(
     view.admission_generation = Some(generation.clone());
 
     if super::html_ui::preferred(&config, user_id).await {
-        match super::html_ui::deliver(bot, &config, user_id, chat_id, None, &view, cancellation)
-            .await
+        match super::html_ui::deliver(
+            bot,
+            &config,
+            user_id,
+            chat_id,
+            None,
+            &view,
+            DeliveryContext::Direct(cancellation),
+        )
+        .await
         {
             Ok(Some(message)) => {
                 let committed = crate::core::update_user_state_for_admission(
@@ -5559,13 +5603,46 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn live_refresh_updates_the_visible_classic_home_text_page() -> Result<()> {
+        let config = crate::test_support::config().await;
+        db::add_user(42, &config.db).await?;
+        let mut old = View {
+            payload: Payload::Home,
+            text: "Старая строка состояния\n".repeat(300),
+            ..Default::default()
+        };
+        crate::bot::text_pages::prepare_classic(&mut old, 42, &config).await?;
+        assert!(old.text_page.is_some_and(|page| page.from_home));
+        let context = old.payload.to_string();
+        crate::core::update_user_state_with_mode(&config, 42, 1, &context, UiMessageMode::Text)
+            .await;
+        let (bot, server) = crate::bot::router::control_tests::mock_telegram_edits(vec![(
+            200,
+            serde_json::json!({"ok":true,"result":{"message_id":1,"date":1,
+                "chat":{"id":42,"type":"private"},"text":"ok"}}),
+        )])
+        .await?;
+        refresh_current_view(&bot, &config, 42, ChatId(42), MessageId(1), &context).await?;
+        let requests = tokio::time::timeout(std::time::Duration::from_secs(3), server).await???;
+        assert!(requests[0]["method"]
+            .as_str()
+            .unwrap()
+            .contains("EditMessageText"));
+        let text = requests[0]["text"].as_str().unwrap();
+        assert!(text.contains("Мой дом"));
+        assert!(!text.contains("Старая строка"));
+        assert_eq!(config.sessions.get(&42).unwrap().current_context, context);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn camera_background_keeps_its_source_until_delivery() -> Result<()> {
         let config = crate::test_support::config().await;
         db::add_user(42, &config.db).await?;
         db::rooms::sync_rooms_from_ha("test", "Test", &config.db).await?;
         sqlx::query("INSERT INTO cameras(id,key,name,room_id,stream_url) VALUES(1,'test','Test',1,'rtsp://unused.invalid')").execute(&config.db).await?;
         db::settings::set_i64(db::settings::UI_BACKGROUND_CAMERA_ID, 1, &config.db).await?;
-        *config.ui_background_cache.lock().await = Some(crate::models::UiBackgroundCache {
+        config.ui_background_cache.lock().await.cache = Some(crate::models::UiBackgroundCache {
             camera_id: 1,
             bytes: Some(vec![1, 2, 3]),
             captured_at: Some(Utc::now()),

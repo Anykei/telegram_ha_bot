@@ -153,7 +153,7 @@ pub async fn send(
         chat,
         Some(MessageId(session.message)),
         &view,
-        None,
+        DeliveryContext::Direct(None),
     )
     .await?;
     Ok(())

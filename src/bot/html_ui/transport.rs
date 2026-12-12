@@ -252,7 +252,16 @@ pub fn listener(
                             // The failed request did not yield updates. Keep the last offset.
                             continue;
                         }
-                        tokio::select! {_=&mut stop_flag=>return None,_=tokio::time::sleep(Duration::from_secs(2))=>{}}
+                        let delay = match error.downcast_ref::<RequestError>() {
+                            Some(RequestError::RetryAfter(retry_after)) => {
+                                Duration::from_secs(u64::from(retry_after.seconds()))
+                            }
+                            _ => Duration::from_secs(2),
+                        };
+                        tokio::select! {
+                            _ = &mut stop_flag => return None,
+                            _ = tokio::time::sleep(delay) => {},
+                        }
                         return Some((Err(error), (bot, offset, pending, stop_flag, on_rejection)));
                     }
                 }

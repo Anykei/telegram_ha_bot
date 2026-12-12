@@ -57,6 +57,50 @@ struct WidgetSession {
     /// One-shot source-list destination and direction (backwards opens its last part).
     list_navigation: Option<(Payload, bool)>,
 }
+
+impl WidgetSession {
+    fn matches_passive_home(
+        &self,
+        message: MessageId,
+        generation: &str,
+        view: &View,
+        pages: &[Page],
+        actions: &HashMap<String, Payload>,
+        index: usize,
+    ) -> bool {
+        self.message == message.0
+            && self.generation == generation
+            && matches!(self.view.payload, Payload::Home)
+            && self.view.next_state.is_none()
+            && !self.claimed
+            && self.anchor.is_none()
+            && self.origin_request.is_none()
+            && self.list_navigation.is_none()
+            && self.index == index
+            && self.actions == *actions
+            && self.view.displayed_resources == view.displayed_resources
+            && self.view.notifications.len() == view.notifications.len()
+            && self
+                .view
+                .notifications
+                .iter()
+                .zip(&view.notifications)
+                .all(|(old, new)| {
+                    old.source == new.source && old.additional_sources == new.additional_sources
+                })
+            && self.pages.len() == pages.len()
+            && self.pages.iter().zip(pages).all(|(old, new)| {
+                // The old revision still owns all of the delivered page keys.
+                let mut old = old.clone();
+                old.rev.clone_from(&new.rev);
+                old.seq = new.seq;
+                old.json()
+                    .ok()
+                    .zip(new.json().ok())
+                    .is_some_and(|(a, b)| a == b)
+            })
+    }
+}
 #[derive(Default)]
 pub struct HtmlUi {
     pub enabled: bool,
@@ -214,15 +258,31 @@ pub async fn answer(bot: &Bot, query: &CallbackQuery, text: &str) -> Result<()> 
     Ok(())
 }
 
-pub async fn deliver(
+#[derive(Clone, Copy)]
+pub(super) enum DeliveryContext<'a> {
+    Direct(Option<&'a CancellationToken>),
+    Background(&'a CancellationToken),
+}
+
+impl<'a> DeliveryContext<'a> {
+    pub(super) fn cancellation(self) -> Option<&'a CancellationToken> {
+        match self {
+            Self::Direct(token) => token,
+            Self::Background(token) => Some(token),
+        }
+    }
+}
+
+pub(super) async fn deliver(
     bot: &Bot,
     config: &Arc<AppConfig>,
     user: u64,
     chat: ChatId,
     message: Option<MessageId>,
     view: &View,
-    cancellation: Option<&CancellationToken>,
+    delivery: DeliveryContext<'_>,
 ) -> Result<Option<MessageId>> {
+    let cancellation = delivery.cancellation();
     if !config.html_ui.available() || !presentation::supported(view) {
         return Ok(None);
     }
@@ -290,6 +350,18 @@ pub async fn deliver(
         })
         .unwrap_or(0);
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Ok(None);
+    }
+    if matches!(delivery, DeliveryContext::Background(_))
+        && matches!(view.payload, Payload::Home)
+        && view.next_state.is_none()
+        && media_receipt.is_none()
+        && message.is_some_and(|message| {
+            config.html_ui.sessions.get(&user).is_some_and(|old| {
+                old.matches_passive_home(message, &generation, view, &pages, &actions, index)
+            })
+        })
+    {
         return Ok(None);
     }
     let data = pages[index].json()?;

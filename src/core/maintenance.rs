@@ -34,8 +34,6 @@ pub async fn start_background_maintenance(
     ));
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    info!("⚙️ Core: Worker Heartbeat View and Clear alerts started");
-
     loop {
         tokio::select! {
             _ = interval.tick() => {
@@ -54,7 +52,6 @@ pub async fn start_background_maintenance(
                     error!("UI draft cleanup error: {}", error);
                 }
                 cleanup_camera_recordings(&config).await;
-                refresh_all_active_sessions(&config).await;
                 refresh_system_data(&config).await;
             }
             _ = cancel_token.cancelled() => {
@@ -332,30 +329,6 @@ pub(crate) async fn cleanup_camera_recordings(config: &Arc<AppConfig>) {
                 );
                 break;
             }
-        }
-    }
-}
-
-async fn refresh_all_active_sessions(config: &Arc<AppConfig>) {
-    // Copy only IDs; the shared queue captures current context and admission
-    // together. This producer never spawns tasks or waits for Telegram.
-    let users = config
-        .sessions
-        .iter()
-        .map(|entry| *entry.key())
-        .collect::<Vec<_>>();
-    if !users.is_empty() {
-        debug!(
-            "Heartbeat: enqueue refresh for {} active sessions",
-            users.len()
-        );
-    }
-    for user_id in users {
-        if let Err(error) = super::notification::enqueue_current_refresh(config, user_id).await {
-            debug!(
-                "Heartbeat: cannot enqueue refresh for {}: {}",
-                user_id, error
-            );
         }
     }
 }
