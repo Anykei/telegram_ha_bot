@@ -642,10 +642,11 @@ async fn handle_voice_message_inner(
         if dispatch.attempted() && matches!(execution, CommandExecution::Done { .. }) {
             // The receipt belongs to the accepted request, even if navigation
             // cancelled this worker's view token while HA was responding.
-            if let Err(error) =
-                apply_command_execution(bot, chat_id, user_id, execution, config.clone()).await
+            if apply_command_execution(bot, chat_id, user_id, execution, config.clone())
+                .await
+                .is_err()
             {
-                log::warn!("Voice command receipt delivery failed for {user_id}: {error}");
+                log::warn!("Voice command receipt delivery failed for {user_id}");
             }
             return Ok(());
         }
