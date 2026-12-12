@@ -22,6 +22,12 @@ pub struct PendingCommand {
     pub result_json: Option<String>,
 }
 
+impl PendingCommand {
+    pub(crate) fn is_active(&self) -> bool {
+        self.status == "pending" && self.expires_at > Utc::now()
+    }
+}
+
 pub async fn create(
     user_id: u64,
     source: PendingCommandSource,

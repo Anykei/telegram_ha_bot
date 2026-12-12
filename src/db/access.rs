@@ -637,6 +637,56 @@ pub async fn can_notify_entity_for_device_id(
     }
 }
 
+macro_rules! device_acl_cte {
+    () => {
+        r#"WITH device_acl AS (
+            SELECT d.id, d.entity_id, d.alias, d.room_id, COALESCE(d.critical, 0) AS critical,
+                   r.hide AS room_hidden,
+                   COALESCE(uda.can_view, ura.can_view, CASE WHEN COALESCE(up.role, 'user') IN ('user', 'admin') THEN 1 ELSE 0 END) AS can_view,
+                   COALESCE(uda.can_control, ura.can_control, CASE WHEN COALESCE(up.role, 'user') IN ('user', 'admin') THEN 1 ELSE 0 END) AS can_control
+            FROM devices d
+            JOIN rooms r ON r.id = d.room_id
+            LEFT JOIN user_room_access ura ON ura.room_id = d.room_id AND ura.user_id = ?1
+            LEFT JOIN user_device_access uda ON uda.entity_id = d.entity_id AND uda.user_id = ?1
+            LEFT JOIN user_profiles up ON up.user_id = ?1
+            WHERE d.archived = 0
+        ) "#
+    };
+}
+
+#[derive(sqlx::FromRow, serde::Serialize)]
+pub(crate) struct CommandReviewDevice {
+    pub id: i64,
+    pub entity_id: String,
+    pub alias: Option<String>,
+    pub room_id: i64,
+    pub critical: bool,
+}
+
+pub(crate) async fn command_review_devices(
+    user: u64,
+    admin: bool,
+    admission: &str,
+    ids: &[i64],
+    pool: &SqlitePool,
+) -> Result<Vec<CommandReviewDevice>> {
+    Ok(sqlx::query_as(concat!(
+        device_acl_cte!(),
+        "SELECT d.id, d.entity_id, d.alias, d.room_id, d.critical
+         FROM json_each(?4) AS requested
+         JOIN device_acl d ON d.id = requested.value
+         JOIN users u ON u.id = ?1 AND u.admission_generation = ?3
+         WHERE ?2 OR (d.room_hidden = 0 AND d.can_view != 0 AND d.can_control != 0)
+         ORDER BY requested.key"
+    ))
+    .bind(user as i64)
+    .bind(admin)
+    .bind(admission)
+    .bind(serde_json::to_string(ids)?)
+    .fetch_all(pool)
+    .await?)
+}
+
 async fn get_effective_device_rule(
     user_id: u64,
     is_admin: bool,
@@ -657,20 +707,10 @@ async fn get_effective_device_rule(
     }
     get_user_role(user_id, pool).await?;
 
-    let row = sqlx::query_as::<_, (i64, i64)>(
-        r#"
-        SELECT
-            COALESCE(uda.can_view, ura.can_view, CASE WHEN COALESCE(up.role, 'user') IN ('user', 'admin') THEN 1 ELSE 0 END) AS can_view,
-            COALESCE(uda.can_control, ura.can_control, CASE WHEN COALESCE(up.role, 'user') IN ('user', 'admin') THEN 1 ELSE 0 END) AS can_control
-        FROM devices d
-        JOIN rooms r ON r.id = d.room_id
-        LEFT JOIN user_room_access ura ON ura.room_id = d.room_id AND ura.user_id = ?1
-        LEFT JOIN user_device_access uda ON uda.entity_id = d.entity_id AND uda.user_id = ?2
-        LEFT JOIN user_profiles up ON up.user_id = ?1
-        WHERE d.id = ?3 AND d.archived = 0 AND r.hide = 0
-        "#,
-    )
-    .bind(user_id as i64)
+    let row = sqlx::query_as::<_, (i64, i64)>(concat!(
+        device_acl_cte!(),
+        "SELECT can_view, can_control FROM device_acl WHERE id = ?2 AND room_hidden = 0"
+    ))
     .bind(user_id as i64)
     .bind(device_id)
     .fetch_optional(pool)

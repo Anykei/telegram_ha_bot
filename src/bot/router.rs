@@ -439,6 +439,8 @@ pub enum CommandPayload {
     Choose { id: i64, target: i64 },
     CancelChoice { id: i64 },
     Result { id: i64 },
+    // Append to preserve existing postcard callback encodings.
+    ConfirmReviewed { id: i64, scope: [u8; 16] },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -1317,6 +1319,7 @@ impl Payload {
             }
             Self::Command(
                 CommandPayload::Confirm { id }
+                | CommandPayload::ConfirmReviewed { id, .. }
                 | CommandPayload::Cancel { id }
                 | CommandPayload::Result { id },
             ) => Self::Command(CommandPayload::Result { id: *id }),
@@ -1540,6 +1543,7 @@ pub async fn router(
             Payload::Command(
                 CommandPayload::Result { id }
                 | CommandPayload::Confirm { id }
+                | CommandPayload::ConfirmReviewed { id, .. }
                 | CommandPayload::Cancel { id },
             ) => super::command_choices::result(&ctx, id).await?,
             Payload::Admin(sub_payload) => router_admin(ctx, sub_payload).await?,
@@ -5475,6 +5479,10 @@ mod tests {
             Payload::Command(CommandPayload::Choose { id: 1, target: 2 }),
             Payload::Command(CommandPayload::CancelChoice { id: 1 }),
             Payload::Command(CommandPayload::Result { id: 1 }),
+            Payload::Command(CommandPayload::ConfirmReviewed {
+                id: i64::MAX,
+                scope: [u8::MAX; 16],
+            }),
         ];
 
         payloads.push(Payload::Help);
@@ -6114,6 +6122,7 @@ mod tests {
     fn command_route_name(payload: &CommandPayload) -> &'static str {
         match payload {
             CommandPayload::Confirm { .. } => "CommandPayload::Confirm",
+            CommandPayload::ConfirmReviewed { .. } => "CommandPayload::ConfirmReviewed",
             CommandPayload::Cancel { .. } => "CommandPayload::Cancel",
             CommandPayload::Choice { .. } => "CommandPayload::Choice",
             CommandPayload::Choose { .. } => "CommandPayload::Choose",

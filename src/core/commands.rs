@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+mod review;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug)]
@@ -147,7 +149,6 @@ impl TryFrom<DeviceAction> for SerializableDeviceAction {
 #[derive(Debug, Clone)]
 pub struct ParsedCommand {
     pub intent: CommandIntent,
-    pub target_label: String,
 }
 
 #[derive(Debug, Clone)]
@@ -436,43 +437,92 @@ pub(crate) async fn execute_voice_text_with_dispatch(
     }
 }
 
+#[cfg(test)]
 pub async fn confirm_pending(
     user_id: u64,
     is_admin: bool,
     pending_id: i64,
     config: &Arc<AppConfig>,
 ) -> Result<CommandExecution> {
+    confirm_pending_inner(user_id, is_admin, pending_id, None, config)
+        .await?
+        .context("No result for an unscoped internal confirmation")
+}
+
+pub(crate) async fn confirm_reviewed_pending(
+    user_id: u64,
+    is_admin: bool,
+    pending_id: i64,
+    scope: [u8; 16],
+    config: &Arc<AppConfig>,
+) -> Result<Option<CommandExecution>> {
+    confirm_pending_inner(user_id, is_admin, pending_id, Some(scope), config).await
+}
+
+async fn confirm_pending_inner(
+    user_id: u64,
+    is_admin: bool,
+    pending_id: i64,
+    scope: Option<[u8; 16]>,
+    config: &Arc<AppConfig>,
+) -> Result<Option<CommandExecution>> {
     let admission = db::user::admission_generation(user_id, &config.db)
         .await?
         .context("Access revoked / Доступ отозван")?;
-    if !db::pending_commands::claim(pending_id, user_id, &config.db).await? {
-        return Ok(CommandExecution::SavedResult { pending_id });
-    }
-    let pending = db::pending_commands::get_pending(pending_id, user_id, &config.db)
+    let Some(pending) = db::pending_commands::get_pending(pending_id, user_id, &config.db)
         .await?
-        .context("Command missing")?;
-    let result = match serde_json::from_str::<CommandIntent>(&pending.intent_json) {
+        .filter(|pending| pending.is_active())
+    else {
+        return Ok(Some(CommandExecution::SavedResult { pending_id }));
+    };
+    let intent = serde_json::from_str::<CommandIntent>(&pending.intent_json);
+    let review = if let Some(scope) = scope {
+        let Ok(intent) = intent.as_ref() else {
+            return Ok(None);
+        };
+        let Some(review) =
+            review::CommandReview::load(intent, user_id, is_admin, &admission, &config.db).await?
+        else {
+            return Ok(None);
+        };
+        if review.digest(pending_id, &admission)? != Some(scope) {
+            return Ok(None);
+        }
+        Some(review)
+    } else {
+        None
+    };
+    if !db::pending_commands::claim(pending_id, user_id, &config.db).await? {
+        return Ok(Some(CommandExecution::SavedResult { pending_id }));
+    }
+    let result = match intent.as_ref() {
         Ok(intent) => {
-            let scopes = serde_json::from_str::<serde_json::Value>(&pending.intent_json)?
-                .get("critical_consents")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!([]));
-            let consents: Vec<CriticalConsent> = serde_json::from_value(scopes)?;
+            let consents = if let Some(review) = &review {
+                review.critical_consents()
+            } else {
+                let scopes = serde_json::from_str::<serde_json::Value>(&pending.intent_json)?
+                    .get("critical_consents")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!([]));
+                serde_json::from_value(scopes)?
+            };
+            let reviewed_targets = review.as_ref().map(review::CommandReview::dispatch_targets);
             execute_device_intent(
                 user_id,
                 is_admin,
-                &intent,
+                intent,
                 &admission,
                 config,
                 DeviceIntentAuthorization {
                     source: pending.source,
                     consents: &consents,
                     voice_dispatch: None,
+                    reviewed_targets: reviewed_targets.as_deref(),
                 },
             )
             .await
         }
-        Err(error) => Err(error.into()),
+        Err(_) => Err(anyhow::anyhow!("Invalid command intent")),
     };
     let result = result.unwrap_or_else(|_| {
         ActionResult::new(vec![TargetResult::new(
@@ -507,79 +557,82 @@ pub async fn confirm_pending(
     )
     .await;
 
-    Ok(CommandExecution::SavedResult { pending_id })
+    Ok(Some(CommandExecution::SavedResult { pending_id }))
 }
 
 #[cfg(test)]
 pub async fn pending_result_text(user: u64, id: i64, config: &Arc<AppConfig>) -> Result<String> {
-    pending_result_text_tracked(user, id, config, |_| {}).await
+    let pending = db::pending_commands::get_pending(id, user, &config.db).await?;
+    let admission = db::user::admission_generation(user, &config.db).await?;
+    Ok(pending_result_text_tracked(
+        user,
+        pending.as_ref(),
+        admission.as_deref().unwrap_or_default(),
+        config,
+        |_| {},
+    )
+    .await?
+    .0)
 }
 
-pub async fn pending_result_text_tracked(
+pub(crate) async fn pending_result_text_tracked(
     user: u64,
-    id: i64,
+    pending: Option<&db::pending_commands::PendingCommand>,
+    admission: &str,
     config: &Arc<AppConfig>,
     mut track: impl FnMut(crate::core::types::DisplaySource),
-) -> Result<String> {
+) -> Result<(String, Option<[u8; 16]>)> {
     let lang = db::get_user_language(user, &config.db)
         .await?
         .unwrap_or(config.default_language);
-    let Some(pending) = db::pending_commands::get_pending(id, user, &config.db).await? else {
-        return Ok(if lang == crate::i18n::Language::En {
-            "Command expired or unavailable."
-        } else {
-            "Команда истекла или недоступна."
-        }
-        .into());
+    let unavailable = if lang == crate::i18n::Language::En {
+        "Command expired or unavailable."
+    } else {
+        "Команда истекла или недоступна."
     };
-    if let Some(json) = pending.result_json {
-        return serde_json::from_str::<ActionResult>(&json)?
+    let Some(pending) = pending else {
+        return Ok((unavailable.into(), None));
+    };
+    if let Some(json) = &pending.result_json {
+        let text = serde_json::from_str::<ActionResult>(json)?
             .display_tracked(user, lang, config, &mut track)
-            .await;
+            .await?;
+        return Ok((text, None));
     }
     if pending.status == "confirmed" {
-        return unknown_message(user, config).await;
+        return Ok((unknown_message(user, config).await?, None));
     }
-    if pending.status == "pending" && pending.expires_at > Utc::now() {
+    if pending.is_active() {
         let intent: CommandIntent = serde_json::from_str(&pending.intent_json)?;
-        return confirmation_description_tracked(
+        if let Some(review) = review::CommandReview::load(
+            &intent,
             user,
             user == config.root_user,
-            &ParsedCommand {
-                intent,
-                target_label: String::new(),
-            },
-            config,
-            &mut track,
+            admission,
+            &config.db,
         )
-        .await;
-    }
-    Ok(pending.result_text.unwrap_or_else(|| {
-        match pending.status.as_str() {
-            "cancelled" => {
-                if lang == crate::i18n::Language::En {
-                    "Command cancelled."
-                } else {
-                    "Команда отменена."
-                }
-            }
-            "pending" if pending.expires_at > Utc::now() => {
-                if lang == crate::i18n::Language::En {
-                    "Awaiting confirmation."
-                } else {
-                    "Ожидается подтверждение."
-                }
-            }
-            _ => {
-                if lang == crate::i18n::Language::En {
-                    "Command expired or unavailable."
-                } else {
-                    "Команда истекла или недоступна."
-                }
-            }
+        .await?
+        {
+            let scope = review.digest(pending.id, admission)?;
+            return Ok((review.describe(lang, track), scope));
         }
-        .to_string()
-    }))
+    }
+    Ok((
+        pending.result_text.clone().unwrap_or_else(|| {
+            match pending.status.as_str() {
+                "cancelled" => {
+                    if lang == crate::i18n::Language::En {
+                        "Command cancelled."
+                    } else {
+                        "Команда отменена."
+                    }
+                }
+                _ => unavailable,
+            }
+            .to_string()
+        }),
+        None,
+    ))
 }
 
 async fn unknown_message(user: u64, config: &Arc<AppConfig>) -> Result<String> {
@@ -618,7 +671,6 @@ async fn parse_text(
     {
         let camera = resolve_camera(user_id, query, ChoiceAction::Snapshot, config).await?;
         return Ok(Some(ParsedCommand {
-            target_label: camera.name,
             intent: CommandIntent::CameraSnapshot {
                 camera_id: camera.id,
             },
@@ -641,7 +693,6 @@ async fn parse_text(
         .await?;
         let seconds = seconds.unwrap_or(config.camera_default_clip_s);
         return Ok(Some(ParsedCommand {
-            target_label: camera.name,
             intent: CommandIntent::CameraClip {
                 camera_id: camera.id,
                 seconds,
@@ -655,7 +706,6 @@ async fn parse_text(
     {
         let camera = resolve_camera(user_id, query, ChoiceAction::Archive, config).await?;
         return Ok(Some(ParsedCommand {
-            target_label: camera.name,
             intent: CommandIntent::CameraArchive {
                 camera_id: camera.id,
             },
@@ -683,12 +733,7 @@ async fn parse_text(
         )
         .await?;
         let action = SerializableDeviceAction::try_from(action)?;
-        let label = device
-            .alias
-            .clone()
-            .unwrap_or_else(|| device.entity_id.clone());
         return Ok(Some(ParsedCommand {
-            target_label: label,
             intent: CommandIntent::DeviceAction {
                 device_id: device.id,
                 action,
@@ -712,7 +757,6 @@ async fn parse_bot_owned_text(
     {
         let camera = resolve_camera(user_id, query, ChoiceAction::Snapshot, config).await?;
         return Ok(Some(ParsedCommand {
-            target_label: camera.name,
             intent: CommandIntent::CameraSnapshot {
                 camera_id: camera.id,
             },
@@ -734,7 +778,6 @@ async fn parse_bot_owned_text(
         )
         .await?;
         return Ok(Some(ParsedCommand {
-            target_label: camera.name,
             intent: CommandIntent::CameraClip {
                 camera_id: camera.id,
                 seconds: seconds.unwrap_or(config.camera_default_clip_s),
@@ -748,7 +791,6 @@ async fn parse_bot_owned_text(
     {
         let camera = resolve_camera(user_id, query, ChoiceAction::Archive, config).await?;
         return Ok(Some(ParsedCommand {
-            target_label: camera.name,
             intent: CommandIntent::CameraArchive {
                 camera_id: camera.id,
             },
@@ -841,6 +883,7 @@ async fn execute_intent_without_confirmation(
                     source: source.pending_source(),
                     consents: &[],
                     voice_dispatch: dispatch,
+                    reviewed_targets: None,
                 },
             )
             .await?;
@@ -1146,7 +1189,6 @@ async fn parse_scoped_lights(
         "No accessible active lights / Нет доступных активных светильников"
     );
     Ok(Some(ParsedCommand {
-        target_label: scope_label.clone(),
         intent: CommandIntent::ScopedLightsAction {
             room_id,
             scope_label,
@@ -1187,7 +1229,6 @@ async fn parse_multi_device_action(
         .unwrap_or_default();
 
     let mut device_ids = Vec::new();
-    let mut labels = Vec::new();
     let mut unresolved = Vec::new();
     for raw_name in parts.names {
         let name = clean_multi_device_name(raw_name, &room_tokens);
@@ -1210,13 +1251,6 @@ async fn parse_multi_device_action(
                 let candidate = matches[0];
                 if !device_ids.contains(&candidate.device.id) {
                     device_ids.push(candidate.device.id);
-                    labels.push(
-                        candidate
-                            .device
-                            .alias
-                            .clone()
-                            .unwrap_or_else(|| candidate.device.entity_id.clone()),
-                    );
                 }
             }
             0 => {
@@ -1253,13 +1287,7 @@ async fn parse_multi_device_action(
         return Ok(None);
     }
 
-    let target_label = match room {
-        Some(room) => format!("{} · {}", labels.join(", "), room),
-        None => labels.join(", "),
-    };
-
     Ok(Some(ParsedCommand {
-        target_label,
         intent: CommandIntent::MultiDeviceAction { device_ids, action },
     }))
 }
@@ -1746,24 +1774,17 @@ pub async fn choose_target(
         },
         ChoiceAction::Archive => CommandIntent::CameraArchive { camera_id: target },
     };
-    let label = match &intent {
+    match &intent {
         CommandIntent::DeviceAction { device_id, .. } => {
             db::devices::get_device_by_id(*device_id, &config.db)
                 .await?
-                .context("Device removed")?
-                .alias
-                .unwrap_or_else(|| format!("#{device_id}"))
+                .context("Device removed")?;
         }
-        CommandIntent::MultiDeviceAction { device_ids, .. } => {
-            format!("{} devices / устройств", device_ids.len())
-        }
+        CommandIntent::MultiDeviceAction { .. } => {}
         _ => {
-            db::cameras::get_accessible_camera(user, admin, target, &config.db)
-                .await?
-                .context("Camera access revoked")?
-                .name
+            ensure_camera_access(user, admin, target, config).await?;
         }
-    };
+    }
     let correlation = id.to_string();
     let _ = db::activity_log::log(
         db::activity_log::NewActivity {
@@ -1783,10 +1804,7 @@ pub async fn choose_target(
         admin,
         context.source,
         &context.text,
-        ParsedCommand {
-            intent,
-            target_label: label,
-        },
+        ParsedCommand { intent },
         config,
         None,
     )
@@ -1797,6 +1815,7 @@ struct DeviceIntentAuthorization<'a> {
     source: PendingCommandSource,
     consents: &'a [CriticalConsent],
     voice_dispatch: Option<&'a VoiceDispatch<'a>>,
+    reviewed_targets: Option<&'a [LightCommandTarget]>,
 }
 
 async fn execute_device_intent(
@@ -1827,6 +1846,9 @@ async fn execute_device_intent(
         }
         _ => anyhow::bail!("Unsupported confirmed command"),
     };
+    let ids = authorization.reviewed_targets.map_or(ids, |targets| {
+        targets.iter().map(|target| target.device_id).collect()
+    });
     anyhow::ensure!(!ids.is_empty(), "No targets / Нет устройств");
     let mut targets = Vec::new();
     for id in ids {
@@ -1853,8 +1875,9 @@ async fn execute_device_intent(
                 db::user::admission_is_current(user, admission, &config.db).await?,
                 "Access revoked / Доступ отозван"
             );
-            let expected_target =
-                if let CommandIntent::ScopedLightsAction {
+            let expected_target = if let Some(reviewed) = authorization.reviewed_targets {
+                Some(reviewed.iter().find(|target| target.device_id == id).context("Missing reviewed target")?)
+            } else if let CommandIntent::ScopedLightsAction {
                     targets, room_id, ..
                 } = intent
                 {
@@ -1981,93 +2004,4 @@ async fn execute_device_intent(
     )
     .await;
     Ok(result)
-}
-
-async fn confirmation_description_tracked(
-    user: u64,
-    admin: bool,
-    parsed: &ParsedCommand,
-    config: &Arc<AppConfig>,
-    mut track: impl FnMut(crate::core::types::DisplaySource),
-) -> Result<String> {
-    let lang = db::get_user_language(user, &config.db)
-        .await?
-        .unwrap_or(config.default_language);
-    let en = lang == crate::i18n::Language::En;
-    let (targets, action) = match &parsed.intent {
-        CommandIntent::DeviceAction { device_id, action } => (vec![(*device_id, None)], *action),
-        CommandIntent::MultiDeviceAction { device_ids, action } => {
-            (device_ids.iter().map(|id| (*id, None)).collect(), *action)
-        }
-        CommandIntent::ScopedLightsAction {
-            targets, action, ..
-        } => (
-            targets
-                .iter()
-                .map(|target| (target.device_id, Some(target)))
-                .collect(),
-            *action,
-        ),
-        _ => return Ok(parsed.target_label.clone()),
-    };
-    let verb = match (action, en) {
-        (SerializableDeviceAction::TurnOn, true) => "Turn on",
-        (SerializableDeviceAction::TurnOn, false) => "Включить",
-        (SerializableDeviceAction::TurnOff, true) => "Turn off",
-        (SerializableDeviceAction::TurnOff, false) => "Выключить",
-        (SerializableDeviceAction::Toggle, true) => "Toggle",
-        (SerializableDeviceAction::Toggle, false) => "Переключить",
-    };
-    let mut text = if en {
-        format!("{verb} · {} devices. Confirm sending?", targets.len())
-    } else {
-        format!(
-            "{verb} · {} устройств. Подтвердить отправку?",
-            targets.len()
-        )
-    };
-    if let CommandIntent::ScopedLightsAction { scope_label, .. } = &parsed.intent {
-        text = format!("{scope_label}\n{text}");
-    }
-    let mut unavailable = targets.len();
-    for (id, expected) in targets {
-        if !db::access::can_control_device(user, admin, id, &config.db).await? {
-            continue;
-        }
-        let Some((entity_id, alias, room_id, critical)) =
-            sqlx::query_as::<_, (String, Option<String>, Option<i64>, bool)>(
-                "SELECT entity_id, alias, room_id, COALESCE(critical, 0)
-                 FROM devices WHERE id = ? AND archived = 0",
-            )
-            .bind(id)
-            .fetch_optional(&config.db)
-            .await?
-        else {
-            continue;
-        };
-        if expected
-            .is_some_and(|target| target.entity_id != entity_id || Some(target.room_id) != room_id)
-        {
-            continue;
-        }
-        let marker = if critical { "⚠" } else { "•" };
-        if let Some(name) = alias
-            .as_deref()
-            .filter(|name| !name.trim().is_empty() && *name != entity_id)
-        {
-            text.push_str(&format!("\n{marker} {name} ({entity_id})"));
-        } else {
-            text.push_str(&format!("\n{marker} {entity_id}"));
-        }
-        track(crate::core::types::DisplaySource::Device { id, entity_id });
-        unavailable -= 1;
-    }
-    if unavailable > 0 {
-        text.push_str(&if en {
-            format!("\nCurrently unavailable targets: {unavailable}.")
-        } else {
-            format!("\nСейчас недоступно целей: {unavailable}.")
-        });
-    }
-    Ok(text)
 }

@@ -7,6 +7,7 @@ use tokio::sync::{mpsc, Notify};
 #[derive(Default)]
 struct CommandHa {
     writes: AtomicUsize,
+    targets: std::sync::Mutex<Vec<String>>,
 }
 
 #[async_trait::async_trait]
@@ -41,7 +42,9 @@ impl crate::ha::HomeAssistantClient for CommandHa {
             .collect())
     }
     async fn call_service(&self, domain: &str, service: &str, id: &str) -> Result<()> {
-        assert_eq!((domain, service, id), ("light", "turn_off", "light.test"));
+        assert_eq!((domain, service), ("light", "turn_off"));
+        assert!(matches!(id, "light.test" | "light.other"));
+        self.targets.lock().unwrap().push(id.into());
         self.writes.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -84,6 +87,102 @@ async fn fixture() -> Result<(Arc<AppConfig>, Arc<CommandHa>, i64)> {
     )
     .await;
     Ok((config, ha, pending_id))
+}
+
+fn confirmation_button(view: &View) -> Result<CommandPayload> {
+    view.kb
+        .inline_keyboard
+        .iter()
+        .flatten()
+        .find_map(|button| match &button.kind {
+            teloxide::types::InlineKeyboardButtonKind::CallbackData(data)
+                if button.text == crate::i18n::t(view.lang, "confirm.yes") =>
+            {
+                match Payload::from_string(data).ok()? {
+                    Payload::Command(command) => Some(command),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .context("No confirmation button for the displayed targets")
+}
+
+async fn rendered_confirmation(config: &Arc<AppConfig>, id: i64) -> Result<CommandPayload> {
+    let view = router(
+        Payload::Command(CommandPayload::Result { id }),
+        42,
+        config.clone(),
+    )
+    .await?;
+    confirmation_button(&view)
+}
+
+#[tokio::test]
+async fn restored_permission_requires_review_before_expanding_command_scope() -> Result<()> {
+    let (config, ha, _) = fixture().await?;
+    sqlx::query(
+        "INSERT INTO devices(id,room_id,entity_id,alias) VALUES(2,1,'light.other','Другой свет')",
+    )
+    .execute(&config.db)
+    .await?;
+    let CommandExecution::NeedsConfirmation { pending_id } = crate::core::commands::execute_text(
+        42,
+        false,
+        CommandSource::Text,
+        "выключи light.test и light.other",
+        &config,
+    )
+    .await?
+    else {
+        anyhow::bail!("Expected a multi-device confirmation")
+    };
+    let route = Payload::Command(CommandPayload::Result { id: pending_id });
+    crate::core::update_user_state_with_mode(
+        &config,
+        42,
+        7,
+        &route.to_string(),
+        UiMessageMode::Text,
+    )
+    .await;
+
+    db::access::set_device_access(42, "light.other", false, false, &config.db).await?;
+    let partial = router(route.clone(), 42, config.clone()).await?;
+    assert!(partial.text.contains("light.test"));
+    assert!(!partial.text.contains("light.other"));
+    let stale = confirmation_button(&partial)?;
+
+    db::access::set_device_access(42, "light.other", true, true, &config.db).await?;
+    let api = telegram_api(None).await?;
+    let token = config.begin_view_update(42);
+    handle_command_callback(
+        &api.bot,
+        ChatId(42),
+        MessageId(7),
+        42,
+        stale,
+        config.clone(),
+        &token,
+    )
+    .await?;
+    assert!(ha.targets.lock().unwrap().is_empty());
+    let review = router(route, 42, config.clone()).await?;
+    assert!(review.text.contains("light.test"));
+    assert!(review.text.contains("light.other"));
+
+    handle_command_callback(
+        &api.bot,
+        ChatId(42),
+        MessageId(7),
+        42,
+        confirmation_button(&review)?,
+        config,
+        &token,
+    )
+    .await?;
+    assert_eq!(*ha.targets.lock().unwrap(), ["light.test", "light.other"]);
+    Ok(())
 }
 
 // Read both JSON requests and streamed photo uploads. The fake API records the
@@ -323,13 +422,14 @@ async fn confirmed_command_receipt_cannot_replace_home_after_delete_message_wait
     let task_token = original.clone();
     let task_config = config.clone();
     let bot = api.bot.clone();
+    let confirmation = rendered_confirmation(&config, pending_id).await?;
     let callback = tokio::spawn(async move {
         handle_command_callback(
             &bot,
             ChatId(42),
             MessageId(7),
             42,
-            CommandPayload::Confirm { id: pending_id },
+            confirmation,
             task_config,
             &task_token,
         )
@@ -405,13 +505,14 @@ async fn confirmed_command_receipt_cannot_replace_home_after_waiting_for_ui_lock
     let task_token = original.clone();
     let task_config = config.clone();
     let bot = api.bot.clone();
+    let confirmation = rendered_confirmation(&config, pending_id).await?;
     let callback = tokio::spawn(async move {
         handle_command_callback(
             &bot,
             ChatId(42),
             MessageId(7),
             42,
-            CommandPayload::Confirm { id: pending_id },
+            confirmation,
             task_config,
             &task_token,
         )
@@ -457,7 +558,7 @@ async fn confirmed_command_delivers_and_saves_receipt_when_view_is_current() -> 
         ChatId(42),
         MessageId(7),
         42,
-        CommandPayload::Confirm { id: pending_id },
+        rendered_confirmation(&config, pending_id).await?,
         config.clone(),
         &token,
     )

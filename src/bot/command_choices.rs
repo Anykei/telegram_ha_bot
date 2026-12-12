@@ -140,30 +140,31 @@ pub async fn render(ctx: &RenderContext, id: i64, page: u32) -> Result<View> {
 }
 
 pub async fn result(ctx: &RenderContext, id: i64) -> Result<View> {
-    let text = crate::core::commands::pending_result_text_tracked(
+    let pending = db::pending_commands::get_pending(id, ctx.user_id, &ctx.config.db).await?;
+    let (text, scope) = crate::core::commands::pending_result_text_tracked(
         ctx.user_id,
-        id,
+        pending.as_ref(),
+        &ctx.admission_generation,
         &ctx.config,
         |source| ctx.track_source(source),
     )
     .await?;
     let mut rows = Vec::new();
-    let mut active = false;
-    if let Some(pending) =
-        db::pending_commands::get_pending(id, ctx.user_id, &ctx.config.db).await?
-    {
-        if pending.status == "pending" && pending.expires_at > chrono::Utc::now() {
-            active = true;
-            rows.push(vec![
-                InlineKeyboardButton::callback(
+    let active = pending.as_ref().is_some_and(|pending| pending.is_active());
+    if let Some(pending) = pending {
+        if active {
+            let mut buttons = Vec::new();
+            if let Some(scope) = scope {
+                buttons.push(InlineKeyboardButton::callback(
                     crate::i18n::t(ctx.lang, "confirm.yes"),
-                    Payload::Command(CommandPayload::Confirm { id }).to_string(),
-                ),
-                InlineKeyboardButton::callback(
-                    crate::i18n::t(ctx.lang, "confirm.cancel"),
-                    Payload::Command(CommandPayload::Cancel { id }).to_string(),
-                ),
-            ]);
+                    Payload::Command(CommandPayload::ConfirmReviewed { id, scope }).to_string(),
+                ));
+            }
+            buttons.push(InlineKeyboardButton::callback(
+                crate::i18n::t(ctx.lang, "confirm.cancel"),
+                Payload::Command(CommandPayload::Cancel { id }).to_string(),
+            ));
+            rows.push(buttons);
         }
         if let Some(json) = pending.result_json {
             let result: crate::core::action_results::ActionResult = serde_json::from_str(&json)?;

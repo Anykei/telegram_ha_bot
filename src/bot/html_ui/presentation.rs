@@ -301,7 +301,9 @@ pub(super) fn bounded_label(label: &str) -> String {
 fn kind(payload: &Payload) -> &'static str {
     match payload {
         Payload::Control(ControlPayload::ConfirmAction { .. })
-        | Payload::Command(CommandPayload::Confirm { .. })
+        | Payload::Command(
+            CommandPayload::Confirm { .. } | CommandPayload::ConfirmReviewed { .. },
+        )
         | Payload::Camera(CameraPayload::DeleteRecording { .. })
         | Payload::Admin(
             AdminPayload::DeleteCamera { .. }
@@ -336,7 +338,7 @@ fn screen_kind(view: &View) -> &str {
     }
     if view.kb.inline_keyboard.iter().flatten().any(|button| {
         matches!(&button.kind, InlineKeyboardButtonKind::CallbackData(data)
-            if matches!(Payload::from_string(data), Ok(Payload::Control(ControlPayload::ConfirmAction { .. }) | Payload::Command(CommandPayload::Confirm { .. }))))
+            if matches!(Payload::from_string(data), Ok(Payload::Control(ControlPayload::ConfirmAction { .. }) | Payload::Command(CommandPayload::Confirm { .. } | CommandPayload::ConfirmReviewed { .. }))))
     }) {
         return "confirmation";
     }

@@ -1236,14 +1236,34 @@ async fn handle_command_callback(
     token: &tokio_util::sync::CancellationToken,
 ) -> Result<()> {
     match payload {
-        CommandPayload::Confirm { id } => {
-            let execution = crate::core::commands::confirm_pending(
+        CommandPayload::ConfirmReviewed { id, scope } => {
+            let Some(execution) = crate::core::commands::confirm_reviewed_pending(
                 user_id,
                 user_id == config.root_user,
                 id,
+                scope,
                 &config,
             )
-            .await?;
+            .await?
+            else {
+                let view = router(
+                    Payload::Command(CommandPayload::Result { id }),
+                    user_id,
+                    config.clone(),
+                )
+                .await?;
+                update_view_cancellable(
+                    bot,
+                    chat_id,
+                    message_id,
+                    user_id,
+                    view,
+                    config,
+                    Some(token),
+                )
+                .await?;
+                return Ok(());
+            };
             {
                 // Keep a delayed DELETE from removing a newer screen edited
                 // into the same anchor while this result was being delivered.
@@ -1314,8 +1334,15 @@ async fn handle_command_callback(
             update_view_cancellable(bot, chat_id, message_id, user_id, view, config, Some(token))
                 .await?;
         }
-        read @ (CommandPayload::Choice { .. } | CommandPayload::Result { .. }) => {
-            let view = router(Payload::Command(read), user_id, config.clone()).await?;
+        read @ (CommandPayload::Choice { .. }
+        | CommandPayload::Result { .. }
+        | CommandPayload::Confirm { .. }) => {
+            let view = router(
+                Payload::Command(read).for_refresh(),
+                user_id,
+                config.clone(),
+            )
+            .await?;
             update_view_cancellable(bot, chat_id, message_id, user_id, view, config, Some(token))
                 .await?;
         }
