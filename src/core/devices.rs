@@ -12,8 +12,10 @@ pub enum InputIntent {
 #[derive(Debug)]
 pub enum InteractionResult {
     Processed,
+    ProcessedWithDetail,
     RequiresDetail,
     RequiresInput(InputIntent),
+    Rejected { error: String },
     Error { error: String },
 }
 
@@ -243,7 +245,7 @@ impl SmartEntity for SmartDevice {
                         "off"
                     };
                     if !entity.supports_hvac_mode(mode) {
-                        return InteractionResult::Error {
+                        return InteractionResult::Rejected {
                             error: "Heating mode is unavailable or unsupported".into(),
                         };
                     }
@@ -256,7 +258,7 @@ impl SmartEntity for SmartDevice {
                         )
                         .await
                     {
-                        Ok(()) => InteractionResult::RequiresDetail,
+                        Ok(()) => InteractionResult::ProcessedWithDetail,
                         Err(error) => InteractionResult::Error {
                             error: error.to_string(),
                         },
@@ -264,12 +266,12 @@ impl SmartEntity for SmartDevice {
                 }
                 DeviceAction::AdjustTemperature(direction) => {
                     if !matches!(direction, -1 | 1) {
-                        return InteractionResult::Error {
+                        return InteractionResult::Rejected {
                             error: "Invalid temperature step".into(),
                         };
                     }
                     let Some(current) = entity.attributes.temperature else {
-                        return InteractionResult::Error {
+                        return InteractionResult::Rejected {
                             error: "Temperature unavailable".into(),
                         };
                     };
@@ -285,7 +287,7 @@ impl SmartEntity for SmartDevice {
                 }
                 DeviceAction::SetTemperature(tmp) => {
                     if !entity.temperature_target_is_valid(tmp) {
-                        return InteractionResult::Error {
+                        return InteractionResult::Rejected {
                             error: "Temperature target is unavailable or outside device limits"
                                 .into(),
                         };
@@ -296,7 +298,7 @@ impl SmartEntity for SmartDevice {
                         .await
                         .is_ok()
                     {
-                        InteractionResult::RequiresDetail
+                        InteractionResult::ProcessedWithDetail
                     } else {
                         InteractionResult::Error {
                             error: "Failed to set temperature".into(),
@@ -442,7 +444,7 @@ pub(crate) async fn handle_device_interaction_with_consent(
             config,
             matches!(
                 res,
-                InteractionResult::Processed | InteractionResult::RequiresDetail
+                InteractionResult::Processed | InteractionResult::ProcessedWithDetail
             ),
         );
     }

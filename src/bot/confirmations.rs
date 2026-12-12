@@ -675,7 +675,8 @@ async fn perform(
                 )
                 .await?
                 {
-                    crate::core::devices::InteractionResult::Processed => Outcome::Sent,
+                    crate::core::devices::InteractionResult::Processed
+                    | crate::core::devices::InteractionResult::ProcessedWithDetail => Outcome::Sent,
                     crate::core::devices::InteractionResult::Error { .. } => Outcome::Unknown,
                     _ => Outcome::Failed,
                 }

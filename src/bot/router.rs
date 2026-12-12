@@ -2000,9 +2000,17 @@ async fn router_control_inner(ctx: RenderContext, payload: ControlPayload) -> an
                     view.notice = Some(t(lang, "control.sent").into());
                     Ok(view)
                 }
-                InteractionResult::RequiresDetail => Ok(
-                    super::screens::control::device_control::render(ctx, room, device, cmd).await?,
-                ),
+                result @ (InteractionResult::ProcessedWithDetail
+                | InteractionResult::RequiresDetail) => {
+                    let lang = ctx.lang;
+                    let mut view =
+                        super::screens::control::device_control::render(ctx, room, device, cmd)
+                            .await?;
+                    if matches!(result, InteractionResult::ProcessedWithDetail) {
+                        view.notice = Some(t(lang, "control.sent").into());
+                    }
+                    Ok(view)
+                }
                 InteractionResult::RequiresInput(intent) => {
                     let state = State::from_intent(intent, device, room);
                     let mut view = super::screens::control::sensor_view::render_manual_input(
@@ -2021,7 +2029,9 @@ async fn router_control_inner(ctx: RenderContext, payload: ControlPayload) -> an
                     );
                     Ok(view)
                 }
-                InteractionResult::Error { error } => Err(anyhow::anyhow!(error)),
+                InteractionResult::Rejected { error } | InteractionResult::Error { error } => {
+                    Err(anyhow::anyhow!(error))
+                }
             }
         }
     }

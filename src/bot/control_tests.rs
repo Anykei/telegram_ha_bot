@@ -744,8 +744,19 @@ async fn heating_mode_respects_critical_confirmation_permissions_and_availabilit
     let id = confirmation_id(&review);
     assert!(review.text.contains("Выключить отопление"));
     assert!(ha.calls.lock().unwrap().is_empty());
-    open(&config, ControlPayload::ConfirmAction { id }).await?;
-    open(&config, ControlPayload::ConfirmAction { id }).await?;
+    let confirmed = open(&config, ControlPayload::ConfirmAction { id }).await?;
+    assert!(confirmed.text.contains("Команды отправлены 1 из 1"));
+    let persisted = db::ui_confirmations::get(id, 42, &config.db)
+        .await?
+        .unwrap();
+    let receipt: crate::core::action_results::ActionResult =
+        serde_json::from_str(persisted.result_json.as_deref().unwrap())?;
+    assert_eq!(receipt.outcome, crate::core::action_results::Outcome::Sent);
+    assert_eq!(receipt.targets[0].outcome, receipt.outcome);
+    db::set_user_language(42, Language::En, &config.db).await?;
+    let replay = open(&config, ControlPayload::ConfirmAction { id }).await?;
+    assert!(replay.text.contains("Commands sent: 1 of 1"));
+    db::set_user_language(42, Language::Ru, &config.db).await?;
     assert_eq!(
         *ha.calls.lock().unwrap(),
         vec![(
@@ -766,6 +777,45 @@ async fn heating_mode_respects_critical_confirmation_permissions_and_availabilit
         .contains(&Payload::Control(command.clone())));
     open(&config, command).await?;
     assert_eq!(ha.calls.lock().unwrap().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn text_heating_mode_distinguishes_sent_rejected_and_unknown() -> anyhow::Result<()> {
+    use crate::core::commands::{execute_text, CommandExecution, CommandSource};
+
+    let (config, ha) = setup().await?;
+    for (modes, fail_write, expected, calls) in [
+        (vec!["heat", "off"], false, "Команды отправлены 1 из 1", 1),
+        (vec!["heat"], false, "Команды не отправлены", 1),
+        (
+            vec!["heat", "off"],
+            true,
+            "Результат отправки не удалось определить",
+            2,
+        ),
+    ] {
+        ha.states.lock().unwrap()[0].attributes.hvac_modes =
+            Some(modes.into_iter().map(str::to_owned).collect());
+        ha.fail_write.store(fail_write, Ordering::SeqCst);
+        let result =
+            execute_text(42, false, CommandSource::Text, "выключи термостат", &config).await?;
+        let CommandExecution::Done { message, .. } = result else {
+            panic!("Expected a heating command receipt, got {result:?}");
+        };
+        assert!(message.contains(expected), "{message}");
+        assert_eq!(ha.calls.lock().unwrap().len(), calls);
+        assert!(ha
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(service, _, _)| service == "climate.set_hvac_mode"));
+    }
+    let audit = db::activity_log::list_recent(Some("device"), false, 5, &config.db).await?;
+    assert!(audit
+        .iter()
+        .any(|entry| entry.status == "ok" && entry.action == "command"));
     Ok(())
 }
 

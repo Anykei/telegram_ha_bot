@@ -1677,7 +1677,7 @@ async fn execute_device_intent(
             )
             .await
             {
-                Ok(InteractionResult::Processed) => Ok(TargetResult::new(
+                Ok(InteractionResult::Processed | InteractionResult::ProcessedWithDetail) => Ok(TargetResult::new(
                     TargetKind::Device,
                     id,
                     Outcome::Sent,
@@ -1688,6 +1688,12 @@ async fn execute_device_intent(
                     id,
                     Outcome::Unknown,
                     Some("HA response unavailable / Нет подтверждения HA"),
+                )),
+                Ok(InteractionResult::Rejected { error }) => Ok(TargetResult::new(
+                    TargetKind::Device,
+                    id,
+                    Outcome::Failed,
+                    Some(&error),
                 )),
                 Ok(_) => Ok(TargetResult::new(
                     TargetKind::Device,
