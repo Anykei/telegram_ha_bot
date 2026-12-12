@@ -312,9 +312,34 @@ async fn readonly_camera_ambiguity_preserves_video_duration_and_engine() -> anyh
 }
 
 #[tokio::test]
+async fn local_commands_with_distinct_targets_require_confirmation_with_voice_flag_disabled(
+) -> anyhow::Result<()> {
+    for source in [CommandSource::Text, CommandSource::Voice] {
+        let (mut config, ha) = setup().await?;
+        Arc::get_mut(&mut config).unwrap().voice_confirm_dangerous = false;
+        second_light(&config, &ha).await?;
+        let text = "выключи light.bedroom и light.second";
+        let execution = match source {
+            CommandSource::Text => commands::execute_text(42, false, source, text, &config).await?,
+            CommandSource::Voice => commands::execute_voice_text(42, false, text, &config).await?,
+        };
+        let CommandExecution::NeedsConfirmation { pending_id } = execution else {
+            panic!("Two devices must require confirmation for {source:?}: {execution:?}");
+        };
+        assert!(ha.calls.lock().unwrap().is_empty());
+        commands::confirm_pending(42, false, pending_id, &config).await?;
+        let calls = ha.calls.lock().unwrap();
+        let entities = calls.iter().map(|call| call.1.as_str()).collect::<Vec<_>>();
+        assert_eq!(entities, ["light.bedroom", "light.second"]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn multi_target_clarification_executes_nothing_until_all_parts_resolve() -> anyhow::Result<()>
 {
-    let (config, ha) = setup().await?;
+    let (mut config, ha) = setup().await?;
+    Arc::get_mut(&mut config).unwrap().voice_confirm_dangerous = false;
     second_light(&config, &ha).await?;
     db::devices::sync_device("switch.desk", "bedroom", "Стол", "switch", &config.db).await?;
     db::subscriptions::toggle_hidden("switch.desk", &config.db).await?;
@@ -345,6 +370,25 @@ async fn multi_target_clarification_executes_nothing_until_all_parts_resolve() -
         .unwrap()
         .iter()
         .any(|call| call.1 == "switch.desk"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn clarification_resolving_to_the_same_device_dispatches_only_once() -> anyhow::Result<()> {
+    let (mut config, ha) = setup().await?;
+    Arc::get_mut(&mut config).unwrap().voice_confirm_dangerous = false;
+    second_light(&config, &ha).await?;
+    let CommandExecution::NeedsChoice { choice_id } =
+        commands::execute_voice_text(42, false, "выключи light.bedroom и свет", &config).await?
+    else {
+        panic!("Expected a choice for the ambiguous name");
+    };
+    assert!(ha.calls.lock().unwrap().is_empty());
+    let result = commands::choose_target(42, choice_id, 3, &config).await?;
+    assert!(matches!(result, CommandExecution::Done { .. }));
+    let calls = ha.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1, "light.bedroom");
     Ok(())
 }
 

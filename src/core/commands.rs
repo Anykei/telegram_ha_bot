@@ -625,10 +625,17 @@ async fn execute_intent(
         parsed.intent,
         CommandIntent::ScopedLightsAction { .. } | CommandIntent::AllLightsAction { .. }
     );
+    let has_multiple_targets = matches!(
+        &parsed.intent,
+        CommandIntent::MultiDeviceAction { device_ids, .. }
+            if device_ids.first().is_some_and(|first| device_ids.iter().any(|id| id != first))
+    );
     let consents = capture_critical_consents(&parsed.intent, config).await?;
     if was_mass
+        || has_multiple_targets
         || !consents.is_empty()
-        || (requires_confirmation(&parsed.intent, config).await? && config.voice_confirm_dangerous)
+        || (config.voice_confirm_dangerous
+            && requires_critical_confirmation(&parsed.intent, config).await?)
     {
         let reason = "критичное действие".to_string();
         let expires_at = Utc::now() + Duration::seconds(config.voice_pending_ttl_s as i64);
@@ -741,15 +748,12 @@ async fn capture_critical_consents(
     Ok(consents)
 }
 
-async fn requires_confirmation(intent: &CommandIntent, config: &Arc<AppConfig>) -> Result<bool> {
+async fn requires_critical_confirmation(
+    intent: &CommandIntent,
+    config: &Arc<AppConfig>,
+) -> Result<bool> {
     match intent {
-        CommandIntent::AllLightsAction { .. } | CommandIntent::ScopedLightsAction { .. } => {
-            Ok(true)
-        }
         CommandIntent::MultiDeviceAction { device_ids, .. } => {
-            if device_ids.len() > 1 {
-                return Ok(true);
-            }
             for id in device_ids {
                 if let Some(device) = db::devices::get_device_by_id(*id, &config.db).await? {
                     if db::devices::is_device_critical(&device.entity_id, &config.db).await? {
