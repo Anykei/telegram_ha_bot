@@ -1146,23 +1146,42 @@ async fn mark_ready_if_due_inner(
     Ok(finished.is_some())
 }
 
-pub async fn mark_failed(session_id: i64, error: &str, pool: &SqlitePool) -> Result<()> {
-    let query = sqlx::query(
+/// A manual import already has its whole clip. Confirm the exact published
+/// segment independently of the clock and any derivative readers or writers.
+pub(crate) async fn finish_manual_session(
+    session_id: i64,
+    segment_id: i64,
+    path: &str,
+    size: i64,
+    pool: &SqlitePool,
+) -> Result<bool> {
+    let updated = sqlx::query(
         r#"
-        UPDATE camera_recording_sessions
-        SET status = 'failed', completed_at = COALESCE(completed_at, ?), error = ?
-        WHERE id = ? AND deleted_at IS NULL AND status IN ('queued', 'recording')
+        UPDATE camera_recording_sessions AS r
+        SET status='ready', completed_at=COALESCE(completed_at, ?)
+        WHERE r.id=? AND r.rule_id IS NULL AND r.deleted_at IS NULL
+          AND r.status IN ('recording', 'ready')
+          AND NOT EXISTS(SELECT 1 FROM recording_writers w
+                         WHERE w.session_id=r.id AND w.kind='manual_import')
+          AND EXISTS(
+              SELECT 1 FROM camera_recording_segments s
+              JOIN recording_files f ON f.path=s.file_path AND f.segment_id=s.id AND f.session_id=r.id
+              WHERE s.id=? AND s.session_id=r.id AND s.status='ready' AND s.deleted_at IS NULL
+                AND s.file_path=? AND s.size_bytes=? AND f.size_bytes=s.size_bytes AND f.delete_pending=0
+          )
         "#,
     )
     .bind(Utc::now())
-    .bind(crate::db::sanitize_error(error))
-    .bind(session_id);
-    crate::db::log_slow_operation("camera_recording_sessions.mark_failed", query.execute(pool))
-        .await?;
-    Ok(())
+    .bind(session_id)
+    .bind(segment_id)
+    .bind(path)
+    .bind(size)
+    .execute(pool)
+    .await?;
+    Ok(updated.rows_affected() != 0)
 }
 
-/// Recover a single automatic session after its job exited. A native thread
+/// Recover a single session after its job exited. A native thread
 /// can outlive the async future, so a writer able to publish a recording
 /// segment defers recovery. Derivatives of already ready files can finish.
 pub async fn fail_abandoned_session(
@@ -1171,7 +1190,7 @@ pub async fn fail_abandoned_session(
     pool: &SqlitePool,
 ) -> Result<bool> {
     let writing: Option<bool> = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM recording_writers w WHERE w.session_id=s.id AND w.kind IN ('capture','pre_roll')) \
+        "SELECT EXISTS(SELECT 1 FROM recording_writers w WHERE w.session_id=s.id AND w.kind IN ('capture','pre_roll','manual_import')) \
          FROM camera_recording_sessions s WHERE s.id=? AND s.deleted_at IS NULL AND s.status IN ('queued','recording')",
     )
     .bind(session_id)
@@ -1185,7 +1204,7 @@ pub async fn fail_abandoned_session(
 
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let writing: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM recording_writers WHERE session_id=? AND kind IN ('capture','pre_roll'))",
+        "SELECT EXISTS(SELECT 1 FROM recording_writers WHERE session_id=? AND kind IN ('capture','pre_roll','manual_import'))",
     )
     .bind(session_id)
     .fetch_one(&mut *tx)

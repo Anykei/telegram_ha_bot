@@ -1819,6 +1819,8 @@ async fn send_manual_camera_video(
     seconds: u32,
     access: &CameraDeliveryAccess,
 ) -> Result<bool> {
+    use crate::core::camera_recording::ManualArchiveOutcome;
+
     access.check().await?;
     let owner = crate::core::cameras::TemporaryMedia::new()?;
     // Cancellation of the awaiting handler must not remove a directory while
@@ -1840,7 +1842,7 @@ async fn send_manual_camera_video(
         .flatten()
         .unwrap_or(access.config.default_language);
     let caption = match archived {
-        Ok(Some(_)) => format!(
+        Ok(ManualArchiveOutcome::Saved) => format!(
             "{caption}\n📁 {}",
             if lang == crate::i18n::Language::En {
                 "Saved to archive"
@@ -1848,7 +1850,23 @@ async fn send_manual_camera_video(
                 "Сохранено в архив"
             }
         ),
-        Ok(None) => caption.to_owned(),
+        Ok(ManualArchiveOutcome::Pending) => format!(
+            "{caption}\n⏳ {}",
+            if lang == crate::i18n::Language::En {
+                "Archive save is waiting for storage to recover."
+            } else {
+                "Сохранение в архив ожидает восстановления хранилища."
+            }
+        ),
+        Ok(ManualArchiveOutcome::Busy) => format!(
+            "{caption}\n⚠️ {}",
+            if lang == crate::i18n::Language::En {
+                "The archive is busy. Try again later."
+            } else {
+                "Архив занят. Попробуйте позже."
+            }
+        ),
+        Ok(ManualArchiveOutcome::Disabled) => caption.to_owned(),
         Err(error) => {
             log::warn!(
                 "Manual video archive failed: camera={}, error={:#}",

@@ -76,6 +76,7 @@ pub(crate) fn active_file_leases() -> usize {
 
 static WRITER_CAPACITY: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
 static READER_CAPACITY: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
+const MAX_MANUAL_ARCHIVES: usize = 8;
 
 enum FileLeaseAuthorization {
     Segment {
@@ -450,14 +451,27 @@ pub struct RecordingJob {
 
 #[derive(Default)]
 pub(crate) struct RecordingRecovery {
-    pending: dashmap::DashMap<(i64, i64), Arc<tokio::sync::Mutex<PendingSessionRepair>>>,
+    pending: dashmap::DashMap<RecordingRepairKey, Arc<tokio::sync::Mutex<PendingSessionRepair>>>,
+    manual_capacity: std::sync::OnceLock<Arc<Semaphore>>,
     #[cfg(test)]
     faults: RecoveryFaults,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct RecordingRepairKey {
+    automatic_camera: Option<i64>,
+    session_id: i64,
 }
 
 struct PendingSessionRepair {
     message: String,
     publication: Option<CapturePublication>,
+    manual: Option<ManualArchiveRepair>,
+}
+
+struct ManualArchiveRepair {
+    segment_to_finish: Option<(i64, String, i64)>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 #[cfg(test)]
@@ -466,6 +480,7 @@ struct RecoveryFaults {
     publish: InjectedStorageFault,
     publish_reply: InjectedStorageFault,
     repair: InjectedStorageFault,
+    manual_finish_reply: InjectedStorageFault,
     release: InjectedStorageFault,
     capture_fixture: std::sync::Mutex<Option<PathBuf>>,
 }
@@ -537,9 +552,54 @@ impl RecordingRecovery {
         error: &anyhow::Error,
         publication: Option<CapturePublication>,
     ) {
-        let _ = self
-            .pending
-            .entry((job.camera_id, job.session_id))
+        self.register_repair(
+            RecordingRepairKey {
+                automatic_camera: Some(job.camera_id),
+                session_id: job.session_id,
+            },
+            error,
+            publication,
+            None,
+        );
+    }
+
+    fn defer_manual(
+        &self,
+        session_id: i64,
+        error: &anyhow::Error,
+        publication: Option<CapturePublication>,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> bool {
+        let manual = ManualArchiveRepair {
+            segment_to_finish: publication.as_ref().map(|publication| {
+                (
+                    publication.segment_id,
+                    publication.path.clone(),
+                    publication.size,
+                )
+            }),
+            _permit: permit,
+        };
+        self.register_repair(
+            RecordingRepairKey {
+                automatic_camera: None,
+                session_id,
+            },
+            error,
+            publication,
+            Some(manual),
+        )
+    }
+
+    fn register_repair(
+        &self,
+        key: RecordingRepairKey,
+        error: &anyhow::Error,
+        publication: Option<CapturePublication>,
+        manual: Option<ManualArchiveRepair>,
+    ) -> bool {
+        self.pending
+            .entry(key)
             .or_try_insert_with(|| {
                 if crate::core::cameras::native_shutdown_token().is_cancelled() {
                     return Err(());
@@ -547,13 +607,15 @@ impl RecordingRecovery {
                 let message = crate::core::cameras::sanitize_camera_error(error);
                 warn!(
                     "Camera recording session {} interrupted: {message}; recovery queued",
-                    job.session_id
+                    key.session_id
                 );
                 Ok(Arc::new(tokio::sync::Mutex::new(PendingSessionRepair {
                     message,
                     publication,
+                    manual,
                 })))
-            });
+            })
+            .is_ok()
     }
 
     pub(crate) fn clear_on_shutdown(&self) {
@@ -570,14 +632,14 @@ impl RecordingRecovery {
         let repairs: Vec<_> = self
             .pending
             .iter()
-            .filter(|entry| entry.key().0 == camera_id)
+            .filter(|entry| entry.key().automatic_camera == Some(camera_id))
             .map(|entry| (*entry.key(), entry.value().clone()))
             .collect();
         for (key, pending) in repairs {
             ensure!(
                 self.try_repair(config, key, pending).await?,
                 "Camera recording session {} is still waiting for its file writer",
-                key.1
+                key.session_id
             );
         }
         Ok(())
@@ -593,7 +655,7 @@ impl RecordingRecovery {
             if let Err(error) = self.try_repair(config, key, pending).await {
                 warn!(
                     "Camera recording session {} recovery deferred: {error}",
-                    key.1
+                    key.session_id
                 );
             }
         }
@@ -602,10 +664,11 @@ impl RecordingRecovery {
     async fn try_repair(
         &self,
         config: &AppConfig,
-        key: (i64, i64),
+        key: RecordingRepairKey,
         pending: Arc<tokio::sync::Mutex<PendingSessionRepair>>,
     ) -> Result<bool> {
-        let mut repair = pending.lock().await;
+        let mut guard = pending.lock().await;
+        let repair = &mut *guard;
         if !self
             .pending
             .get(&key)
@@ -624,8 +687,11 @@ impl RecordingRecovery {
                         // stale publication can be removed or is already ready.
                         warn!(
                             "Recording publication for session {} rejected: {error}",
-                            key.1
+                            key.session_id
                         );
+                        if let Some(manual) = &mut repair.manual {
+                            manual.segment_to_finish = None;
+                        }
                     }
                     Err(error) => return Err(error),
                 }
@@ -634,11 +700,22 @@ impl RecordingRecovery {
             publication.release(config).await?;
             repair.publication = None;
         }
-        #[cfg(test)]
-        self.faults.repair.check()?;
-        if db::camera_recording_sessions::fail_abandoned_session(key.1, &repair.message, &config.db)
-            .await?
-        {
+        if let Some(manual) = &mut repair.manual {
+            if let Some((segment_id, path, size)) = &manual.segment_to_finish {
+                if finish_manual_publication(config, key.session_id, *segment_id, path, *size)
+                    .await?
+                {
+                    self.pending.remove(&key);
+                    return Ok(true);
+                }
+                warn!(
+                    "Manual recording session {} could not be finalized",
+                    key.session_id
+                );
+                manual.segment_to_finish = None;
+            }
+        }
+        if fail_abandoned_recording(config, key.session_id, &repair.message).await? {
             self.pending.remove(&key);
             return Ok(true);
         }
@@ -1473,6 +1550,13 @@ fn segment_relative_path(camera_id: i64, session_id: i64, segment_index: i64) ->
     )
 }
 
+pub(crate) enum ManualArchiveOutcome {
+    Disabled,
+    Busy,
+    Saved,
+    Pending,
+}
+
 /// Save the captured source once, before Telegram compression. The tracked task
 /// owns its temporary input and completes even if the requesting widget closes.
 pub(crate) async fn archive_manual_clip(
@@ -1481,13 +1565,24 @@ pub(crate) async fn archive_manual_clip(
     user_id: u64,
     seconds: u32,
     source: crate::core::cameras::TemporaryMedia,
-) -> Result<Option<i64>> {
+) -> Result<ManualArchiveOutcome> {
     if !db::cameras::archives_manual_clips(camera_id, &config.db).await? {
-        return Ok(None);
+        return Ok(ManualArchiveOutcome::Disabled);
     }
+    // Reserve capacity before creating a session. Pending imports hold the
+    // same slot and cannot consume all writers used by automatic recording.
+    let Ok(permit) = config
+        .camera_recording_recovery
+        .manual_capacity
+        .get_or_init(|| Arc::new(Semaphore::new(MAX_MANUAL_ARCHIVES)))
+        .clone()
+        .try_acquire_owned()
+    else {
+        return Ok(ManualArchiveOutcome::Busy);
+    };
     let (tx, rx) = tokio::sync::oneshot::channel();
     crate::core::cameras::spawn_media_task(async move {
-        let result = store_manual_clip(&config, camera_id, user_id, seconds, source).await;
+        let result = store_manual_clip(&config, camera_id, user_id, seconds, source, permit).await;
         let _ = tx.send(result);
     })?;
     rx.await.context("Manual archive task stopped")?
@@ -1499,7 +1594,8 @@ async fn store_manual_clip(
     user_id: u64,
     seconds: u32,
     source: crate::core::cameras::TemporaryMedia,
-) -> Result<Option<i64>> {
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Result<ManualArchiveOutcome> {
     let retention = db::settings::get_u32_or(
         db::settings::CAMERA_RECORDING_DEFAULT_RETENTION_DAYS,
         30,
@@ -1511,60 +1607,160 @@ async fn store_manual_clip(
     )
     .await?
     else {
-        return Ok(None);
+        return Ok(ManualArchiveOutcome::Disabled);
     };
+
+    let mut publication =
+        match copy_manual_recording(config, camera_id, session, seconds, source).await {
+            Ok(publication) => publication,
+            Err(error) => {
+                abandon_manual_recording(config, session, &error, permit).await;
+                return Err(error);
+            }
+        };
     let result = async {
-        let segment = db::camera_recording_segments::create_segment(
-            session,
-            camera_id,
-            1,
-            i64::from(seconds),
-            &config.db,
-        )
-        .await?;
-        let relative = segment_relative_path(camera_id, session, 1);
-        register_recording_paths(segment, &relative, &config.db).await?;
-        let writer = WriterLease::begin(segment, "manual_import", &config.db).await?;
-        let result = FILE_WRITER
-            .scope(writer.clone(), async {
-                let final_path = Path::new(&config.camera_recording_storage_root).join(&relative);
-                let tmp_path = tmp_segment_path(&final_path);
-                let size = crate::core::cameras::run_recording_io_job(move || {
-                    crate::core::cameras::check_native_cancelled()?;
-                    std::fs::create_dir_all(
-                        final_path.parent().context("Archive directory missing")?,
-                    )?;
-                    let size = std::fs::copy(source.path(), &tmp_path)?;
-                    ensure!(size > 0, "Manual recording is empty");
-                    std::fs::rename(&tmp_path, &final_path)?;
-                    Ok(i64::try_from(size)?)
-                })
-                .await?;
-                db::camera_recording_segments::mark_ready(
-                    segment,
-                    &relative,
-                    size,
-                    Utc::now(),
-                    &config.db,
-                )
-                .await
-            })
-            .await;
-        writer.finish().await?;
-        result?;
+        publication.publish(config).await?;
+        publication.settled = true;
+        publication.release(config).await?;
         ensure!(
-            db::camera_recording_sessions::mark_ready_if_due(session, Utc::now(), &config.db)
-                .await?,
-            "Manual recording was removed before completion"
+            finish_manual_publication(
+                config,
+                session,
+                publication.segment_id,
+                &publication.path,
+                publication.size
+            )
+            .await?,
+            db::camera_recording_segments::PublicationRejected,
         );
-        Ok(Some(session))
+        Ok(ManualArchiveOutcome::Saved)
     }
     .await;
-    if let Err(ref error) = result {
-        let _ = db::camera_recording_sessions::mark_failed(session, &error.to_string(), &config.db)
-            .await;
+    match result {
+        Err(error)
+            if is_recording_storage_error(&error) || is_transient_recording_db_error(&error) =>
+        {
+            if config.camera_recording_recovery.defer_manual(
+                session,
+                &error,
+                Some(publication),
+                permit,
+            ) {
+                Ok(ManualArchiveOutcome::Pending)
+            } else {
+                Err(error)
+            }
+        }
+        Err(error) => {
+            drop(publication);
+            abandon_manual_recording(config, session, &error, permit).await;
+            Err(error)
+        }
+        result => result,
     }
-    result
+}
+
+async fn copy_manual_recording(
+    config: &AppConfig,
+    camera_id: i64,
+    session: i64,
+    seconds: u32,
+    source: crate::core::cameras::TemporaryMedia,
+) -> Result<CapturePublication> {
+    let segment_id = db::camera_recording_segments::create_segment(
+        session,
+        camera_id,
+        1,
+        i64::from(seconds),
+        &config.db,
+    )
+    .await?;
+    let path = segment_relative_path(camera_id, session, 1);
+    register_recording_paths(segment_id, &path, &config.db).await?;
+    let writer = WriterLease::begin(segment_id, "manual_import", &config.db).await?;
+    let final_path = Path::new(&config.camera_recording_storage_root).join(&path);
+    let tmp_path = tmp_segment_path(&final_path);
+    let receipt = Arc::new(std::sync::OnceLock::new());
+    let native_receipt = receipt.clone();
+    let copied = FILE_WRITER
+        .scope(
+            writer.clone(),
+            crate::core::cameras::run_recording_io_job(move || {
+                crate::core::cameras::check_native_cancelled()?;
+                std::fs::create_dir_all(final_path.parent().context("Archive directory missing")?)?;
+                let size = i64::try_from(std::fs::copy(source.path(), &tmp_path)?)?;
+                ensure!(size > 0, "Manual recording is empty");
+                crate::core::cameras::check_native_cancelled()?;
+                std::fs::rename(&tmp_path, &final_path)?;
+                // The native wrapper may observe cancellation after rename.
+                let _ = native_receipt.set(size);
+                Ok(size)
+            }),
+        )
+        .await;
+    let size = match (receipt.get(), copied) {
+        (Some(size), _) => *size,
+        (None, Ok(size)) => size,
+        (None, Err(error)) => {
+            // Release before failure cleanup when the native copy has exited.
+            // A surviving native owner will release its lease on drop.
+            if Arc::strong_count(&writer.0) == 1 {
+                let _ = writer.finish().await;
+            }
+            return Err(error);
+        }
+    };
+    Ok(CapturePublication {
+        segment_id,
+        path,
+        size,
+        completed_at: Utc::now(),
+        writer,
+        settled: false,
+    })
+}
+
+async fn finish_manual_publication(
+    config: &AppConfig,
+    session: i64,
+    segment: i64,
+    path: &str,
+    size: i64,
+) -> Result<bool> {
+    let finished = db::camera_recording_sessions::finish_manual_session(
+        session, segment, path, size, &config.db,
+    )
+    .await?;
+    #[cfg(test)]
+    config
+        .camera_recording_recovery
+        .faults
+        .manual_finish_reply
+        .check()?;
+    Ok(finished)
+}
+
+async fn abandon_manual_recording(
+    config: &AppConfig,
+    session: i64,
+    error: &anyhow::Error,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    let message = crate::core::cameras::sanitize_camera_error(error);
+    if !matches!(
+        fail_abandoned_recording(config, session, &message).await,
+        Ok(true)
+    ) {
+        config
+            .camera_recording_recovery
+            .defer_manual(session, error, None, permit);
+    }
+}
+
+async fn fail_abandoned_recording(config: &AppConfig, session: i64, message: &str) -> Result<bool> {
+    #[cfg(test)]
+    config.camera_recording_recovery.faults.repair.check()?;
+    db::camera_recording_sessions::fail_abandoned_session(session, message, &config.db).await
 }
 
 fn tmp_segment_path(final_path: &Path) -> PathBuf {
@@ -3228,7 +3424,10 @@ mod ownership_tests {
         assert!(is_recording_storage_error(&error), "{error:#}");
         let pending = recovery
             .pending
-            .get(&(1, session_id))
+            .get(&RecordingRepairKey {
+                automatic_camera: Some(1),
+                session_id,
+            })
             .unwrap()
             .value()
             .clone();
@@ -3340,6 +3539,232 @@ mod ownership_tests {
         assert_eq!(
             tokio::fs::read(owner.path().with_file_name("segment.mp4")).await?,
             vec![0; 4096]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn manual_archives_recover_published_file_and_finalize_exact_sessions() -> Result<()> {
+        use crate::db::camera_recording_rules::{self as rules, ConditionOperator};
+        use crate::db::{
+            camera_recording_segments as segments, camera_recording_sessions as sessions,
+        };
+
+        let _pool_test = crate::core::cameras::NATIVE_POOL_TEST_LOCK.lock().await;
+        let options = SqlitePoolOptions::new().max_connections(4);
+        let (mut config, _owner, _, _) = fixture_with_pool(true, Some(options)).await?;
+        let (recording_tx, mut jobs) = mpsc::channel(1);
+        Arc::get_mut(&mut config).unwrap().camera_recording_tx = recording_tx;
+        sqlx::query("UPDATE cameras SET archive_manual_clips=1 WHERE id=1")
+            .execute(&config.db)
+            .await?;
+        rules::add_condition(
+            rules::NewRecordingCondition {
+                rule_id: 1,
+                entity_id: "binary_sensor.door",
+                operator: ConditionOperator::ChangedTo,
+                from_state: None,
+                to_state: Some("on"),
+                value: None,
+            },
+            &config.db,
+        )
+        .await?;
+        let source = crate::core::cameras::TemporaryMedia::new()?;
+        let now = Utc::now();
+        crate::core::camera_pre_roll::prepared_history_for_test(now, 5)?
+            .write_archive_to_file(1, 5, now, now, source.path().to_path_buf())
+            .await?;
+        let original = tokio::fs::read(source.path()).await?;
+        let size = i64::try_from(original.len())?;
+        let recovery = &config.camera_recording_recovery;
+
+        recovery.faults.publish.set(13);
+        assert!(matches!(
+            archive_manual_clip(config.clone(), 1, 42, 5, source.clone()).await?,
+            ManualArchiveOutcome::Pending
+        ));
+        let (key, pending) = {
+            let entry = recovery.pending.iter().next().unwrap();
+            (*entry.key(), entry.value().clone())
+        };
+        assert_eq!(key.automatic_camera, None);
+        let (segment, path) = {
+            let pending = pending.lock().await;
+            let publication = pending.publication.as_ref().unwrap();
+            (publication.segment_id, publication.path.clone())
+        };
+        assert_eq!(
+            tokio::fs::read(recording_file_path(&config, &path)).await?,
+            original
+        );
+        assert!(
+            !sessions::fail_abandoned_session(key.session_id, "interrupted", &config.db).await?
+        );
+        assert!(segments::list_ready_segments(key.session_id, &config.db)
+            .await?
+            .is_empty());
+
+        // A manual pending import must not delay admission of automatic jobs.
+        crate::core::camera_recording_matcher::process_event(
+            config.clone(),
+            &crate::ha::NotifyEvent {
+                entity_id: "binary_sensor.door".into(),
+                old_state: "off".into(),
+                new_state: "on".into(),
+                friendly_name: "Door".into(),
+                device_class: None,
+                received_at: now,
+            },
+        )
+        .await?;
+        assert_ne!(jobs.try_recv()?.session_id, key.session_id);
+        recovery.faults.publish.set(0);
+        recovery.faults.publish_reply.set(10);
+        crate::core::maintenance::cleanup_camera_recordings(&config).await;
+        let part = segments::get_segment(segment, &config.db).await?.unwrap();
+        assert_eq!(part.status, "ready");
+        assert_eq!(part.file_path.as_deref(), Some(path.as_str()));
+        assert_eq!(part.size_bytes, Some(size));
+        assert!(
+            !sessions::finish_manual_session(key.session_id, segment, &path, size, &config.db)
+                .await?
+        );
+        recovery.faults.publish_reply.set(0);
+        recovery.faults.release.set(10);
+        crate::core::maintenance::cleanup_camera_recordings(&config).await;
+        assert!(recovery.pending.contains_key(&key));
+
+        // The native import has stopped. A derivative and a backwards clock
+        // must not prevent finalizing this already complete file.
+        let derivative = WriterLease::begin_derivative(&path, "preview", &config.db).await?;
+        sqlx::query("UPDATE camera_recording_sessions SET stop_after_at=? WHERE id=?")
+            .bind(now + Duration::days(1))
+            .bind(key.session_id)
+            .execute(&config.db)
+            .await?;
+        recovery.faults.release.set(0);
+        recovery.faults.manual_finish_reply.set(13);
+        crate::core::maintenance::cleanup_camera_recordings(&config).await;
+        assert_eq!(
+            sessions::get_session(key.session_id, &config.db)
+                .await?
+                .unwrap()
+                .status,
+            "ready"
+        );
+        assert!(recovery.pending.contains_key(&key));
+
+        recovery.faults.manual_finish_reply.set(0);
+        assert!(matches!(
+            archive_manual_clip(config.clone(), 1, 42, 5, source.clone()).await?,
+            ManualArchiveOutcome::Saved
+        ));
+        crate::core::maintenance::cleanup_camera_recordings(&config).await;
+        assert!(recovery.pending.is_empty());
+        let ready = segments::list_ready_segments(key.session_id, &config.db).await?;
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].file_path.as_deref(), Some(path.as_str()));
+        assert_eq!(
+            tokio::fs::read(recording_file_path(&config, &path)).await?,
+            original
+        );
+        assert!(
+            !sessions::finish_manual_session(
+                key.session_id,
+                segment,
+                "changed.mp4",
+                size,
+                &config.db
+            )
+            .await?
+        );
+        assert!(
+            !sessions::finish_manual_session(key.session_id, segment, &path, size + 1, &config.db)
+                .await?
+        );
+        let accounted: Vec<i64> = sqlx::query_scalar(
+            "SELECT f.size_bytes FROM recording_files f JOIN camera_recording_sessions r ON r.id=f.session_id WHERE r.rule_id IS NULL AND f.size_bytes>0 ORDER BY r.id",
+        ).fetch_all(&config.db).await?;
+        assert_eq!(accounted, vec![size, size]);
+        derivative.finish().await?;
+
+        recovery.faults.manual_finish_reply.set(13);
+        assert!(matches!(
+            archive_manual_clip(config.clone(), 1, 42, 5, source).await?,
+            ManualArchiveOutcome::Pending
+        ));
+        let deleted_key = *recovery.pending.iter().next().unwrap().key();
+        let ready = segments::list_ready_segments(deleted_key.session_id, &config.db).await?;
+        let deleted_path = ready[0].file_path.as_deref().unwrap();
+        // Deletion wins after the finalization commit, even if its reply was lost.
+        assert!(delete_recording_session_files(&config, deleted_key.session_id).await?);
+        recovery.faults.manual_finish_reply.set(0);
+        crate::core::maintenance::cleanup_camera_recordings(&config).await;
+        assert!(recovery.pending.is_empty());
+        assert!(sessions::get_session(deleted_key.session_id, &config.db)
+            .await?
+            .is_none());
+        assert!(!recording_file_path(&config, deleted_path).exists());
+        assert!(recording_file_path(&config, &path).exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn manual_archives_bound_pending_failures_without_a_publishable_file() -> Result<()> {
+        let _pool_test = crate::core::cameras::NATIVE_POOL_TEST_LOCK.lock().await;
+        let (config, _owner, _, _) = fixture(true).await?;
+        sqlx::query("UPDATE cameras SET archive_manual_clips=1 WHERE id=1")
+            .execute(&config.db)
+            .await?;
+        let recovery = &config.camera_recording_recovery;
+        recovery.faults.repair.set(13);
+        let missing_source = crate::core::cameras::TemporaryMedia::new()?;
+        assert!(
+            archive_manual_clip(config.clone(), 1, 42, 5, missing_source.clone())
+                .await
+                .is_err()
+        );
+        let key = {
+            let entry = recovery.pending.iter().next().unwrap();
+            *entry.key()
+        };
+        let capacity = recovery.manual_capacity.get().unwrap().clone();
+        assert_eq!(capacity.available_permits(), MAX_MANUAL_ARCHIVES - 1);
+        let remaining = capacity
+            .clone()
+            .try_acquire_many_owned(u32::try_from(MAX_MANUAL_ARCHIVES - 1)?)?;
+        assert!(matches!(
+            archive_manual_clip(config.clone(), 1, 42, 5, missing_source).await?,
+            ManualArchiveOutcome::Busy
+        ));
+        let manual_sessions: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM camera_recording_sessions WHERE rule_id IS NULL",
+        )
+        .fetch_one(&config.db)
+        .await?;
+        assert_eq!(manual_sessions, 1);
+        drop(remaining);
+
+        recovery.faults.repair.set(0);
+        tokio::time::timeout(StdDuration::from_secs(3), async {
+            while !recovery.pending.is_empty() {
+                crate::core::maintenance::cleanup_camera_recordings(&config).await;
+                tokio::time::sleep(StdDuration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        assert_eq!(capacity.available_permits(), MAX_MANUAL_ARCHIVES);
+        assert_eq!(
+            db::camera_recording_sessions::get_session(key.session_id, &config.db)
+                .await?
+                .unwrap()
+                .status,
+            "failed"
+        );
+        assert_eq!(
+            db::camera_recording_segments::pending_file_count(&config.db).await?,
+            0
         );
         Ok(())
     }
