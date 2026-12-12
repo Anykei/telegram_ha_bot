@@ -812,9 +812,12 @@ pub async fn list_due_action_schedules(
         LEFT JOIN ha_native_targets h
           ON s.target_type = 'ha_native' AND s.target_id = h.id
         WHERE s.enabled = 1
-          AND s.time_minute = ?
-          AND (s.days_mask & ?) != 0
-          AND COALESCE(s.last_run_at, '') != ?
+          AND s.time_minute = ?1
+          AND (s.days_mask & ?2) != 0
+          AND COALESCE(s.last_run_at, '') != ?3
+          AND NOT EXISTS (
+              SELECT 1 FROM action_schedule_runs r WHERE r.schedule_id = s.id AND r.local_run_key = ?3
+          )
           AND (
               (s.target_type = 'bot_group' AND g.id IS NOT NULL AND g.enabled = 1)
               OR
@@ -928,41 +931,7 @@ mod tests {
             .max_connections(1)
             .connect("sqlite::memory:")
             .await?;
-        sqlx::query(
-            r#"
-            CREATE TABLE rooms (
-                id INTEGER PRIMARY KEY,
-                area TEXT NOT NULL UNIQUE,
-                alias TEXT,
-                hide INTEGER NOT NULL DEFAULT 0
-            )
-            "#,
-        )
-        .execute(&pool)
-        .await?;
-        sqlx::query(
-            r#"
-            CREATE TABLE devices (
-                id INTEGER PRIMARY KEY,
-                room_id INTEGER NOT NULL,
-                entity_id TEXT NOT NULL UNIQUE,
-                alias TEXT,
-                ha_name TEXT,
-                device_class TEXT,
-                device_domain TEXT,
-                archived INTEGER NOT NULL DEFAULT 0
-            )
-            "#,
-        )
-        .execute(&pool)
-        .await?;
-        for statement in include_str!("../../migrations/20260607110000_add_action_groups.sql")
-            .split(';')
-            .map(str::trim)
-            .filter(|statement| !statement.is_empty())
-        {
-            sqlx::query(statement).execute(&pool).await?;
-        }
+        sqlx::migrate!("./migrations").run(&pool).await?;
         Ok(pool)
     }
 
