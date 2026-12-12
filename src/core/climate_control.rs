@@ -21,6 +21,7 @@ pub enum TemperatureCommand {
 }
 
 pub struct TemperatureResult {
+    pub(crate) entity_id: String,
     pub target: f32,
     pub unit: String,
 }
@@ -399,6 +400,7 @@ async fn execute(
         }
     }
     Ok(TemperatureResult {
+        entity_id: request.entity_id.clone(),
         target,
         unit: entity
             .attributes

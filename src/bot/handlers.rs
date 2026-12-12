@@ -824,7 +824,7 @@ async fn apply_command_execution_cancellable(
             }
         }
         CommandExecution::SendCameraSnapshot { camera_id } => {
-            spawn_camera_snapshot(bot.clone(), chat_id, user_id, camera_id, config);
+            spawn_camera_snapshot(bot.clone(), chat_id, user_id, camera_id, config, None)?;
         }
         CommandExecution::SendCameraClip { camera_id, seconds } => {
             spawn_video_delivery(
@@ -931,62 +931,208 @@ fn admin_opens_text_form(payload: &AdminPayload) -> bool {
     }
 }
 
+pub(super) struct CallbackSlots {
+    view: db::user::AdmissionTaskSlot,
+    media: Option<db::user::AdmissionTaskSlot>,
+}
+
+impl CallbackSlots {
+    pub(super) fn reserve_view() -> Option<Self> {
+        Some(Self {
+            view: db::user::reserve_admission_task()?,
+            media: None,
+        })
+    }
+
+    pub(super) fn reserve(payload: &Payload) -> Option<Self> {
+        let view = db::user::reserve_admission_task()?;
+        let media = if VideoTarget::from_payload(payload).is_some()
+            || matches!(
+                payload,
+                Payload::Camera(CameraPayload::Snapshot { .. })
+                    | Payload::Admin(AdminPayload::RoomCameraSnapshot { .. })
+            ) {
+            Some(db::user::reserve_admission_task()?)
+        } else {
+            None
+        };
+        Some(Self { view, media })
+    }
+}
+
+pub(super) struct QueuedCallbackTemperature {
+    room: i64,
+    device: i64,
+    generation: String,
+    reply: crate::core::climate_control::TemperatureReply,
+}
+
+pub(super) async fn enqueue_callback_temperature(
+    config: &Arc<AppConfig>,
+    user_id: u64,
+    payload: &Payload,
+) -> Result<Option<QueuedCallbackTemperature>> {
+    let Some((room, device, command)) = payload.temperature_command() else {
+        return Ok(None);
+    };
+    // Critical targets still go through the ordinary confirmation route.
+    if super::confirmations::is_critical_device(device, config)
+        .await
+        .unwrap_or(true)
+    {
+        return Ok(None);
+    }
+    let generation = db::admission_generation(user_id, &config.db)
+        .await?
+        .context("Access revoked")?;
+    let reply = db::user::with_admission(
+        db::user::Admission {
+            user_id,
+            generation: generation.clone(),
+        },
+        config
+            .climate_controls
+            .enqueue(config.clone(), user_id, device, command),
+    )
+    .await?;
+    Ok(Some(QueuedCallbackTemperature {
+        room,
+        device,
+        generation,
+        reply,
+    }))
+}
+
+impl QueuedCallbackTemperature {
+    async fn deliver(
+        self,
+        bot: &Bot,
+        (chat, message): (ChatId, MessageId),
+        user: u64,
+        config: &Arc<AppConfig>,
+        token: &tokio_util::sync::CancellationToken,
+        origin: Option<Payload>,
+    ) -> Result<()> {
+        let outcome = self
+            .reply
+            .await
+            .context("Climate command worker stopped")
+            .and_then(|result| result);
+        let source =
+            outcome
+                .as_ref()
+                .ok()
+                .map(|result| crate::core::types::DisplaySource::Device {
+                    id: self.device,
+                    entity_id: result.entity_id.clone(),
+                });
+        let receipt_allowed = async || -> Result<bool> {
+            if chat.0 != user as i64 {
+                return Ok(false);
+            }
+            let visible = if let Some(source) = &source {
+                super::view_access::sources_allowed(std::slice::from_ref(source), user, config)
+                    .await
+            } else {
+                db::access::can_view_device(user, user == config.root_user, self.device, &config.db)
+                    .await
+            }?;
+            Ok(visible
+                && db::user::admission_is_current(user, &self.generation, &config.db).await?)
+        };
+        let lang = db::get_user_language(user, &config.db)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(config.default_language);
+        let receipt = match &outcome {
+            Ok(result) => crate::bot::screens::control::temperature_command_notice(lang, result),
+            Err(error) => {
+                log::warn!("Temperature command failed for user {user}: {error}");
+                crate::i18n::t(lang, "control.action_failed").into()
+            }
+        };
+        if !receipt_allowed().await? {
+            return Ok(());
+        }
+        let payload = origin.unwrap_or(Payload::Control(ControlPayload::DeviceControl {
+            room: self.room,
+            device: self.device,
+        }));
+        let view = tokio::select! {
+            biased;
+            _ = token.cancelled() => None,
+            view = router(payload, user, config.clone()) => view.ok(),
+        };
+        let mut delivered = false;
+        if let Some(mut view) = view {
+            view.displayed_resources.extend(source.clone());
+            if outcome.is_ok() {
+                view.notice = Some(receipt.clone());
+            } else {
+                view.alert = Some(receipt.clone());
+            }
+            if update_view_observed(
+                bot,
+                chat,
+                message,
+                user,
+                view,
+                config.clone(),
+                ViewUpdateObservation {
+                    cancellation: Some(token),
+                    delivered: Some(&mut delivered),
+                },
+            )
+            .await
+            .is_err()
+            {
+                log::warn!("Climate view receipt failed for user {user}");
+            }
+        }
+        if !delivered && receipt_allowed().await? {
+            bot.send_message(chat, receipt)
+                .await
+                .map_err(|_| anyhow::anyhow!("Climate chat receipt failed"))?;
+        }
+        Ok(())
+    }
+}
+
 /// Основной диспетчер нажатий на кнопки.
 pub async fn handle_callback(
     bot: Bot,
-    mut q: CallbackQuery,
+    q: CallbackQuery,
     config: Arc<AppConfig>,
     dialogue: MyDialogue,
 ) -> Result<()> {
     let user_id = q.from.id.0;
     let widget = super::html_ui::is_widget(&q);
-    let widget_transition = if widget {
-        let Some((data, transition)) =
-            super::html_ui::resolve_for_callback(&bot, &q, &config).await?
-        else {
+    let (payload, slots, widget_transition, widget_temperature) = if widget {
+        let Some(accepted) = super::html_ui::resolve_for_callback(&bot, &q, &config).await? else {
             return Ok(());
         };
-        q.data = Some(data);
-        transition
+        (
+            accepted.payload,
+            accepted.slots,
+            accepted.transition,
+            accepted.temperature,
+        )
     } else {
-        None
-    };
-    let data = q.data.as_ref().context("No callback data")?;
-    let msg = q.message.as_ref().context("Message missing")?;
-
-    // 2. Декодирование (Infallible logic)
-    let payload = match Payload::from_string(data) {
-        Ok(payload) => payload,
-        Err(_) => {
-            if !super::html_ui::is_widget(&q) {
+        let data = q.data.as_ref().context("No callback data")?;
+        let payload = match Payload::from_string(data) {
+            Ok(payload) => payload,
+            Err(_) => {
                 let _ = super::html_ui::answer(
                     &bot,
                     &q,
                     "Кнопка устарела. Откройте меню командой /start.",
                 )
                 .await;
+                return Ok(());
             }
-            return Ok(());
-        }
-    };
-    if matches!(
-        &payload,
-        Payload::Control(crate::bot::router::ControlPayload::QuickAction {
-            cmd: crate::bot::router::DeviceCmd::ExportChart,
-            ..
-        })
-    ) {
-        return super::html_ui::chart_export::send(&bot, &q, &config, &payload).await;
-    }
-    let media_delivery = VideoTarget::from_payload(&payload).is_some()
-        || matches!(
-            &payload,
-            Payload::Camera(CameraPayload::Snapshot { .. })
-                | Payload::Admin(AdminPayload::RoomCameraSnapshot { .. })
-        );
-    // Native camera delivery can need a media worker as well as a view worker.
-    let slot = if !super::html_ui::is_widget(&q) && !media_delivery {
-        let Some(slot) = db::user::reserve_admission_task() else {
+        };
+        let Some(slots) = CallbackSlots::reserve(&payload) else {
             let _ = super::html_ui::reject(
                 &bot,
                 &q,
@@ -995,10 +1141,20 @@ pub async fn handle_callback(
             .await;
             return Ok(());
         };
-        Some(slot)
-    } else {
-        None
+        (payload, slots, None, None)
     };
+    let msg = q.message.as_ref().context("Message missing")?;
+    let CallbackSlots { view: slot, media } = slots;
+    if matches!(
+        &payload,
+        Payload::Control(ControlPayload::QuickAction {
+            cmd: DeviceCmd::ExportChart,
+            ..
+        })
+    ) {
+        let _slot = slot;
+        return super::html_ui::chart_export::send(&bot, &q, &config, &payload).await;
+    }
     if !super::html_ui::is_widget(&q)
         && matches!(&payload, Payload::Control(ControlPayload::QuickAction { cmd, .. })
             if crate::bot::router::action_requires_control(cmd))
@@ -1040,40 +1196,21 @@ pub async fn handle_callback(
         .or_insert_with(|| dialogue.clone());
     let is_chart = payload.is_chart_navigation();
     let lang = db::get_user_language(user_id, &config.db)
-        .await?
+        .await
+        .ok()
+        .flatten()
         .unwrap_or(config.default_language);
-    let temperature = payload.temperature_command();
-    // Critical targets go through the router's persisted confirmation screen.
-    // Fail closed on a DB error; the router will render a recoverable error.
-    let temperature = if let Some((_, device, _)) = temperature {
-        if super::confirmations::is_critical_device(device, &config)
-            .await
-            .unwrap_or(true)
-        {
-            None
-        } else {
-            temperature
-        }
+    let temperature_request = if widget {
+        widget_temperature
     } else {
-        None
-    };
-    let temperature_request = if let Some((room, device, command)) = temperature {
-        match config
-            .climate_controls
-            .enqueue(config.clone(), user_id, device, command)
-            .await
-        {
-            Ok(reply) => Some((room, device, reply)),
+        match enqueue_callback_temperature(&config, user_id, &payload).await {
+            Ok(temperature) => temperature,
             Err(_) => {
-                if !super::html_ui::is_widget(&q) {
-                    let _ = super::html_ui::answer(&bot, &q, crate::i18n::t(lang, "climate.busy"))
-                        .await;
-                }
+                let _ =
+                    super::html_ui::reject(&bot, &q, crate::i18n::t(lang, "climate.busy")).await;
                 return Ok(());
             }
         }
-    } else {
-        None
     };
     let is_background_view = is_chart
         || payload.is_device_view()
@@ -1100,45 +1237,26 @@ pub async fn handle_callback(
         let update = TrackedViewUpdate::new(&config, user_id, form_transition);
         let chat_id = msg.chat().id;
         let message_id = msg.id();
-        start_callback_work(slot, async move {
+        start_callback_work(Some(slot), async move {
             let token = update.token.clone();
             let result = async {
-                // Accepted temperature commands execute once in device order.
-                // Cancellation only prevents their old screen from replacing
-                // newer navigation; it never interrupts an in-flight HA call.
-                let (payload, temperature_result) =
-                    if let Some((room, device, reply)) = temperature_request {
-                        let outcome = reply.await.context("Climate command worker stopped")?;
-                        (
-                            write_origin.unwrap_or(Payload::Control(
-                                crate::bot::router::ControlPayload::DeviceControl { room, device },
-                            )),
-                            Some(outcome),
+                if let Some(temperature) = temperature_request {
+                    return temperature
+                        .deliver(
+                            &bot,
+                            (chat_id, message_id),
+                            user_id,
+                            &config,
+                            &token,
+                            write_origin,
                         )
-                    } else {
-                        (payload, None)
-                    };
-                if let Some(Err(error)) = &temperature_result {
-                    log::warn!("Temperature command failed for user {}: {}", user_id, error);
+                        .await;
                 }
-                let mut view = tokio::select! {
+                let view = tokio::select! {
                     biased;
                     _ = token.cancelled() => return Ok(()),
                     result = router(payload, user_id, config.clone()) => result?,
                 };
-                if let Some(outcome) = temperature_result {
-                    match outcome {
-                        Ok(result) => {
-                            view.notice =
-                                Some(crate::bot::screens::control::temperature_command_notice(
-                                    lang, &result,
-                                ))
-                        }
-                        Err(_) => {
-                            view.alert = Some(crate::i18n::t(lang, "control.action_failed").into());
-                        }
-                    }
-                }
                 update_view_cancellable(
                     &bot,
                     chat_id,
@@ -1178,7 +1296,7 @@ pub async fn handle_callback(
         let update = TrackedViewUpdate::new(&config, user_id, form_transition);
         let chat_id = msg.chat().id;
         let message_id = msg.id();
-        start_callback_work(slot, async move {
+        start_callback_work(Some(slot), async move {
             let token = update.token.clone();
             let result = handle_command_callback(
                 &bot,
@@ -1215,7 +1333,7 @@ pub async fn handle_callback(
         let update = TrackedViewUpdate::new(&config, user_id, form_transition);
         let chat = msg.chat().id;
         let message = msg.id();
-        start_callback_work(slot, async move {
+        start_callback_work(Some(slot), async move {
             let token = update.token.clone();
             let result = async {
                 let payload = super::confirmations::prepare_legacy_callback(
@@ -1281,13 +1399,14 @@ pub async fn handle_callback(
         user_id,
         payload,
         &config,
-        super::html_ui::is_widget(&q),
+        widget,
+        media,
     )
     .await?;
     let update = TrackedViewUpdate::new(&config, user_id, form_transition);
     let chat_id = msg.chat().id;
     let message_id = msg.id();
-    start_callback_work(slot, async move {
+    start_callback_work(Some(slot), async move {
         let token = update.token.clone();
         let result = async {
             let view = router(payload, user_id, config.clone()).await?;
@@ -1466,6 +1585,7 @@ async fn handle_camera_media_action(
     payload: Payload,
     config: &Arc<AppConfig>,
     widget: bool,
+    media_slot: Option<db::user::AdmissionTaskSlot>,
 ) -> Result<(Payload, Option<tokio::sync::oneshot::Sender<()>>)> {
     if let Some(target) = VideoTarget::from_payload(&payload) {
         let next = match payload {
@@ -1478,7 +1598,7 @@ async fn handle_camera_media_action(
             return Ok((next, None));
         }
         let (rendered, settled) = tokio::sync::oneshot::channel();
-        spawn_video_delivery(
+        spawn_video_delivery_with_slot(
             chat_id,
             user_id,
             target,
@@ -1488,6 +1608,7 @@ async fn handle_camera_media_action(
                 widget,
                 rendered: Some(settled),
             },
+            media_slot,
         )
         .await?;
         return Ok((next, Some(rendered)));
@@ -1495,12 +1616,26 @@ async fn handle_camera_media_action(
 
     let next = match payload {
         Payload::Camera(CameraPayload::Snapshot { id }) => {
-            spawn_camera_snapshot(bot.clone(), chat_id, user_id, id, config.clone());
+            spawn_camera_snapshot(
+                bot.clone(),
+                chat_id,
+                user_id,
+                id,
+                config.clone(),
+                media_slot,
+            )?;
             Payload::Camera(CameraPayload::CameraDetail { id })
         }
         Payload::Admin(AdminPayload::RoomCameraSnapshot { room, camera }) => {
             if user_id == config.root_user {
-                spawn_camera_snapshot(bot.clone(), chat_id, user_id, camera, config.clone());
+                spawn_camera_snapshot(
+                    bot.clone(),
+                    chat_id,
+                    user_id,
+                    camera,
+                    config.clone(),
+                    media_slot,
+                )?;
             }
             Payload::Admin(AdminPayload::RoomCameraDetail { room, camera })
         }
@@ -1515,8 +1650,9 @@ fn spawn_camera_snapshot(
     user_id: u64,
     camera_id: i64,
     config: Arc<AppConfig>,
-) {
-    crate::db::user::spawn_with_admission(async move {
+    media_slot: Option<db::user::AdmissionTaskSlot>,
+) -> Result<()> {
+    start_callback_work(media_slot, async move {
         if let Err(error) = send_camera_snapshot(&bot, chat_id, user_id, camera_id, &config).await {
             log::warn!(
                 "Failed to send camera snapshot for user {} camera {}: {}",
@@ -1525,7 +1661,7 @@ fn spawn_camera_snapshot(
                 error
             );
         }
-    });
+    })
 }
 
 async fn spawn_video_delivery(
@@ -1534,6 +1670,17 @@ async fn spawn_video_delivery(
     target: VideoTarget,
     config: Arc<AppConfig>,
     receipt: VideoReceipt,
+) -> Result<()> {
+    spawn_video_delivery_with_slot(chat_id, user_id, target, config, receipt, None).await
+}
+
+async fn spawn_video_delivery_with_slot(
+    chat_id: ChatId,
+    user_id: u64,
+    target: VideoTarget,
+    config: Arc<AppConfig>,
+    receipt: VideoReceipt,
+    media_slot: Option<db::user::AdmissionTaskSlot>,
 ) -> Result<()> {
     // Acquire admission and the overlap guard before the callback renders its receipt.
     let access = CameraDeliveryAccess::new(chat_id, user_id, target.camera(), &config).await?;
@@ -1547,7 +1694,7 @@ async fn spawn_video_delivery(
     ) else {
         return Ok(());
     };
-    crate::db::user::spawn_with_admission(async move {
+    start_callback_work(media_slot, async move {
         let result = match target {
             VideoTarget::Clip { camera, seconds } => {
                 send_camera_clip(&bot, chat_id, user_id, camera, seconds, &config, &access).await
@@ -1568,8 +1715,7 @@ async fn spawn_video_delivery(
             }
         };
         operation.complete(outcome).await;
-    });
-    Ok(())
+    })
 }
 
 pub fn spawn_camera_health_check(user_id: u64, camera_id: i64, config: Arc<AppConfig>) {
@@ -3134,6 +3280,38 @@ pub(crate) async fn update_view_cancellable(
     config: Arc<AppConfig>,
     cancellation: Option<&tokio_util::sync::CancellationToken>,
 ) -> anyhow::Result<()> {
+    update_view_observed(
+        bot,
+        chat_id,
+        message_id,
+        user_id,
+        view,
+        config,
+        ViewUpdateObservation {
+            cancellation,
+            delivered: None,
+        },
+    )
+    .await
+}
+
+struct ViewUpdateObservation<'a> {
+    cancellation: Option<&'a tokio_util::sync::CancellationToken>,
+    delivered: Option<&'a mut bool>,
+}
+
+async fn update_view_observed(
+    bot: &Bot,
+    chat_id: ChatId,
+    message_id: MessageId,
+    user_id: u64,
+    view: View,
+    config: Arc<AppConfig>,
+    ViewUpdateObservation {
+        cancellation,
+        mut delivered,
+    }: ViewUpdateObservation<'_>,
+) -> anyhow::Result<()> {
     let Some(generation) = view_admission(&view, &config, user_id, chat_id).await? else {
         return Ok(());
     };
@@ -3190,6 +3368,14 @@ pub(crate) async fn update_view_cancellable(
             DeliveryContext::Direct(cancellation),
         )
         .await;
+        if matches!(
+            result,
+            Ok(EditViewResult::Updated(_) | EditViewResult::UnchangedAtTelegram(_))
+        ) {
+            if let Some(delivered) = delivered.as_deref_mut() {
+                *delivered = true;
+            }
+        }
         if cancellation.is_some_and(|token| token.is_cancelled())
             && !matches!(result, Ok(EditViewResult::ReplacedHtml(_)))
         {
@@ -3239,6 +3425,9 @@ pub(crate) async fn update_view_cancellable(
                 )
                 .await?
                 {
+                    if let Some(delivered) = delivered.as_deref_mut() {
+                        *delivered = true;
+                    }
                     delete_old_view(bot, chat_id, message_id, new_message);
                 }
                 return Ok(());
@@ -3285,7 +3474,15 @@ pub(crate) async fn update_view_cancellable(
                         // The next iteration waits without holding the UI lock.
                         // Retry only the new message; the action has already completed.
                     }
-                    outcome => return outcome.map(|_| ()),
+                    outcome => {
+                        return outcome.map(|sent| {
+                            if sent {
+                                if let Some(delivered) = delivered.as_deref_mut() {
+                                    *delivered = true;
+                                }
+                            }
+                        })
+                    }
                 }
             }
             Err(error) if matches!(error.downcast_ref(), Some(RequestError::RetryAfter(_))) => {
@@ -3333,7 +3530,13 @@ pub(crate) async fn update_view_cancellable(
                     NewViewMode::Preferred,
                 )
                 .await
-                .map(|_| ());
+                .map(|sent| {
+                    if sent {
+                        if let Some(delivered) = delivered.as_deref_mut() {
+                            *delivered = true;
+                        }
+                    }
+                });
             }
         }
     }

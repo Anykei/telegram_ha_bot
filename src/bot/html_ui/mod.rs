@@ -496,6 +496,65 @@ async fn deliver_view_request(
     result
 }
 
+pub(super) struct AcceptedWidgetCallback {
+    pub payload: Payload,
+    pub slots: handlers::CallbackSlots,
+    pub transition: Option<crate::models::FormTransition>,
+    pub temperature: Option<handlers::QueuedCallbackTemperature>,
+}
+
+async fn answer_widget_busy(
+    bot: &Bot,
+    query: &CallbackQuery,
+    snapshot: &WidgetSession,
+    key: &str,
+) -> Result<()> {
+    let lang = snapshot.view.lang;
+    let text = crate::i18n::t(lang, key);
+    let mut page = snapshot.pages[snapshot.index].clone();
+    page.seq = sequence();
+    let original_alert = std::mem::replace(&mut page.alert, text.to_owned());
+    let show_in_chat = page.json().is_err();
+    if show_in_chat {
+        page.alert = original_alert;
+    }
+    let result = transport::call(
+        bot,
+        "answerWidgetQuery",
+        json!({
+            "widget_query_id": &query.id.0[5..],
+            "data": serde_json::to_string(&json!({"page":page}))?,
+        }),
+    )
+    .await;
+    if show_in_chat {
+        if let Some(message) = query.message.as_ref() {
+            if message.chat().id.0 == query.from.id.0 as i64 {
+                let _ = bot.send_message(message.chat().id, text).await;
+            }
+        }
+    }
+    result.map(|_| ())
+}
+
+async fn accept_widget_refresh(
+    bot: &Bot,
+    query: &CallbackQuery,
+    snapshot: &WidgetSession,
+) -> Result<Option<AcceptedWidgetCallback>> {
+    let Some(slots) = handlers::CallbackSlots::reserve_view() else {
+        answer_widget_busy(bot, query, snapshot, "control.busy").await?;
+        return Ok(None);
+    };
+    answer(bot, query, "").await?;
+    Ok(Some(AcceptedWidgetCallback {
+        payload: snapshot.view.payload.for_refresh(),
+        slots,
+        transition: None,
+        temperature: None,
+    }))
+}
+
 /// Resolve a server-issued key only after the normal admission middleware.
 /// UI lock serializes claims with delivery, pagination, and view replacement.
 /// Answers every query here; Some forwards a validated payload to the router.
@@ -507,14 +566,14 @@ pub async fn resolve(
 ) -> Result<Option<String>> {
     Ok(resolve_for_callback(bot, query, config)
         .await?
-        .map(|(data, _)| data))
+        .map(|accepted| accepted.payload.to_string()))
 }
 
 pub(super) async fn resolve_for_callback(
     bot: &Bot,
     query: &CallbackQuery,
     config: &Arc<AppConfig>,
-) -> Result<Option<(String, Option<crate::models::FormTransition>)>> {
+) -> Result<Option<AcceptedWidgetCallback>> {
     let user = query.from.id.0;
     let Some(message) = query.message.as_ref() else {
         answer(bot, query, "denied").await?;
@@ -567,16 +626,15 @@ pub(super) async fn resolve_for_callback(
     let refresh_input =
         parts[2] == "read" && snapshot.view.next_state.is_some() && !snapshot.claimed;
     if parts[2] == "read" && !refresh_input {
-        answer(bot, query, "").await?;
-        config
-            .html_ui
-            .pending
-            .reconcile(config, user, &snapshot.generation)
-            .await;
-        return Ok(Some((
-            snapshot.view.payload.for_refresh().to_string(),
-            None,
-        )));
+        let accepted = accept_widget_refresh(bot, query, &snapshot).await?;
+        if accepted.is_some() {
+            config
+                .html_ui
+                .pending
+                .reconcile(config, user, &snapshot.generation)
+                .await;
+        }
+        return Ok(accepted);
     }
     if snapshot.claimed {
         answer(bot, query, "").await?;
@@ -621,11 +679,7 @@ pub(super) async fn resolve_for_callback(
             .media
             .blocks(user, &snapshot.generation, &target)
     }) {
-        answer(bot, query, "").await?;
-        return Ok(Some((
-            snapshot.view.payload.for_refresh().to_string(),
-            None,
-        )));
+        return accept_widget_refresh(bot, query, &snapshot).await;
     }
     if let Payload::Control(super::router::ControlPayload::QuickAction { device, cmd, .. }) = action
     {
@@ -636,13 +690,21 @@ pub(super) async fn resolve_for_callback(
                 .blocks(user, *device, &snapshot.generation)
         {
             // A refreshed revision must not turn a still-pending command into a new write.
-            answer(bot, query, "").await?;
-            return Ok(Some((
-                snapshot.view.payload.for_refresh().to_string(),
-                None,
-            )));
+            return accept_widget_refresh(bot, query, &snapshot).await;
         }
     }
+    let Some(slots) = handlers::CallbackSlots::reserve(action) else {
+        answer_widget_busy(bot, query, &snapshot, "control.busy").await?;
+        return Ok(None);
+    };
+    let temperature = match handlers::enqueue_callback_temperature(config, user, action).await {
+        Ok(request) => request,
+        Err(_) => {
+            drop(slots);
+            answer_widget_busy(bot, query, &snapshot, "climate.busy").await?;
+            return Ok(None);
+        }
+    };
     if let Some(mut session) = config.html_ui.sessions.get_mut(&user) {
         session.claimed = true;
         session.origin_request = origin::read_route(action);
@@ -679,6 +741,17 @@ pub(super) async fn resolve_for_callback(
     );
     // Acknowledge before handing off to handlers that may wait for HA. A failed
     // ACK keeps the claim consumed; recovery must read state, never retry a write.
-    answer(bot, query, "").await?;
-    Ok(Some((action.to_string(), transition)))
+    if let Err(error) = answer(bot, query, "").await {
+        if temperature.is_none() {
+            return Err(error);
+        }
+        // The climate queue already owns this operation and its result.
+        log::warn!("Could not acknowledge an accepted climate callback for {user}");
+    }
+    Ok(Some(AcceptedWidgetCallback {
+        payload: action.clone(),
+        slots,
+        transition,
+        temperature,
+    }))
 }

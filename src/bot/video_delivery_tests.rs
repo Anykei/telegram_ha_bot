@@ -313,6 +313,112 @@ async fn batch_upload_holds_all_parts_through_expiry_and_rechecks_access() -> Re
 }
 
 #[tokio::test]
+async fn one_free_slot_rejects_archive_callback_before_any_upload() -> Result<()> {
+    let storage_root = crate::core::cameras::TemporaryMedia::new()?;
+    let root = storage_root.path().parent().unwrap().to_path_buf();
+    let mut config = camera_config(0).await?;
+    Arc::get_mut(&mut config)
+        .unwrap()
+        .camera_recording_storage_root = root.to_string_lossy().into_owned();
+    let session = archive_fixture(&config, &root, 2, 2).await?;
+    let user = 42;
+    let chat = ChatId(42);
+    let generation = db::admission_generation(user, &config.db).await?.unwrap();
+    let target = VideoTarget::All { camera: 1, session };
+    let route = Payload::Camera(CameraPayload::RecordingSession { camera: 1, session });
+    let action = Payload::Camera(CameraPayload::SendRecordingAll { camera: 1, session });
+    crate::core::update_user_state_with_mode(
+        &config,
+        user,
+        7,
+        &route.to_string(),
+        UiMessageMode::Photo,
+    )
+    .await;
+    let update = json!({"update_id":501,"callback_query":{
+        "id":"archive-one-free","from":{"id":42,"is_bot":false,"first_name":"Viewer"},
+        "chat_instance":"private","data":action.to_string(),
+        "message":{"message_id":7,"date":1,"chat":{"id":42,"type":"private"},"text":"Archive"}
+    }});
+    let storage = InMemStorage::new();
+    let deadline = StdDuration::from_secs(5);
+    let ack = (200, json!({"ok":true,"result":true}));
+
+    db::user::with_test_admission_capacity(2, async {
+        let held = db::user::reserve_admission_task().unwrap();
+        let original_view = config.begin_view_update(user);
+        let ack_started = Arc::new(tokio::sync::Notify::new());
+        let release_ack = Arc::new(tokio::sync::Notify::new());
+        let (bot, server) = crate::bot::router::control_tests::mock_telegram_responses(
+            vec![ack.clone(), ack.clone()],
+            Some((ack_started.clone(), release_ack.clone())),
+        ).await?;
+        let rejected = crate::bot::published_form_tests::dispatch(&config, &bot, &storage, update.clone());
+        tokio::pin!(rejected);
+        tokio::select! {
+            started = tokio::time::timeout(deadline, ack_started.notified()) => { started?; }
+            result = &mut rejected => anyhow::bail!("Archive callback ended before Busy was sent: {:?}", result?),
+        }
+        // The rejected pair must release its first slot even while Telegram is
+        // still holding the Busy response. The other slot remains reserved.
+        tokio::time::timeout(deadline, async {
+            loop {
+                if db::user::reserve_admission_task().is_some() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await?;
+        assert!(Arc::ptr_eq(&config.view_updates.get(&user).unwrap(), &original_view));
+        assert!(!config.is_recording_send_in_progress(user, session));
+        assert!(!config.html_ui.media.blocks(user, &generation, &target));
+        let claimed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM telegram_callback_claims WHERE callback_id='archive-one-free')",
+        ).fetch_one(&config.db).await?;
+        assert!(!claimed);
+
+        release_ack.notify_one();
+        assert!(tokio::time::timeout(deadline, rejected).await??);
+        drop(held);
+        tokio::time::timeout(deadline, db::user::wait_admission_tasks()).await?;
+        // The sentinel must be the second request. No rejected media upload
+        // or UI update may consume its response.
+        tokio::time::timeout(deadline, bot.delete_message(chat, MessageId(999))).await??;
+        let calls = tokio::time::timeout(deadline, server).await???;
+        assert!(calls[0]["method"].as_str().unwrap().contains("AnswerCallbackQuery"));
+        assert_eq!(calls[0]["text"], crate::i18n::t(config.default_language, "control.busy"));
+        assert!(calls[1]["method"].as_str().unwrap().contains("DeleteMessage"));
+        assert!(!original_view.is_cancelled());
+
+        let (bot, server) = crate::bot::router::control_tests::mock_telegram_edits(vec![
+            ack,
+            (200, message(701)),
+            (200, message(702)),
+            (200, message(7)),
+            (200, message(703)),
+            (200, message(7)),
+        ]).await?;
+        assert!(tokio::time::timeout(
+            deadline,
+            crate::bot::published_form_tests::dispatch(&config, &bot, &storage, update),
+        )
+        .await??);
+        let calls = tokio::time::timeout(deadline, server).await???;
+        tokio::time::timeout(deadline, db::user::wait_admission_tasks()).await?;
+        let methods: Vec<_> = calls.iter().map(|call| call["method"].as_str().unwrap()).collect();
+        assert!(methods[0].contains("AnswerCallbackQuery"));
+        assert_eq!(methods.iter().filter(|method| method.contains("SendVideo")).count(), 2);
+        let render = methods.iter().position(|method| method.contains("EditMessageMedia")).unwrap();
+        let receipt = methods.iter().position(|method| method.contains("SendMessage")).unwrap();
+        assert!(render < receipt);
+        assert!(calls[receipt]["text"].as_str().unwrap().contains("Видео отправлено: 2"));
+        assert!(original_view.is_cancelled());
+        assert!(!config.is_recording_send_in_progress(user, session));
+        Ok::<(), anyhow::Error>(())
+    }).await
+}
+
+#[tokio::test]
 async fn classic_archive_upload_reports_success_and_failure_and_refreshes_once() -> Result<()> {
     use crate::i18n::Language;
 

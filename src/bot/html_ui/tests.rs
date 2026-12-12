@@ -22,6 +22,9 @@ struct FakeHa {
     attributes: Mutex<HashMap<String, crate::ha::models::EntityAttributes>>,
     fail_reads: std::sync::atomic::AtomicBool,
     fail_service: std::sync::atomic::AtomicBool,
+    pause_next_service: std::sync::atomic::AtomicBool,
+    service_started: tokio::sync::Notify,
+    release_service: tokio::sync::Notify,
 }
 #[async_trait::async_trait]
 impl crate::ha::HomeAssistantClient for FakeHa {
@@ -72,6 +75,10 @@ impl crate::ha::HomeAssistantClient for FakeHa {
             .lock()
             .unwrap()
             .push(format!("{domain}:{service}:{entity}"));
+        if self.pause_next_service.swap(false, Ordering::SeqCst) {
+            self.service_started.notify_one();
+            self.release_service.notified().await;
+        }
         anyhow::ensure!(
             !self.fail_service.load(Ordering::Relaxed),
             "Service response lost"
@@ -585,6 +592,164 @@ async fn more_than_five_room_controls_share_a_page_across_command_phases() -> Re
         }
     }
     assert!(ha.calls.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn widget_capacity_rejection_keeps_the_same_action_retryable() -> Result<()> {
+    let (config, ha) = config().await?;
+    let fake = FakeTelegram::new().await?;
+    let session = publish(
+        &fake,
+        &config,
+        Payload::Control(ControlPayload::DeviceControl { room: 1, device: 1 }),
+    )
+    .await?;
+    let key = session
+        .actions
+        .iter()
+        .find_map(|(key, action)| {
+            matches!(
+                action,
+                Payload::Control(ControlPayload::QuickAction {
+                    cmd: DeviceCmd::TurnOn,
+                    ..
+                })
+            )
+            .then_some(key)
+        })
+        .context("Light turn-on action")?;
+    let dialogue = teloxide::dispatching::dialogue::Dialogue::new(
+        teloxide::dispatching::dialogue::InMemStorage::new(),
+        ChatId(1),
+    );
+    let press = || {
+        handlers::handle_callback(
+            fake.bot.clone(),
+            query(&session, key),
+            config.clone(),
+            dialogue.clone(),
+        )
+    };
+    db::user::with_test_admission_capacity(1, async {
+        let held = db::user::reserve_admission_task().unwrap();
+        fake.clear();
+        press().await?;
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "answerWidgetQuery");
+        let answer: Value = serde_json::from_str(calls[0].1["data"].as_str().unwrap())?;
+        assert_eq!(
+            answer["page"]["alert"],
+            crate::i18n::t(session.view.lang, "control.busy")
+        );
+        assert_eq!(answer["page"]["rev"], session.pages[0].rev);
+        assert!(!config.html_ui.sessions.get(&1).unwrap().claimed);
+        assert!(ha.calls.lock().unwrap().is_empty());
+        assert!(!config.view_updates.contains_key(&1));
+
+        fake.clear();
+        assert!(resolve(&fake.bot, &query(&session, "p0"), &config)
+            .await?
+            .is_none());
+        assert!(fake
+            .calls()
+            .iter()
+            .any(|(method, _)| method == "editMessageWidgetData"));
+        drop(held);
+        db::wait_admission_tasks().await;
+        press().await?;
+        db::wait_admission_tasks().await;
+        assert_eq!(
+            ha.calls.lock().unwrap().as_slice(),
+            ["light:turn_on:light.living"]
+        );
+        anyhow::Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn queued_widget_climate_receipt_survives_ack_failure_and_navigation() -> Result<()> {
+    let (config, ha) = config().await?;
+    db::devices::sync_device(
+        "climate.living",
+        "living",
+        "Термостат",
+        "climate",
+        &config.db,
+    )
+    .await?;
+    ha.states
+        .lock()
+        .unwrap()
+        .insert("climate.living".into(), "heat".into());
+    ha.attributes.lock().unwrap().insert(
+        "climate.living".into(),
+        crate::ha::models::EntityAttributes {
+            temperature: Some(22.0),
+            target_temp_step: Some(0.5),
+            min_temp: Some(16.0),
+            max_temp: Some(30.0),
+            ..Default::default()
+        },
+    );
+    let fake = FakeTelegram::new().await?;
+    let session = publish(
+        &fake,
+        &config,
+        Payload::Control(ControlPayload::DeviceControl { room: 1, device: 2 }),
+    )
+    .await?;
+    assert!(session.pages[0].slider.is_some());
+    let dialogue = teloxide::dispatching::dialogue::Dialogue::new(
+        teloxide::dispatching::dialogue::InMemStorage::new(),
+        ChatId(1),
+    );
+
+    db::user::with_test_admission_capacity(1, async {
+        ha.pause_next_service.store(true, Ordering::SeqCst);
+        fake.fail_next("answerWidgetQuery");
+        handlers::handle_callback(
+            fake.bot.clone(),
+            query(&session, "s22500"),
+            config.clone(),
+            dialogue,
+        )
+        .await?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            ha.service_started.notified(),
+        )
+        .await?;
+        assert!(db::user::reserve_admission_task().is_none());
+        let navigation = config.begin_view_update(1);
+        let home = publish(&fake, &config, Payload::Home).await?;
+        fake.clear();
+        ha.release_service.notify_one();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            db::wait_admission_tasks(),
+        )
+        .await?;
+        config.finish_view_update(1, &navigation);
+
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].0.eq_ignore_ascii_case("sendMessage"));
+        assert!(calls[0].1["text"].as_str().unwrap().contains("22.5"));
+        assert_eq!(
+            config.html_ui.sessions.get(&1).unwrap().message,
+            home.message
+        );
+        assert_eq!(
+            ha.calls.lock().unwrap().as_slice(),
+            ["climate:set_temperature:climate.living"]
+        );
+        anyhow::Ok(())
+    })
+    .await?;
+    config.climate_controls.shutdown().await?;
     Ok(())
 }
 
