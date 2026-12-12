@@ -312,11 +312,9 @@ async fn readonly_camera_ambiguity_preserves_video_duration_and_engine() -> anyh
 }
 
 #[tokio::test]
-async fn local_commands_with_distinct_targets_require_confirmation_with_voice_flag_disabled(
-) -> anyhow::Result<()> {
+async fn local_commands_with_distinct_targets_require_confirmation() -> anyhow::Result<()> {
     for source in [CommandSource::Text, CommandSource::Voice] {
-        let (mut config, ha) = setup().await?;
-        Arc::get_mut(&mut config).unwrap().voice_confirm_dangerous = false;
+        let (config, ha) = setup().await?;
         second_light(&config, &ha).await?;
         let text = "выключи light.bedroom и light.second";
         let execution = match source {
@@ -338,8 +336,7 @@ async fn local_commands_with_distinct_targets_require_confirmation_with_voice_fl
 #[tokio::test]
 async fn multi_target_clarification_executes_nothing_until_all_parts_resolve() -> anyhow::Result<()>
 {
-    let (mut config, ha) = setup().await?;
-    Arc::get_mut(&mut config).unwrap().voice_confirm_dangerous = false;
+    let (config, ha) = setup().await?;
     second_light(&config, &ha).await?;
     db::devices::sync_device("switch.desk", "bedroom", "Стол", "switch", &config.db).await?;
     db::subscriptions::toggle_hidden("switch.desk", &config.db).await?;
@@ -467,8 +464,7 @@ async fn long_pending_confirmation_keeps_its_classic_pager() -> anyhow::Result<(
 
 #[tokio::test]
 async fn clarification_resolving_to_the_same_device_dispatches_only_once() -> anyhow::Result<()> {
-    let (mut config, ha) = setup().await?;
-    Arc::get_mut(&mut config).unwrap().voice_confirm_dangerous = false;
+    let (config, ha) = setup().await?;
     second_light(&config, &ha).await?;
     let CommandExecution::NeedsChoice { choice_id } =
         commands::execute_voice_text(42, false, "выключи light.bedroom и свет", &config).await?
@@ -1110,8 +1106,7 @@ async fn bulk_light_scope_is_frozen_and_confirmation_cannot_be_disabled() -> any
         (CommandSource::Text, "выключи весь свет на кухне"),
         (CommandSource::Voice, "turn off all lights in kitchen"),
     ] {
-        let (mut config, ha) = setup().await?;
-        Arc::get_mut(&mut config).unwrap().voice_confirm_dangerous = false;
+        let (config, ha) = setup().await?;
         db::rooms::sync_rooms_from_ha("kitchen", "Кухня", &config.db).await?;
         db::devices::sync_device("light.kitchen", "kitchen", "Кухня", "light", &config.db).await?;
         db::subscriptions::toggle_hidden("light.kitchen", &config.db).await?;
@@ -1380,8 +1375,7 @@ async fn literal_location_aliases_keep_existing_choice_semantics_without_bulk_pr
 #[tokio::test]
 async fn explicit_bulk_grammar_overrides_literal_names_and_preserves_complete_room_names(
 ) -> anyhow::Result<()> {
-    let (mut config, ha) = setup().await?;
-    Arc::get_mut(&mut config).unwrap().voice_confirm_dangerous = false;
+    let (config, ha) = setup().await?;
     db::rooms::sync_rooms_from_ha("living_room", "Living room", &config.db).await?;
     db::devices::sync_device("light.living", "living_room", "Other", "light", &config.db).await?;
     db::subscriptions::toggle_hidden("light.living", &config.db).await?;

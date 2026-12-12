@@ -94,8 +94,8 @@ pub struct AppOptions {
     #[serde(default = "default_voice_stt_sample_rate")]
     pub voice_stt_sample_rate: u32,
 
-    #[serde(default = "default_true")]
-    pub voice_confirm_dangerous: bool,
+    #[serde(rename = "voice_confirm_dangerous", default = "default_true")]
+    _legacy_voice_confirm_dangerous: bool,
 
     #[serde(default = "default_voice_pending_ttl_s")]
     pub voice_pending_ttl_s: u64,
@@ -525,13 +525,21 @@ mod tests {
         );
         assert_eq!(options.voice_ha_pipeline_id, None);
         assert_eq!(options.voice_stt_sample_rate, 16_000);
-        assert!(options.voice_confirm_dangerous);
+        assert!(options._legacy_voice_confirm_dangerous);
         assert_eq!(options.voice_pending_ttl_s, 60);
         assert_eq!(options.voice_max_audio_size_mb, 10);
         assert_eq!(options.voice_max_audio_duration_s, 30);
         assert_eq!(options.voice_stt_timeout_s, 45);
         assert!(options.voice_show_recognized_text);
         assert_eq!(options.voice_response_format, VoiceResponseFormat::Text);
+
+        let legacy: AppOptions = serde_json::from_value(serde_json::json!({
+            "bot_token": "token",
+            "root_user": "42",
+            "voice_confirm_dangerous": false,
+        }))
+        .expect("legacy configuration should parse");
+        assert!(!legacy._legacy_voice_confirm_dangerous);
     }
 
     #[test]

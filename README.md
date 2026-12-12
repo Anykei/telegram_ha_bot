@@ -165,7 +165,6 @@ extra_options: >-
   "voice_command_engine": "local_parser",
   "voice_ha_pipeline_id": null,
   "voice_stt_sample_rate": 16000,
-  "voice_confirm_dangerous": true,
   "voice_pending_ttl_s": 60,
   "voice_max_audio_size_mb": 10,
   "voice_max_audio_duration_s": 30,
@@ -176,6 +175,9 @@ extra_options: >-
 ```
 
 Почти все поля, кроме `bot_token` и `root_user`, имеют значения по умолчанию.
+
+Критичные устройства всегда требуют подтверждения. Поле `voice_confirm_dangerous`
+принимается для совместимости со старой конфигурацией.
 
 `delete_notification_messages_timeout_s` задаёт автоудаление новых сообщений
 уведомлений и вручную отправленных видео, включая сегменты архива:

@@ -820,12 +820,7 @@ async fn execute_intent(
             if device_ids.first().is_some_and(|first| device_ids.iter().any(|id| id != first))
     );
     let consents = capture_critical_consents(&parsed.intent, config).await?;
-    if was_mass
-        || has_multiple_targets
-        || !consents.is_empty()
-        || (config.voice_confirm_dangerous
-            && requires_critical_confirmation(&parsed.intent, config).await?)
-    {
+    if was_mass || has_multiple_targets || !consents.is_empty() {
         let reason = "критичное действие".to_string();
         let expires_at = Utc::now() + Duration::seconds(config.voice_pending_ttl_s as i64);
         let mut intent_json = serde_json::to_value(&parsed.intent)?;
@@ -958,29 +953,6 @@ async fn critical_target_snapshot(
     .bind(serde_json::to_string(ids)?)
     .fetch_all(pool)
     .await?)
-}
-
-async fn requires_critical_confirmation(
-    intent: &CommandIntent,
-    config: &Arc<AppConfig>,
-) -> Result<bool> {
-    match intent {
-        CommandIntent::MultiDeviceAction { device_ids, .. } => {
-            Ok(critical_target_snapshot(device_ids, &config.db)
-                .await?
-                .iter()
-                .any(|(_, _, critical)| *critical))
-        }
-        CommandIntent::DeviceAction { device_id, .. } => {
-            let (_, _, critical) = critical_target_snapshot(&[*device_id], &config.db)
-                .await?
-                .into_iter()
-                .find(|(_, entity_id, _)| entity_id.is_some())
-                .context("устройство не найдено")?;
-            Ok(critical)
-        }
-        _ => Ok(false),
-    }
 }
 
 async fn ensure_camera_access(

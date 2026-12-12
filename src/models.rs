@@ -136,7 +136,6 @@ pub struct AppConfig {
     pub voice_command_engine: VoiceCommandEngine,
     pub voice_ha_pipeline_id: Option<String>,
     pub voice_stt_sample_rate: u32,
-    pub voice_confirm_dangerous: bool,
     pub voice_pending_ttl_s: u64,
     pub voice_max_audio_size_mb: u64,
     pub voice_max_audio_duration_s: u32,

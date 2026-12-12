@@ -84,7 +84,6 @@ pub async fn config() -> Arc<AppConfig> {
         voice_command_engine: Default::default(),
         voice_ha_pipeline_id: None,
         voice_stt_sample_rate: 16000,
-        voice_confirm_dangerous: true,
         voice_pending_ttl_s: 60,
         voice_max_audio_size_mb: 10,
         voice_max_audio_duration_s: 30,

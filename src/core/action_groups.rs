@@ -900,7 +900,6 @@ mod tests {
             voice_command_engine: VoiceCommandEngine::LocalParser,
             voice_ha_pipeline_id: None,
             voice_stt_sample_rate: 16_000,
-            voice_confirm_dangerous: true,
             voice_pending_ttl_s: 60,
             voice_max_audio_size_mb: 10,
             voice_max_audio_duration_s: 30,

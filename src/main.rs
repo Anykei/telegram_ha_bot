@@ -163,7 +163,6 @@ async fn main() -> Result<()> {
         voice_command_engine: options.voice_command_engine,
         voice_ha_pipeline_id: options.voice_ha_pipeline_id.clone(),
         voice_stt_sample_rate: options.voice_stt_sample_rate,
-        voice_confirm_dangerous: options.voice_confirm_dangerous,
         voice_pending_ttl_s: options.voice_pending_ttl_s,
         voice_max_audio_size_mb: options.voice_max_audio_size_mb,
         voice_max_audio_duration_s: options.voice_max_audio_duration_s,
