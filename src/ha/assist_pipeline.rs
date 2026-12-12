@@ -2,9 +2,11 @@ use anyhow::{anyhow, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use log::warn;
 use serde_json::{json, Value};
+use std::fmt;
 use std::time::Duration;
+use tokio::time::{timeout_at, Instant};
 use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
-use tungstenite::{Bytes, Utf8Bytes};
+use tungstenite::Bytes;
 
 use super::{sanitized_websocket_connect_error, websocket_url};
 
@@ -14,6 +16,17 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const PIPELINE_LIST_TIMEOUT: Duration = Duration::from_secs(10);
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(1200);
+
+#[derive(Debug)]
+struct SttDeadlineExceeded(&'static str);
+
+impl fmt::Display for SttDeadlineExceeded {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "HA Assist STT timeout при операции «{}»", self.0)
+    }
+}
+
+impl std::error::Error for SttDeadlineExceeded {}
 
 pub async fn transcribe_pcm(
     ha_url: &str,
@@ -75,8 +88,14 @@ async fn transcribe_pcm_once(
     )
     .await?;
 
-    send_pcm(&mut write, handler_id, pcm).await?;
-    wait_for_stt_result(&mut read, timeout_s).await
+    send_pcm_and_wait(
+        &mut write,
+        &mut read,
+        handler_id,
+        pcm,
+        Duration::from_secs(timeout_s),
+    )
+    .await
 }
 
 async fn authenticate<W, R>(write: &mut W, read: &mut R, ha_token: &str) -> Result<()>
@@ -86,18 +105,26 @@ where
     R: StreamExt<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>
         + Unpin,
 {
-    let msg = next_json_with_timeout(read, AUTH_TIMEOUT, "ожидание auth_required").await?;
+    let msg = next_json_until(
+        read,
+        Instant::now() + AUTH_TIMEOUT,
+        "ожидание auth_required",
+    )
+    .await?;
     if msg["type"].as_str() != Some("auth_required") {
         return Err(anyhow!("HA WebSocket не запросил авторизацию"));
     }
 
-    write
-        .send(Message::Text(Utf8Bytes::from(
-            json!({"type": "auth", "access_token": ha_token}).to_string(),
-        )))
-        .await?;
+    let deadline = Instant::now() + AUTH_TIMEOUT;
+    send_json_until(
+        write,
+        json!({"type": "auth", "access_token": ha_token}),
+        deadline,
+        "отправка auth",
+    )
+    .await?;
 
-    let msg = next_json_with_timeout(read, AUTH_TIMEOUT, "ожидание auth_ok").await?;
+    let msg = next_json_until(read, deadline, "ожидание auth_ok").await?;
     match msg["type"].as_str() {
         Some("auth_ok") => Ok(()),
         Some("auth_invalid") => Err(anyhow!("HA WebSocket отклонил токен")),
@@ -120,18 +147,16 @@ where
         return Ok(Some(pipeline.to_string()));
     }
 
-    write
-        .send(Message::Text(Utf8Bytes::from(
-            json!({"id": 1, "type": "assist_pipeline/pipeline/list"}).to_string(),
-        )))
-        .await?;
-
-    let response = next_json_with_timeout(
-        read,
-        PIPELINE_LIST_TIMEOUT,
-        "получение списка Assist pipeline",
+    let deadline = Instant::now() + PIPELINE_LIST_TIMEOUT;
+    send_json_until(
+        write,
+        json!({"id": 1, "type": "assist_pipeline/pipeline/list"}),
+        deadline,
+        "отправка запроса списка Assist pipeline",
     )
     .await?;
+
+    let response = next_json_until(read, deadline, "получение списка Assist pipeline").await?;
     if response["success"].as_bool() != Some(true) {
         return Err(anyhow!(
             "Home Assistant не вернул список Assist pipeline: {}",
@@ -191,15 +216,13 @@ where
         body["pipeline"] = json!(pipeline_id);
     }
 
-    write
-        .send(Message::Text(Utf8Bytes::from(body.to_string())))
-        .await?;
+    let deadline = Instant::now() + START_TIMEOUT;
+    send_json_until(write, body, deadline, "отправка запроса HA Assist STT").await?;
 
     let mut handler_id = None;
     let mut stt_started = false;
-    let deadline = tokio::time::Instant::now() + START_TIMEOUT;
 
-    while tokio::time::Instant::now() < deadline {
+    while Instant::now() < deadline {
         let msg = next_json_until(read, deadline, "запуск HA Assist STT pipeline").await?;
         if msg["type"].as_str() == Some("result") && msg["success"].as_bool() == Some(false) {
             return Err(anyhow!(
@@ -221,6 +244,9 @@ where
                     if let Some(handler_id) = handler_id {
                         return Ok(handler_id);
                     }
+                }
+                Some("error" | "stt-failed") if pipeline_error_code(event) == Some("timeout") => {
+                    return Err(SttDeadlineExceeded("распознавание на сервере").into());
                 }
                 Some("error") | Some("stt-failed") => {
                     return Err(anyhow!(
@@ -244,33 +270,46 @@ where
     ))
 }
 
-async fn send_pcm<W>(write: &mut W, handler_id: u8, pcm: &[u8]) -> Result<()>
+async fn send_pcm_and_wait<W, R>(
+    write: &mut W,
+    read: &mut R,
+    handler_id: u8,
+    pcm: &[u8],
+    timeout: Duration,
+) -> Result<String>
 where
     W: SinkExt<Message> + Unpin,
     W::Error: std::error::Error + Send + Sync + 'static,
+    R: StreamExt<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + Unpin,
 {
-    for chunk in pcm.chunks(CHUNK_SIZE) {
+    let deadline = Instant::now() + timeout;
+    // The final frame carries just the handler byte to signal the end of audio.
+    for chunk in pcm.chunks(CHUNK_SIZE).chain(std::iter::once(&[][..])) {
+        if Instant::now() >= deadline {
+            return Err(SttDeadlineExceeded("отправка аудио").into());
+        }
         let mut payload = Vec::with_capacity(chunk.len() + 1);
         payload.push(handler_id);
         payload.extend_from_slice(chunk);
-        write.send(Message::Binary(Bytes::from(payload))).await?;
+        match timeout_at(deadline, write.send(Message::Binary(Bytes::from(payload)))).await {
+            Ok(result) if Instant::now() < deadline => result?,
+            _ => return Err(SttDeadlineExceeded("отправка аудио").into()),
+        }
     }
-
-    write
-        .send(Message::Binary(Bytes::from(vec![handler_id])))
-        .await?;
-    Ok(())
+    wait_for_stt_result(read, deadline).await
 }
 
-async fn wait_for_stt_result<R>(read: &mut R, timeout_s: u64) -> Result<String>
+async fn wait_for_stt_result<R>(read: &mut R, deadline: Instant) -> Result<String>
 where
     R: StreamExt<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>
         + Unpin,
 {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_s);
-
-    while tokio::time::Instant::now() < deadline {
-        let msg = next_json_until(read, deadline, "ожидание результата HA Assist STT").await?;
+    while Instant::now() < deadline {
+        let msg = match timeout_at(deadline, next_json(read)).await {
+            Ok(message) if Instant::now() < deadline => message?,
+            _ => break,
+        };
         if msg["type"].as_str() != Some("event") {
             continue;
         }
@@ -286,7 +325,10 @@ where
                 }
                 return Err(anyhow!("HA Assist STT вернул пустой текст"));
             }
-            Some("stt-failed") | Some("error") | Some("run-end") => {
+            Some("stt-failed" | "error" | "run-end") => {
+                if pipeline_error_code(event) == Some("timeout") {
+                    return Err(SttDeadlineExceeded("распознавание на сервере").into());
+                }
                 let detail = format_pipeline_error(event);
                 if detail != "без подробностей" {
                     return Err(anyhow!("HA Assist STT ошибка: {}", detail));
@@ -297,7 +339,7 @@ where
         }
     }
 
-    Err(anyhow!("HA Assist STT timeout после {}с", timeout_s))
+    Err(SttDeadlineExceeded("ожидание результата").into())
 }
 
 async fn next_json<R>(read: &mut R) -> Result<Value>
@@ -318,35 +360,37 @@ where
     }
 }
 
-async fn next_json_with_timeout<R>(
-    read: &mut R,
-    timeout: Duration,
+async fn send_json_until<W>(
+    write: &mut W,
+    value: Value,
+    deadline: Instant,
     stage: &'static str,
-) -> Result<Value>
+) -> Result<()>
 where
-    R: StreamExt<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>
-        + Unpin,
+    W: SinkExt<Message> + Unpin,
+    W::Error: std::error::Error + Send + Sync + 'static,
 {
-    tokio::time::timeout(timeout, next_json(read))
-        .await
-        .with_context(|| format!("HA Assist WebSocket timeout: {}", stage))?
+    timeout_at(
+        deadline,
+        write.send(Message::Text(value.to_string().into())),
+    )
+    .await
+    .with_context(|| format!("HA Assist WebSocket timeout: {}", stage))??;
+    Ok(())
 }
 
-async fn next_json_until<R>(
-    read: &mut R,
-    deadline: tokio::time::Instant,
-    stage: &'static str,
-) -> Result<Value>
+async fn next_json_until<R>(read: &mut R, deadline: Instant, stage: &'static str) -> Result<Value>
 where
     R: StreamExt<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>
         + Unpin,
 {
-    let now = tokio::time::Instant::now();
-    if now >= deadline {
+    if Instant::now() >= deadline {
         return Err(anyhow!("HA Assist WebSocket timeout: {}", stage));
     }
 
-    next_json_with_timeout(read, deadline - now, stage).await
+    timeout_at(deadline, next_json(read))
+        .await
+        .with_context(|| format!("HA Assist WebSocket timeout: {}", stage))?
 }
 
 fn find_text(value: &Value) -> Option<&str> {
@@ -370,10 +414,14 @@ fn format_ws_result_error(value: &Value) -> String {
     }
 }
 
-fn format_pipeline_error(event: &Value) -> String {
-    let code = event["data"]["code"]
+fn pipeline_error_code(event: &Value) -> Option<&str> {
+    event["data"]["code"]
         .as_str()
-        .or_else(|| event["code"].as_str());
+        .or_else(|| event["code"].as_str())
+}
+
+fn format_pipeline_error(event: &Value) -> String {
+    let code = pipeline_error_code(event);
     let message = event["data"]["message"]
         .as_str()
         .or_else(|| event["data"]["error"].as_str())
@@ -403,6 +451,9 @@ fn compact_json(value: &Value) -> String {
 }
 
 fn is_retryable_assist_error(error: &anyhow::Error) -> bool {
+    if error.is::<SttDeadlineExceeded>() {
+        return false;
+    }
     let text = error.to_string().to_lowercase();
     [
         "timeout",
@@ -426,6 +477,7 @@ fn is_retryable_assist_error(error: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::{sink, stream};
     use tokio::net::TcpListener;
     use tungstenite::handshake::server::{Request, Response};
 
@@ -512,6 +564,82 @@ mod tests {
         .await??;
         assert_eq!(text, "test speech");
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn pcm_deadline_includes_a_stalled_end_of_audio_frame() {
+        let sending_marker = &std::cell::Cell::new(false);
+        let sink = sink::unfold((), |(), frame: Message| async move {
+            if frame.into_data().len() == 1 {
+                sending_marker.set(true);
+                std::future::pending::<()>().await;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        tokio::pin!(sink);
+        let mut read = stream::pending();
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            send_pcm_and_wait(&mut sink, &mut read, 7, &[1, 2], Duration::from_millis(200)),
+        )
+        .await
+        .expect("PCM deadline did not interrupt the stalled send")
+        .unwrap_err();
+        assert!(sending_marker.get());
+        assert_eq!(
+            error.downcast_ref::<SttDeadlineExceeded>().unwrap().0,
+            "отправка аудио"
+        );
+        assert!(!is_retryable_assist_error(&error));
+    }
+
+    #[tokio::test]
+    async fn pcm_transfer_uses_part_of_the_result_deadline() {
+        let sink = sink::unfold(true, |first_frame, _: Message| async move {
+            if first_frame {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Ok::<_, std::io::Error>(false)
+        });
+        let read = stream::once(async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok(Message::Text(
+                json!({
+                    "type": "event", "event": {
+                        "type": "stt-end", "data": {"stt_output": {"text": "test speech"}}
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+        });
+        tokio::pin!(sink, read);
+
+        let error = send_pcm_and_wait(&mut sink, &mut read, 7, &[1, 2], Duration::from_millis(320))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<SttDeadlineExceeded>().unwrap().0,
+            "ожидание результата"
+        );
+        assert!(!is_retryable_assist_error(&error));
+    }
+
+    #[tokio::test]
+    async fn server_reported_stt_timeout_does_not_retry() {
+        let mut read = stream::iter([Ok(Message::Text(
+            json!({
+                "type": "event", "event": {"type": "error", "data": {"code": "timeout"}}
+            })
+            .to_string()
+            .into(),
+        ))]);
+        let error = wait_for_stt_result(&mut read, Instant::now() + Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(error.is::<SttDeadlineExceeded>());
+        assert!(!is_retryable_assist_error(&error));
     }
 
     #[test]
