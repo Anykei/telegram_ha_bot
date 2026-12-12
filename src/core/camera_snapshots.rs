@@ -170,7 +170,7 @@ async fn capture_preview(
             );
         }
     }
-    crate::core::cameras::capture_snapshot(camera).await
+    crate::core::cameras::capture_snapshot_preview(camera).await
 }
 
 pub(super) struct BufferedPreview {

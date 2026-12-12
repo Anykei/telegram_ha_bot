@@ -38,6 +38,10 @@ const MAX_SNAPSHOT_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SNAPSHOT_DIMENSION: u32 = 8192;
 const MAX_SNAPSHOT_PIXELS: u64 = 8192 * 4096;
 const MAX_SNAPSHOT_DECODE_BYTES: u64 = 128 * 1024 * 1024;
+pub(crate) const TELEGRAM_PHOTO_UPLOAD_LIMIT_BYTES: usize = 10_000_000;
+const TELEGRAM_PHOTO_DIMENSION_SUM: u64 = 10_000;
+const TELEGRAM_PHOTO_MAX_RATIO: u32 = 20;
+const PREVIEW_RESIZE_LIMIT: u32 = 2048;
 
 #[derive(Debug, Clone, Copy)]
 pub struct CameraJobStats {
@@ -345,6 +349,14 @@ pub(super) fn is_snapshot_source_error(error: &anyhow::Error) -> bool {
 }
 
 pub async fn capture_snapshot(camera: &Camera) -> Result<Vec<u8>> {
+    capture_snapshot_for(camera, false).await
+}
+
+pub(super) async fn capture_snapshot_preview(camera: &Camera) -> Result<Vec<u8>> {
+    capture_snapshot_for(camera, true).await
+}
+
+async fn capture_snapshot_for(camera: &Camera, preview: bool) -> Result<Vec<u8>> {
     if let Some(snapshot_url) = camera.snapshot_url.as_deref() {
         let _permit = tokio::time::timeout(
             Duration::from_secs(2),
@@ -352,14 +364,21 @@ pub async fn capture_snapshot(camera: &Camera) -> Result<Vec<u8>> {
         )
         .await
         .map_err(|_| anyhow!(CameraCapacityBusy))??;
-        return fetch_snapshot(snapshot_url).await;
+        return fetch_snapshot(snapshot_url, preview).await;
     }
 
     let camera = camera.clone();
     run_isolated_job(
         CameraJobPool::LiveCamera,
         Duration::from_secs(20),
-        move || capture_snapshot_blocking(&camera),
+        move || {
+            let bytes = capture_snapshot_blocking(&camera)?;
+            if preview {
+                prepare_telegram_preview(bytes, None)
+            } else {
+                Ok(bytes)
+            }
+        },
     )
     .await
 }
@@ -370,7 +389,7 @@ pub(super) async fn capture_preview_stream(camera: &Camera, deadline: Instant) -
         CameraJobPool::LiveCamera,
         Duration::from_secs(20),
         Some(deadline),
-        move || capture_snapshot_blocking(&camera),
+        move || prepare_telegram_preview(capture_snapshot_blocking(&camera)?, None),
     )
     .await
 }
@@ -403,14 +422,14 @@ pub(super) async fn capture_preview_http(snapshot_url: &str, deadline: Instant) 
             }
         })??;
 
-    run_local_media_job_until(deadline, move || validate_snapshot(bytes)).await
+    run_local_media_job_until(deadline, move || process_http_snapshot(bytes, true)).await
 }
 
-async fn fetch_snapshot(snapshot_url: &str) -> Result<Vec<u8>> {
+async fn fetch_snapshot(snapshot_url: &str, preview: bool) -> Result<Vec<u8>> {
     let safe_url = safe_stream_label(snapshot_url);
     match tokio::time::timeout(SNAPSHOT_HTTP_TIMEOUT, async {
         let bytes = fetch_snapshot_bytes(snapshot_url, &safe_url).await?;
-        run_local_media_job(move || validate_snapshot(bytes)).await
+        run_local_media_job(move || process_http_snapshot(bytes, preview)).await
     })
     .await
     {
@@ -495,33 +514,133 @@ async fn read_snapshot_body(
     Ok(bytes)
 }
 
-fn validate_snapshot(bytes: Vec<u8>) -> Result<Vec<u8>> {
+fn process_http_snapshot(bytes: Vec<u8>, preview: bool) -> Result<Vec<u8>> {
     check_native_cancelled()?;
-    let image = (|| -> Result<()> {
-        let mut limits = Limits::default();
-        limits.max_image_width = Some(MAX_SNAPSHOT_DIMENSION);
-        limits.max_image_height = Some(MAX_SNAPSHOT_DIMENSION);
-        limits.max_alloc = Some(MAX_SNAPSHOT_DECODE_BYTES);
-        let mut reader = ImageReader::new(Cursor::new(&bytes)).with_guessed_format()?;
-        reader.limits(limits.clone());
-        let mut decoder = reader.into_decoder()?;
-        let (width, height) = decoder.dimensions();
-        anyhow::ensure!(
-            u64::from(width) * u64::from(height) <= MAX_SNAPSHOT_PIXELS,
-            "Snapshot exceeds {} pixels",
-            MAX_SNAPSHOT_PIXELS
-        );
-        // Account for the output itself even for decoders with best-effort allocation limits.
-        limits.reserve(decoder.total_bytes())?;
-        decoder.set_limits(limits)?;
-        image::DynamicImage::from_decoder(decoder)?;
-        Ok(())
-    })();
-    check_native_cancelled()?;
-    image
+    let image = decode_bounded_snapshot(&bytes)
         .context("Snapshot URL returned an invalid image")
         .map_err(SnapshotSourceError)?;
-    Ok(bytes)
+    check_native_cancelled()?;
+    if preview {
+        prepare_telegram_preview(bytes, Some(image))
+    } else {
+        Ok(bytes)
+    }
+}
+
+fn decode_bounded_snapshot(bytes: &[u8]) -> Result<image::DynamicImage> {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_SNAPSHOT_DIMENSION);
+    limits.max_image_height = Some(MAX_SNAPSHOT_DIMENSION);
+    limits.max_alloc = Some(MAX_SNAPSHOT_DECODE_BYTES);
+    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    anyhow::ensure!(
+        u64::from(width) * u64::from(height) <= MAX_SNAPSHOT_PIXELS,
+        "Snapshot exceeds {} pixels",
+        MAX_SNAPSHOT_PIXELS
+    );
+    // Account for the output itself even for decoders with best-effort allocation limits.
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    Ok(image::DynamicImage::from_decoder(decoder)?)
+}
+
+pub(crate) async fn validate_telegram_photo(bytes: Vec<u8>) -> Result<Vec<u8>> {
+    check_telegram_photo_size(bytes.len())?;
+    run_local_media_job(move || {
+        let (width, height) = telegram_photo_dimensions(&bytes)?;
+        check_telegram_photo_geometry(width, height)?;
+        Ok(bytes)
+    })
+    .await
+}
+
+fn telegram_photo_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
+    ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .context("не удалось определить формат кадра")?
+        .into_dimensions()
+        .context("не удалось определить размеры кадра")
+}
+
+fn check_telegram_photo_size(len: usize) -> Result<()> {
+    anyhow::ensure!(
+        len <= TELEGRAM_PHOTO_UPLOAD_LIMIT_BYTES,
+        "размер кадра превышает лимит Telegram для фото (10 МБ)"
+    );
+    Ok(())
+}
+
+fn check_telegram_photo_geometry(width: u32, height: u32) -> Result<()> {
+    anyhow::ensure!(
+        u64::from(width) + u64::from(height) <= TELEGRAM_PHOTO_DIMENSION_SUM,
+        "сумма ширины и высоты кадра {width}×{height} превышает 10 000 пикселей"
+    );
+    anyhow::ensure!(
+        width.min(height) > 0
+            && u64::from(width.max(height))
+                <= u64::from(TELEGRAM_PHOTO_MAX_RATIO) * u64::from(width.min(height)),
+        "пропорции кадра {width}×{height} превышают лимит Telegram для фото (20:1)"
+    );
+    Ok(())
+}
+
+fn prepare_telegram_preview(
+    bytes: Vec<u8>,
+    decoded: Option<image::DynamicImage>,
+) -> Result<Vec<u8>> {
+    check_native_cancelled()?;
+    let (width, height) = if let Some(image) = &decoded {
+        (image.width(), image.height())
+    } else {
+        telegram_photo_dimensions(&bytes)?
+    };
+    if check_telegram_photo_size(bytes.len()).is_ok()
+        && check_telegram_photo_geometry(width, height).is_ok()
+        && matches!(
+            image::guess_format(&bytes),
+            Ok(image::ImageFormat::Jpeg | image::ImageFormat::Png)
+        )
+    {
+        return Ok(bytes);
+    }
+
+    let image = match decoded {
+        Some(image) => image,
+        None => decode_bounded_snapshot(&bytes)?,
+    };
+    let image = if width.max(height) > PREVIEW_RESIZE_LIMIT {
+        image.resize(
+            PREVIEW_RESIZE_LIMIT,
+            PREVIEW_RESIZE_LIMIT,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        image
+    };
+    check_native_cancelled()?;
+    let mut image = image.into_rgb8();
+    let (width, height) = image.dimensions();
+    let padded_width = width.max(height.div_ceil(TELEGRAM_PHOTO_MAX_RATIO));
+    let padded_height = height.max(width.div_ceil(TELEGRAM_PHOTO_MAX_RATIO));
+    if (padded_width, padded_height) != (width, height) {
+        let mut padded = image::RgbImage::new(padded_width, padded_height);
+        image::imageops::replace(
+            &mut padded,
+            &image,
+            i64::from((padded_width - width) / 2),
+            i64::from((padded_height - height) / 2),
+        );
+        image = padded;
+    }
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg, 82).encode_image(&image)?;
+    check_native_cancelled()?;
+    check_telegram_photo_size(jpeg.len())?;
+    check_telegram_photo_geometry(image.width(), image.height())?;
+    Ok(jpeg)
 }
 
 pub async fn capture_clip(camera: &Camera, seconds: u32) -> Result<Vec<u8>> {
@@ -806,7 +925,7 @@ pub(crate) async fn extract_owned_video_preview(owner: TemporaryMedia) -> Result
     run_isolated_job(
         CameraJobPool::LocalMedia,
         Duration::from_secs(30),
-        move || extract_video_preview_blocking(&owner.path()),
+        move || prepare_telegram_preview(extract_video_preview_blocking(&owner.path())?, None),
     )
     .await
 }
@@ -816,7 +935,7 @@ pub(super) async fn extract_background_preview(
     deadline: Instant,
 ) -> Result<Vec<u8>> {
     run_local_media_job_until(deadline, move || {
-        extract_video_preview_blocking(&owner.path())
+        prepare_telegram_preview(extract_video_preview_blocking(&owner.path())?, None)
     })
     .await
 }
@@ -2216,12 +2335,51 @@ mod tests {
             Ok(output)
         }
 
-        assert!(validate_snapshot(png(MAX_SNAPSHOT_DIMENSION)?).is_ok());
+        assert!(process_http_snapshot(png(MAX_SNAPSHOT_DIMENSION)?, false).is_ok());
         let large = png(MAX_SNAPSHOT_DIMENSION + 1)?;
         assert!(image::load_from_memory(&large).is_ok());
         assert!(is_snapshot_source_error(
-            &validate_snapshot(large).unwrap_err()
+            &process_http_snapshot(large, false).unwrap_err()
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn telegram_preview_reencodes_an_over_limit_png() -> Result<()> {
+        use image::{codecs::png, ImageEncoder};
+
+        let (width, height) = (2048, 2048);
+        let mut pixels = vec![0; width * height * 3];
+        let mut random = 0xc98e_4ca7_u32;
+        for sample in &mut pixels {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            *sample = random as u8;
+        }
+        let mut png = Vec::new();
+        png::PngEncoder::new_with_quality(
+            &mut png,
+            png::CompressionType::Fast,
+            png::FilterType::NoFilter,
+        )
+        .write_image(
+            &pixels,
+            width as u32,
+            height as u32,
+            image::ExtendedColorType::Rgb8,
+        )?;
+        assert!(
+            png.len() > TELEGRAM_PHOTO_UPLOAD_LIMIT_BYTES && png.len() <= MAX_SNAPSHOT_BODY_BYTES
+        );
+        let jpeg = process_http_snapshot(png, true)?;
+        assert_eq!(image::guess_format(&jpeg)?, image::ImageFormat::Jpeg);
+        assert!(jpeg.len() <= TELEGRAM_PHOTO_UPLOAD_LIMIT_BYTES);
+        assert_eq!(
+            telegram_photo_dimensions(&jpeg)?,
+            (width as u32, height as u32)
+        );
+        assert!(check_telegram_photo_geometry(6_001, 4_000).is_err());
         Ok(())
     }
 

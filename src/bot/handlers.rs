@@ -33,7 +33,6 @@ use crate::models::{AppConfig, DialogueAdmission, PublishedForm};
 
 pub type MyDialogue = Dialogue<State, InMemStorage<State>>;
 
-const TELEGRAM_PHOTO_UPLOAD_LIMIT_BYTES: usize = 10_000_000;
 const TELEGRAM_STANDARD_UPLOAD_LIMIT_BYTES: u64 = 50_000_000;
 const TELEGRAM_MIN_COMPRESSED_VIDEO_BYTES: u64 = 500_000;
 const TELEGRAM_PHOTO_CAPTION_LIMIT_CHARS: usize = 1024;
@@ -1570,31 +1569,6 @@ impl CameraDeliveryAccess {
     }
 }
 
-async fn photo_within_telegram_limits(bytes: Vec<u8>) -> Result<Vec<u8>> {
-    anyhow::ensure!(
-        bytes.len() <= TELEGRAM_PHOTO_UPLOAD_LIMIT_BYTES,
-        "размер кадра превышает лимит Telegram для фото (10 МБ)"
-    );
-    crate::core::cameras::run_local_media_job(move || {
-        let (width, height) = image::ImageReader::new(std::io::Cursor::new(&bytes))
-            .with_guessed_format()
-            .context("не удалось определить формат кадра")?
-            .into_dimensions()
-            .context("не удалось определить размеры кадра")?;
-        let (width, height) = (u64::from(width), u64::from(height));
-        anyhow::ensure!(
-            width + height <= 10_000,
-            "сумма ширины и высоты кадра {width}×{height} превышает 10 000 пикселей"
-        );
-        anyhow::ensure!(
-            width.min(height) > 0 && width.max(height) <= 20 * width.min(height),
-            "пропорции кадра {width}×{height} превышают лимит Telegram для фото (20:1)"
-        );
-        Ok(bytes)
-    })
-    .await
-}
-
 async fn send_camera_snapshot(
     bot: &Bot,
     chat_id: ChatId,
@@ -1666,7 +1640,7 @@ async fn send_camera_snapshot(
         }
     };
 
-    let bytes = match photo_within_telegram_limits(bytes).await {
+    let bytes = match crate::core::cameras::validate_telegram_photo(bytes).await {
         Ok(bytes) => bytes,
         Err(error) => {
             access.check().await?;
@@ -6155,10 +6129,119 @@ mod tests {
 
     #[tokio::test]
     async fn snapshot_photo_upload_checks_byte_limit_before_dimensions() {
-        let error = photo_within_telegram_limits(vec![0; TELEGRAM_PHOTO_UPLOAD_LIMIT_BYTES + 1])
+        use crate::core::cameras::{validate_telegram_photo, TELEGRAM_PHOTO_UPLOAD_LIMIT_BYTES};
+
+        let error = validate_telegram_photo(vec![0; TELEGRAM_PHOTO_UPLOAD_LIMIT_BYTES + 1])
             .await
             .unwrap_err();
         assert!(error.to_string().contains("10 МБ"));
+    }
+
+    #[tokio::test]
+    async fn wide_camera_frame_is_prepared_for_classic_camera_and_background_delivery() -> Result<()>
+    {
+        use std::io::Cursor;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let config = crate::test_support::config().await;
+        let user = config.root_user;
+        let chat = ChatId(i64::try_from(user)?);
+        db::add_user(user, &config.db).await?;
+        let generation = db::admission_generation(user, &config.db).await?.unwrap();
+        db::record_user_activity(user, &generation, Utc::now(), &config.db).await?;
+        db::interface::set(user, db::interface::InterfaceMode::Classic, &config.db).await?;
+        db::rooms::sync_rooms_from_ha("test", "Camera test", &config.db).await?;
+
+        let image = image::RgbImage::from_pixel(4096, 125, image::Rgb([12, 180, 34]));
+        let mut png = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image).write_to(&mut png, image::ImageFormat::Png)?;
+        let png = png.into_inner();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let snapshot_url = format!("http://{}/snapshot", listener.local_addr()?);
+        let source = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await?;
+                let mut request = [0; 4096];
+                anyhow::ensure!(socket.read(&mut request).await? > 0, "Empty camera request");
+                let headers = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len());
+                socket.write_all(headers.as_bytes()).await?;
+                socket.write_all(&png).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        let camera = db::cameras::add_manual_camera(
+            db::cameras::NewCamera {
+                name: "Panorama",
+                room_id: 1,
+                stream_url: "rtsp://unused.invalid",
+                snapshot_url: Some(&snapshot_url),
+                clip_seconds: 5,
+            },
+            &config.db,
+        )
+        .await?;
+        db::settings::set_i64(db::settings::UI_BACKGROUND_CAMERA_ID, camera, &config.db).await?;
+        let detail = Payload::Camera(CameraPayload::CameraDetail { id: camera });
+        let view = router(detail.clone(), user, config.clone()).await?;
+        let prepared = view.image.as_ref().unwrap().clone();
+        assert_eq!(image::guess_format(&prepared)?, image::ImageFormat::Jpeg);
+        let image = image::load_from_memory(&prepared)?.into_rgb8();
+        assert_eq!((image.width(), image.height()), (2048, 103));
+        assert!(image.get_pixel(1024, 51)[1] > 170);
+        assert!(image.get_pixel(1024, 0).0.iter().all(|&value| value < 16));
+        crate::core::cameras::validate_telegram_photo(prepared.clone()).await?;
+
+        let background = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Some((id, bytes)) =
+                    crate::core::ui_background::resolve(config.clone(), user).await
+                {
+                    assert_eq!(id, camera);
+                    break bytes;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        assert_eq!(background, prepared);
+        tokio::time::timeout(std::time::Duration::from_secs(3), source).await???;
+
+        let reply = serde_json::json!({"ok": true, "result": {
+            "message_id": 88, "date": 1_700_000_000,
+            "chat": {"id": user, "type": "private"}
+        }});
+        let (bot, server) =
+            crate::bot::router::control_tests::mock_telegram_edits(vec![(200, reply); 4]).await?;
+        send_new_view(&bot, chat, user, view, config.clone()).await?;
+        let view = router(detail, user, config.clone()).await?;
+        update_view(&bot, chat, MessageId(88), user, view, config.clone()).await?;
+        let home = router(Payload::Home, user, config.clone()).await?;
+        send_new_view(&bot, chat, user, home, config.clone()).await?;
+        let home = router(Payload::Home, user, config.clone()).await?;
+        update_view(&bot, chat, MessageId(88), user, home, config).await?;
+
+        let requests = tokio::time::timeout(std::time::Duration::from_secs(3), server).await???;
+        let frame = String::from_utf8_lossy(&prepared);
+        for (request, method) in requests.iter().zip([
+            "sendphoto",
+            "editmessagemedia",
+            "sendphoto",
+            "editmessagemedia",
+        ]) {
+            assert!(request["method"]
+                .as_str()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains(method));
+            assert!(
+                request["multipart"]
+                    .as_str()
+                    .unwrap()
+                    .contains(frame.as_ref()),
+                "{method} must upload the prepared frame"
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]
