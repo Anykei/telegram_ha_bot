@@ -162,12 +162,16 @@ fn reap_native_threads(jobs: &mut Vec<NativeJob>) {
 
 pub(crate) fn cancel_native_jobs() {
     NATIVE_STOPPING.store(true, Ordering::Release);
-    NATIVE_SHUTDOWN.get_or_init(CancellationToken::new).cancel();
+    native_shutdown_token().cancel();
     if let Some(jobs) = NATIVE_JOBS.get() {
         for job in jobs.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             job.cancel.cancel();
         }
     }
+}
+
+pub(crate) fn native_shutdown_token() -> &'static CancellationToken {
+    NATIVE_SHUTDOWN.get_or_init(CancellationToken::new)
 }
 
 pub(crate) fn spawn_media_task(

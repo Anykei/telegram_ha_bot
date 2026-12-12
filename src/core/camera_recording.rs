@@ -245,9 +245,38 @@ impl Drop for FileLeaseInner {
         // alive until this tracked database release completes at shutdown.
         crate::core::cameras::track_media_task(self.runtime.spawn(async move {
             let _permit = permit;
-            if let Err(error) =
-                retry_recording_write("release file lease", id.value(), || id.release(&pool)).await
-            {
+            let release = async {
+                let mut reported = false;
+                loop {
+                    match retry_recording_write("release file lease", id.value(), || {
+                        id.release(&pool)
+                    })
+                    .await
+                    {
+                        Err(error) if is_recording_storage_error(&error) => {
+                            if !reported {
+                                warn!(
+                                    "Recording file lease {} awaits database recovery: {error}",
+                                    id.value()
+                                );
+                                reported = true;
+                            }
+                            tokio::time::sleep(StdDuration::from_secs(2)).await;
+                        }
+                        result => return result,
+                    }
+                }
+            };
+            let result = tokio::select! {
+                result = release => result,
+                _ = crate::core::cameras::native_shutdown_token().cancelled() => {
+                    tokio::time::timeout(StdDuration::from_secs(1), id.release(&pool))
+                        .await
+                        .context("Shutdown interrupted recording file lease release")
+                        .and_then(|result| result)
+                }
+            };
+            if let Err(error) = result {
                 error!(
                     "Recording file lease release failed; recovery will retry: {}",
                     error
@@ -273,6 +302,17 @@ fn is_transient_recording_db_error(error: &anyhow::Error) -> bool {
             error.kind(),
             ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
         ),
+        _ => false,
+    }
+}
+
+fn is_recording_storage_error(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<sqlx::Error>() {
+        Some(sqlx::Error::Database(error)) => error
+            .code()
+            .and_then(|code| code.parse::<u32>().ok())
+            // SQLITE_IOERR and SQLITE_FULL can clear after storage recovers.
+            .is_some_and(|code| matches!(code & 0xff, 10 | 13)),
         _ => false,
     }
 }
@@ -319,6 +359,205 @@ static RECORDING_DERIVATIVE_FAILURES: std::sync::OnceLock<
 #[derive(Debug, Clone)]
 pub struct RecordingJob {
     pub session_id: i64,
+    pub camera_id: i64,
+}
+
+#[derive(Default)]
+pub(crate) struct RecordingRecovery {
+    pending: dashmap::DashMap<(i64, i64), Arc<tokio::sync::Mutex<PendingSessionRepair>>>,
+    #[cfg(test)]
+    faults: RecoveryFaults,
+}
+
+struct PendingSessionRepair {
+    message: String,
+    publication: Option<CapturePublication>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct RecoveryFaults {
+    publish: InjectedStorageFault,
+    publish_reply: InjectedStorageFault,
+    repair: InjectedStorageFault,
+    release: InjectedStorageFault,
+    capture_fixture: std::sync::Mutex<Option<PathBuf>>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct InjectedStorageFault(std::sync::atomic::AtomicU32);
+
+#[cfg(test)]
+impl InjectedStorageFault {
+    fn check(&self) -> Result<()> {
+        let code = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        if code != 0 {
+            return Err(sqlx::Error::Database(Box::new(InjectedStorageError(code))).into());
+        }
+        Ok(())
+    }
+
+    fn set(&self, code: u32) {
+        self.0.store(code, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+struct InjectedStorageError(u32);
+
+#[cfg(test)]
+impl std::fmt::Display for InjectedStorageError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "Injected SQLite storage error {}", self.0)
+    }
+}
+
+#[cfg(test)]
+impl std::error::Error for InjectedStorageError {}
+
+#[cfg(test)]
+impl sqlx::error::DatabaseError for InjectedStorageError {
+    fn message(&self) -> &str {
+        "Injected SQLite storage error"
+    }
+
+    fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+        Some(self.0.to_string().into())
+    }
+
+    fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+
+    fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+
+    fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+        self
+    }
+
+    fn kind(&self) -> sqlx::error::ErrorKind {
+        sqlx::error::ErrorKind::Other
+    }
+}
+
+impl RecordingRecovery {
+    fn defer(
+        &self,
+        job: RecordingJob,
+        error: &anyhow::Error,
+        publication: Option<CapturePublication>,
+    ) {
+        let _ = self
+            .pending
+            .entry((job.camera_id, job.session_id))
+            .or_try_insert_with(|| {
+                if crate::core::cameras::native_shutdown_token().is_cancelled() {
+                    return Err(());
+                }
+                let message = crate::core::cameras::sanitize_camera_error(error);
+                warn!(
+                    "Camera recording session {} interrupted: {message}; recovery queued",
+                    job.session_id
+                );
+                Ok(Arc::new(tokio::sync::Mutex::new(PendingSessionRepair {
+                    message,
+                    publication,
+                })))
+            });
+    }
+
+    pub(crate) fn clear_on_shutdown(&self) {
+        // The native shutdown gate is closed before this runs. Drop each
+        // recovery's memory-only lease and leave its catalog for startup repair.
+        self.pending.clear();
+    }
+
+    pub(crate) async fn repair_before_trigger(
+        &self,
+        config: &AppConfig,
+        camera_id: i64,
+    ) -> Result<()> {
+        let repairs: Vec<_> = self
+            .pending
+            .iter()
+            .filter(|entry| entry.key().0 == camera_id)
+            .map(|entry| (*entry.key(), entry.value().clone()))
+            .collect();
+        for (key, pending) in repairs {
+            ensure!(
+                self.try_repair(config, key, pending).await?,
+                "Camera recording session {} is still waiting for its file writer",
+                key.1
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn retry_pending(&self, config: &AppConfig) {
+        let repairs: Vec<_> = self
+            .pending
+            .iter()
+            .map(|entry| (*entry.key(), entry.value().clone()))
+            .collect();
+        for (key, pending) in repairs {
+            if let Err(error) = self.try_repair(config, key, pending).await {
+                warn!(
+                    "Camera recording session {} recovery deferred: {error}",
+                    key.1
+                );
+            }
+        }
+    }
+
+    async fn try_repair(
+        &self,
+        config: &AppConfig,
+        key: (i64, i64),
+        pending: Arc<tokio::sync::Mutex<PendingSessionRepair>>,
+    ) -> Result<bool> {
+        let mut repair = pending.lock().await;
+        if !self
+            .pending
+            .get(&key)
+            .is_some_and(|entry| Arc::ptr_eq(entry.value(), &pending))
+        {
+            return Ok(true);
+        }
+        if let Some(publication) = &mut repair.publication {
+            if !publication.settled {
+                match publication.publish(config).await {
+                    Ok(()) => {}
+                    Err(error)
+                        if error.is::<db::camera_recording_segments::PublicationRejected>() =>
+                    {
+                        // The file catalog has already decided whether the
+                        // stale publication can be removed or is already ready.
+                        warn!(
+                            "Recording publication for session {} rejected: {error}",
+                            key.1
+                        );
+                    }
+                    Err(error) => return Err(error),
+                }
+                publication.settled = true;
+            }
+            publication.release(config).await?;
+            repair.publication = None;
+        }
+        #[cfg(test)]
+        self.faults.repair.check()?;
+        if db::camera_recording_sessions::fail_abandoned_session(key.1, &repair.message, &config.db)
+            .await?
+        {
+            self.pending.remove(&key);
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }
 
 pub fn spawn_recording_worker(
@@ -527,18 +766,12 @@ fn log_recording_task_result(result: Result<(), JoinError>) {
 async fn process_recording_job(bot: Bot, config: Arc<AppConfig>, job: RecordingJob) -> Result<()> {
     let mut pre_roll_task = None;
     let result = run_recording_job(bot, config.clone(), job.session_id, &mut pre_roll_task).await;
-    let result = result.and(finish_pre_roll_task(pre_roll_task).await);
-    if let Err(error) = &result {
-        let message = crate::core::cameras::sanitize_camera_error(error);
-        warn!(
-            "Camera recording session {} interrupted: {message}",
-            job.session_id
-        );
-        repair_recording_session(job.session_id, &message, &config.db).await?;
-    }
     result
+        .and(finish_pre_roll_task(pre_roll_task).await)
+        .inspect_err(|error| config.camera_recording_recovery.defer(job, error, None))
 }
 
+#[cfg(test)]
 async fn repair_recording_session(
     session_id: i64,
     message: &str,
@@ -817,6 +1050,23 @@ async fn capture_and_store_segment(
                 })?;
             }
 
+            #[cfg(test)]
+            {
+                let fixture = config
+                    .camera_recording_recovery
+                    .faults
+                    .capture_fixture
+                    .lock()
+                    .unwrap()
+                    .clone();
+                if let Some(fixture) = fixture {
+                    return crate::core::cameras::run_recording_io_job(move || {
+                        Ok(std::fs::copy(fixture, tmp_path)?)
+                    })
+                    .await;
+                }
+            }
+
             match crate::core::cameras::capture_clip_to_file(
                 camera,
                 segment_duration,
@@ -855,6 +1105,45 @@ struct CapturedSegment {
     captured_size_bytes: u64,
 }
 
+struct CapturePublication {
+    segment_id: i64,
+    path: String,
+    size: i64,
+    completed_at: DateTime<Utc>,
+    writer: WriterLease,
+    settled: bool,
+}
+
+impl CapturePublication {
+    async fn publish(&self, config: &AppConfig) -> Result<()> {
+        #[cfg(test)]
+        config.camera_recording_recovery.faults.publish.check()?;
+        db::camera_recording_segments::mark_ready(
+            self.segment_id,
+            &self.path,
+            self.size,
+            self.completed_at,
+            &config.db,
+        )
+        .await?;
+        #[cfg(test)]
+        config
+            .camera_recording_recovery
+            .faults
+            .publish_reply
+            .check()?;
+        Ok(())
+    }
+
+    async fn release(&self, config: &AppConfig) -> Result<()> {
+        #[cfg(test)]
+        config.camera_recording_recovery.faults.release.check()?;
+        #[cfg(not(test))]
+        let _ = config;
+        self.writer.finish().await
+    }
+}
+
 fn queue_capture_publication(
     config: Arc<AppConfig>,
     camera: db::cameras::Camera,
@@ -865,12 +1154,12 @@ fn queue_capture_publication(
     // Finish the file/SQLite handoff even if the recording worker drops its
     // receiver. Its writer remains registered until all native I/O ends.
     crate::core::cameras::spawn_media_task(async move {
-        let result = FILE_WRITER
+        let renamed = FILE_WRITER
             .scope(writer.clone(), async {
                 let final_path =
                     Path::new(&config.camera_recording_storage_root).join(&segment.relative_path);
                 let tmp_path = tmp_segment_path(&final_path);
-                let (path, size) = publish_segment_file(
+                publish_segment_file(
                     &camera,
                     segment.session_id,
                     segment.relative_path,
@@ -879,24 +1168,54 @@ fn queue_capture_publication(
                     Some(segment.captured_size_bytes),
                     false,
                 )
-                .await?;
-                let captured_at = Utc::now();
-                retry_recording_write("publish segment", segment.segment_id, || {
-                    db::camera_recording_segments::mark_ready(
-                        segment.segment_id,
-                        &path,
-                        size,
-                        captured_at,
-                        &config.db,
-                    )
-                })
-                .await?;
-                Ok((path, size))
+                .await
             })
             .await;
-        let release =
-            retry_recording_write("release writer", writer.0.id.value(), || writer.finish()).await;
-        let _ = tx.send(result.and_then(|file| release.map(|()| file)));
+        let (path, size) = match renamed {
+            Ok(file) => file,
+            Err(error) => {
+                let _ = tx.send(Err(error));
+                return;
+            }
+        };
+        let mut publication = CapturePublication {
+            segment_id: segment.segment_id,
+            path,
+            size,
+            completed_at: Utc::now(),
+            writer,
+            settled: false,
+        };
+        let result = async {
+            retry_recording_write("publish segment", segment.segment_id, || {
+                publication.publish(&config)
+            })
+            .await?;
+            publication.settled = true;
+            retry_recording_write("release writer", publication.writer.0.id.value(), || {
+                publication.release(&config)
+            })
+            .await
+        }
+        .await;
+        let outcome = match result {
+            Ok(()) => Ok((publication.path, publication.size)),
+            Err(error) if is_recording_storage_error(&error) => {
+                // Record the handoff before sending the error. The receiver
+                // may be dropped after send succeeds but before it is read.
+                config.camera_recording_recovery.defer(
+                    RecordingJob {
+                        session_id: segment.session_id,
+                        camera_id: camera.id,
+                    },
+                    &error,
+                    Some(publication),
+                );
+                Err(error)
+            }
+            Err(error) => Err(error),
+        };
+        let _ = tx.send(outcome);
     })?;
     Ok(rx)
 }
@@ -2253,7 +2572,10 @@ mod ownership_tests {
                     .build()?,
             ),
             config.clone(),
-            RecordingJob { session_id },
+            RecordingJob {
+                session_id,
+                camera_id: 1,
+            },
         ));
         // This counter is advanced synchronously with packet selection, before
         // the future waits on the two held native mux permits.
@@ -2748,6 +3070,230 @@ mod ownership_tests {
                 .await?;
         assert_eq!(remaining, 0);
         pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn storage_faults_recover_publication_and_allow_the_next_recording_trigger() -> Result<()>
+    {
+        use crate::db::camera_recording_rules::{self as rules, ConditionOperator};
+        use crate::db::{
+            camera_recording_segments as segments, camera_recording_sessions as sessions,
+        };
+
+        let _pool_test = crate::core::cameras::NATIVE_POOL_TEST_LOCK.lock().await;
+        let options = SqlitePoolOptions::new().max_connections(4);
+        let (mut config, owner, session_id, first) =
+            fixture_with_pool(false, Some(options)).await?;
+        let (recording_tx, mut jobs) = mpsc::channel(1);
+        Arc::get_mut(&mut config).unwrap().camera_recording_tx = recording_tx;
+        let source = owner.path().with_file_name("local-source.mp4");
+        let now = Utc::now();
+        crate::core::camera_pre_roll::prepared_history_for_test(now, 5)?
+            .write_archive_to_file(1, 5, now, now, source.clone())
+            .await?;
+        *config
+            .camera_recording_recovery
+            .faults
+            .capture_fixture
+            .lock()
+            .unwrap() = Some(source);
+        sqlx::query("UPDATE camera_recording_rules SET notify_enabled=0 WHERE id=1")
+            .execute(&config.db)
+            .await?;
+        sqlx::query("UPDATE camera_recording_sessions SET stop_after_at=? WHERE id=?")
+            .bind(now + Duration::seconds(30))
+            .bind(session_id)
+            .execute(&config.db)
+            .await?;
+        segments::mark_ready(first, "segment.mp4", 4096, now, &config.db).await?;
+        rules::add_condition(
+            rules::NewRecordingCondition {
+                rule_id: 1,
+                entity_id: "binary_sensor.door",
+                operator: ConditionOperator::ChangedTo,
+                from_state: None,
+                to_state: Some("on"),
+                value: None,
+            },
+            &config.db,
+        )
+        .await?;
+
+        let recovery = &config.camera_recording_recovery;
+        let bot = Bot::new("123:test");
+        recovery.faults.publish.set(10);
+        let error = tokio::time::timeout(
+            StdDuration::from_secs(5),
+            process_recording_job(
+                bot.clone(),
+                config.clone(),
+                RecordingJob {
+                    session_id,
+                    camera_id: 1,
+                },
+            ),
+        )
+        .await?
+        .unwrap_err();
+        assert!(is_recording_storage_error(&error), "{error:#}");
+        let pending = recovery
+            .pending
+            .get(&(1, session_id))
+            .unwrap()
+            .value()
+            .clone();
+        let path = pending
+            .lock()
+            .await
+            .publication
+            .as_ref()
+            .unwrap()
+            .path
+            .clone();
+        let file = recording_file_path(&config, &path);
+        let captured = tokio::fs::read(&file).await?;
+        assert!(!captured.is_empty());
+        assert_eq!(
+            segments::list_ready_segments(session_id, &config.db)
+                .await?
+                .len(),
+            1
+        );
+
+        recovery.faults.publish.set(0);
+        recovery.faults.publish_reply.set(13);
+        assert!(recovery.repair_before_trigger(&config, 1).await.is_err());
+        assert_eq!(
+            segments::list_ready_segments(session_id, &config.db)
+                .await?
+                .len(),
+            2
+        );
+        recovery.faults.publish_reply.set(0);
+        recovery.faults.release.set(10 | (3 << 8));
+        assert!(recovery.repair_before_trigger(&config, 1).await.is_err());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM recording_writers WHERE session_id=? AND kind='capture'"
+            )
+            .bind(session_id)
+            .fetch_one(&config.db)
+            .await?,
+            1
+        );
+        recovery.faults.release.set(0);
+        recovery.faults.repair.set(13);
+        recovery.retry_pending(&config).await;
+        assert_eq!(
+            sessions::get_session(session_id, &config.db)
+                .await?
+                .unwrap()
+                .status,
+            "recording"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM recording_writers WHERE session_id=? AND kind='capture'"
+            )
+            .bind(session_id)
+            .fetch_one(&config.db)
+            .await?,
+            0
+        );
+
+        let event = crate::ha::NotifyEvent {
+            entity_id: "binary_sensor.door".into(),
+            old_state: "off".into(),
+            new_state: "on".into(),
+            friendly_name: "Door".into(),
+            device_class: None,
+            received_at: Utc::now(),
+        };
+        crate::core::camera_recording_matcher::process_event(config.clone(), &event).await?;
+        assert!(jobs.try_recv().is_err());
+        assert_eq!(config.runtime_status.read().await.ha_rule_failures, 1);
+
+        recovery.faults.repair.set(0);
+        crate::core::camera_recording_matcher::process_event(config.clone(), &event).await?;
+        let next = jobs.try_recv()?;
+        assert_ne!(next.session_id, session_id);
+        assert_eq!(
+            sessions::get_session(session_id, &config.db)
+                .await?
+                .unwrap()
+                .status,
+            "failed"
+        );
+        assert!(recovery.pending.is_empty());
+        let resumed = tokio::spawn(process_recording_job(bot, config.clone(), next.clone()));
+        let next_parts = tokio::time::timeout(StdDuration::from_secs(4), async {
+            loop {
+                let ready = segments::list_ready_segments(next.session_id, &config.db).await?;
+                if !ready.is_empty() {
+                    return Ok::<_, anyhow::Error>(ready);
+                }
+                tokio::time::sleep(StdDuration::from_millis(5)).await;
+            }
+        })
+        .await??;
+        sqlx::query("UPDATE camera_recording_sessions SET stop_after_at=? WHERE id=?")
+            .bind(Utc::now())
+            .bind(next.session_id)
+            .execute(&config.db)
+            .await?;
+        tokio::time::timeout(StdDuration::from_secs(5), resumed).await???;
+        assert!(
+            recording_file_path(&config, next_parts[0].file_path.as_deref().unwrap()).is_file()
+        );
+        assert!(retry_pending_recording_deletes(&config).await?);
+        assert_eq!(tokio::fs::read(&file).await?, captured);
+        assert_eq!(
+            tokio::fs::read(owner.path().with_file_name("segment.mp4")).await?,
+            vec![0; 4096]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_an_unread_publication_reply_keeps_its_recovery() -> Result<()> {
+        let _pool_test = crate::core::cameras::NATIVE_POOL_TEST_LOCK.lock().await;
+        let (config, owner, session_id, segment_id) = fixture(false).await?;
+        let camera = db::cameras::get_camera(1, &config.db).await?.unwrap();
+        let path = owner.path().with_file_name("segment.mp4");
+        let bytes = b"completed native output";
+        tokio::fs::write(tmp_segment_path(&path), bytes).await?;
+        let writer = WriterLease::begin(segment_id, "capture", &config.db).await?;
+        let recovery = &config.camera_recording_recovery;
+        recovery.faults.publish.set(13);
+        let publication = queue_capture_publication(
+            config.clone(),
+            camera,
+            CapturedSegment {
+                segment_id,
+                session_id,
+                relative_path: "segment.mp4".into(),
+                captured_size_bytes: bytes.len() as u64,
+            },
+            writer,
+        )?;
+        tokio::time::timeout(StdDuration::from_secs(3), async {
+            while publication.is_empty() {
+                tokio::time::sleep(StdDuration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        drop(publication);
+        recovery.faults.publish.set(0);
+        recovery.repair_before_trigger(&config, 1).await?;
+        assert!(recovery.pending.is_empty());
+        assert_eq!(
+            db::camera_recording_segments::list_ready_segments(session_id, &config.db)
+                .await?
+                .len(),
+            1
+        );
+        assert_eq!(tokio::fs::read(path).await?, bytes);
         Ok(())
     }
 
@@ -3501,7 +4047,10 @@ mod ownership_tests {
                         .build()?,
                 ),
                 config.clone(),
-                RecordingJob { session_id },
+                RecordingJob {
+                    session_id,
+                    camera_id: 1,
+                },
             ),
         )
         .await??;

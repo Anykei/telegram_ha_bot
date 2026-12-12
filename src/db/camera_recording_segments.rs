@@ -58,6 +58,19 @@ pub async fn create_segment(
     Ok(result.last_insert_rowid())
 }
 
+#[derive(Debug)]
+pub(crate) struct PublicationRejected;
+
+impl std::fmt::Display for PublicationRejected {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(
+            "Recording publication rejected: owner removed, cancelled, or path unregistered",
+        )
+    }
+}
+
+impl std::error::Error for PublicationRejected {}
+
 pub async fn mark_ready(
     segment_id: i64,
     file_path: &str,
@@ -105,10 +118,7 @@ pub async fn mark_ready(
         already_published
     };
     tx.commit().await?;
-    anyhow::ensure!(
-        updated == 1 || already_published,
-        "Recording publication rejected: owner removed, cancelled, or path unregistered"
-    );
+    anyhow::ensure!(updated == 1 || already_published, PublicationRejected);
     Ok(())
 }
 
@@ -388,8 +398,10 @@ pub fn safe_relative_path(path: &str) -> bool {
 }
 
 pub async fn begin_writer(segment_id: i64, kind: &str, pool: &SqlitePool) -> Result<i64> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let id = sqlx::query_scalar::<_, i64>("INSERT INTO recording_writers(session_id,segment_id,kind) SELECT s.session_id,s.id,? FROM camera_recording_segments s JOIN camera_recording_sessions r ON r.id=s.session_id WHERE s.id=? AND s.deleted_at IS NULL AND r.deleted_at IS NULL AND s.status IN ('recording','ready') RETURNING id")
-        .bind(kind).bind(segment_id).fetch_optional(pool).await?;
+        .bind(kind).bind(segment_id).fetch_optional(&mut *tx).await?;
+    tx.commit().await?;
     id.ok_or_else(|| anyhow::anyhow!("Recording owner no longer permits writing"))
 }
 

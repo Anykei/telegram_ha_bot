@@ -6548,6 +6548,7 @@ mod tests {
             camera_recording_max_parallel_jobs: 4,
             camera_recording_storage_root: "data/recordings".to_string(),
             camera_recording_tx: recording_tx,
+            camera_recording_recovery: Default::default(),
             voice_enabled: false,
             voice_stt_provider: crate::options::VoiceSttProvider::HaPipeline,
             voice_command_engine: crate::options::VoiceCommandEngine::LocalParser,

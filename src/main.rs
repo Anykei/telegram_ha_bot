@@ -157,6 +157,7 @@ async fn main() -> Result<()> {
         camera_recording_max_parallel_jobs: options.camera_recording_max_parallel_jobs,
         camera_recording_storage_root: options.camera_recording_storage_root.clone(),
         camera_recording_tx: recording_tx,
+        camera_recording_recovery: Default::default(),
         voice_enabled: options.voice_enabled,
         voice_stt_provider: options.voice_stt_provider,
         voice_command_engine: options.voice_command_engine,
@@ -386,13 +387,14 @@ async fn main() -> Result<()> {
             )
             .await;
         }
+        app_config.camera_recording_recovery.clear_on_shutdown();
         core::cameras::wait_native_jobs().await;
         app_config.db.close().await;
         info!("Database connection closed.");
         dispatch_result.context("Telegram dispatcher failed")?;
         climate_result.context("Climate worker did not finish normally")?;
         anyhow::ensure!(
-            background_finished && receipts_finished,
+            background_finished && notifications_finished && receipts_finished,
             "Shutdown interrupted background work; outcome possibly unknown"
         );
         Ok::<(), anyhow::Error>(())

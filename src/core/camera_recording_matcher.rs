@@ -127,6 +127,10 @@ async fn process_rule(
         event.entity_id, event.old_state, event.new_state
     );
 
+    config
+        .camera_recording_recovery
+        .repair_before_trigger(config, rule.camera_id)
+        .await?;
     let permit = config.camera_recording_tx.try_reserve();
     let queue_error = match &permit {
         Ok(_) => None,
@@ -147,7 +151,10 @@ async fn process_rule(
             // Publish the job immediately. Activity logging does not own it.
             permit
                 .expect("new recording requires a reserved queue slot")
-                .send(crate::core::camera_recording::RecordingJob { session_id });
+                .send(crate::core::camera_recording::RecordingJob {
+                    session_id,
+                    camera_id: rule.camera_id,
+                });
             log::info!(
                 "Camera recording rule {} matched: queued session {}, camera={}, trigger={}",
                 rule.id,

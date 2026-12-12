@@ -74,6 +74,7 @@ pub struct AppConfig {
     pub camera_recording_max_parallel_jobs: usize,
     pub camera_recording_storage_root: String,
     pub camera_recording_tx: mpsc::Sender<crate::core::camera_recording::RecordingJob>,
+    pub(crate) camera_recording_recovery: crate::core::camera_recording::RecordingRecovery,
     pub voice_enabled: bool,
     pub voice_stt_provider: VoiceSttProvider,
     pub voice_command_engine: VoiceCommandEngine,
