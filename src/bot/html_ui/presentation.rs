@@ -463,6 +463,7 @@ fn append_text(
     Ok(current)
 }
 
+#[cfg(test)]
 pub fn prepare(view: &View, rev: String, seq: u64) -> Result<Prepared> {
     prepare_with_pending(view, rev, seq, &HashMap::new())
 }

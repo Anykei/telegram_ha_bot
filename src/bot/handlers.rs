@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
@@ -17,7 +18,7 @@ use teloxide::{Bot, RequestError};
 use super::html_ui::media_pending::{
     Outcome as VideoOutcome, Receipt as VideoReceipt, Target as VideoTarget, UploadUncertain,
 };
-use super::html_ui::DeliveryContext;
+use super::html_ui::{DeliveryContext, DeliveryResult};
 use super::models::View;
 use crate::bot::router::{
     router, AdminPayload, CameraPayload, CommandPayload, ControlPayload, DeviceCmd, Payload,
@@ -40,8 +41,26 @@ enum EditViewResult {
     Updated(UiMessageMode),
     UnchangedAtTelegram(UiMessageMode),
     NotModified,
+    ReplacedHtml(MessageId),
     MessageMissing,
     ModeChanged,
+    ClassicFallback,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum NewViewMode {
+    Preferred,
+    ClassicFallback,
+}
+
+impl EditViewResult {
+    fn replacement_mode(self) -> NewViewMode {
+        if self == Self::ClassicFallback {
+            NewViewMode::ClassicFallback
+        } else {
+            NewViewMode::Preferred
+        }
+    }
 }
 
 #[derive(BotCommands, Clone, Debug)]
@@ -2327,7 +2346,7 @@ async fn refresh_current_view_inner(
             }
         }
     }
-    let view = tokio::select! {
+    let mut view = tokio::select! {
         biased;
         _ = token.cancelled() => return Ok(()),
         result = router(payload, user_id, config.clone()) => result?,
@@ -2338,7 +2357,7 @@ async fn refresh_current_view_inner(
     let Some(generation) = view_admission(&view, config, user_id, chat_id).await? else {
         return Ok(());
     };
-    let payload_str = view.payload.to_string();
+    view.admission_generation = Some(generation.clone());
     let ui_lock = config.ui_lock_for(user_id);
     let _guard = ui_lock.lock().await;
 
@@ -2361,12 +2380,12 @@ async fn refresh_current_view_inner(
     if replace_restored_view {
         let result = reanchor_view_cancellable(
             bot,
-            chat_id,
-            message_id,
+            (chat_id, message_id),
             user_id,
             view,
             config.clone(),
             Some(token),
+            NewViewMode::Preferred,
         )
         .await;
         match result {
@@ -2377,21 +2396,24 @@ async fn refresh_current_view_inner(
         return Ok(());
     }
 
+    let mut edited = Cow::Borrowed(&view);
     let result = edit_existing_view(
         bot,
         config,
         user_id,
         chat_id,
         message_id,
-        &view,
+        &mut edited,
         DeliveryContext::Background(token),
     )
     .await;
-    if token.is_cancelled() {
+    if token.is_cancelled() && !matches!(result, Ok(EditViewResult::ReplacedHtml(_))) {
         // Telegram may already have applied the edit; the UI lock keeps a newer
         // screen from being sent until this response is resolved. Never commit
         // the old context or recreate a missing message after cancellation.
-        if let Err(RequestError::RetryAfter(retry_after)) = &result {
+        if let Some(RequestError::RetryAfter(retry_after)) =
+            result.as_ref().err().and_then(|error| error.downcast_ref())
+        {
             block_user_ui_refresh(config, user_id, retry_after.chrono_duration());
         }
         return Ok(());
@@ -2402,7 +2424,7 @@ async fn refresh_current_view_inner(
                 config,
                 user_id,
                 message_id.0,
-                &payload_str,
+                &edited.payload.to_string(),
                 mode,
                 &generation,
             )
@@ -2410,17 +2432,35 @@ async fn refresh_current_view_inner(
             Ok(())
         }
         Ok(EditViewResult::NotModified | EditViewResult::UnchangedAtTelegram(_)) => Ok(()),
-        Ok(EditViewResult::ModeChanged) => reanchor_view_cancellable(
-            bot,
-            chat_id,
-            message_id,
-            user_id,
-            view,
-            config.clone(),
-            Some(token),
-        )
-        .await
-        .map(|_| ()),
+        Ok(EditViewResult::ReplacedHtml(new_message)) => {
+            if commit_new_html_view(
+                bot,
+                config,
+                chat_id,
+                user_id,
+                new_message,
+                view,
+                Some(token),
+            )
+            .await?
+            {
+                delete_old_view(bot, chat_id, message_id, new_message);
+            }
+            Ok(())
+        }
+        Ok(status @ (EditViewResult::ModeChanged | EditViewResult::ClassicFallback)) => {
+            reanchor_view_cancellable(
+                bot,
+                (chat_id, message_id),
+                user_id,
+                view,
+                config.clone(),
+                Some(token),
+                status.replacement_mode(),
+            )
+            .await
+            .map(|_| ())
+        }
         Ok(EditViewResult::MessageMissing) => {
             log::warn!(
                 "Live refresh target message is missing for user {}. Clearing session.",
@@ -2429,17 +2469,23 @@ async fn refresh_current_view_inner(
             clear_ghost_session(config, user_id).await;
             Ok(())
         }
-        Err(error @ RequestError::RetryAfter(_)) => Err(error.into()),
+        Err(error) if matches!(error.downcast_ref(), Some(RequestError::RetryAfter(_))) => {
+            Err(error)
+        }
         Err(e) => {
-            log_telegram_refresh_error("Live refresh", user_id, &e);
+            if let Some(error) = e.downcast_ref::<RequestError>() {
+                log_telegram_refresh_error("Live refresh", user_id, error);
+            } else {
+                return Err(e);
+            }
             reanchor_view_cancellable(
                 bot,
-                chat_id,
-                message_id,
+                (chat_id, message_id),
                 user_id,
                 view,
                 config.clone(),
                 Some(token),
+                NewViewMode::Preferred,
             )
             .await
             .map(|_| ())
@@ -2606,7 +2652,6 @@ pub(crate) async fn update_view_cancellable(
     view.admission_generation = Some(generation.clone());
     super::text_pages::prepare(&mut view, user_id, &config).await?;
     let ui_lock = config.ui_lock_for(user_id);
-    let payload_str = view.payload.to_string();
     let mut retries = 0;
 
     loop {
@@ -2642,24 +2687,30 @@ pub(crate) async fn update_view_cancellable(
             .get(&user_id)
             .map(|session| MessageId(session.last_menu_id))
             .unwrap_or(message_id);
+        let mut edited = Cow::Borrowed(&view);
         let result = edit_existing_view(
             bot,
             &config,
             user_id,
             chat_id,
             message_id,
-            &view,
+            &mut edited,
             DeliveryContext::Direct(cancellation),
         )
         .await;
-        if cancellation.is_some_and(|token| token.is_cancelled()) {
-            if let Err(RequestError::RetryAfter(retry_after)) = &result {
+        if cancellation.is_some_and(|token| token.is_cancelled())
+            && !matches!(result, Ok(EditViewResult::ReplacedHtml(_)))
+        {
+            if let Some(RequestError::RetryAfter(retry_after)) =
+                result.as_ref().err().and_then(|error| error.downcast_ref())
+            {
                 block_user_ui_refresh(&config, user_id, retry_after.chrono_duration());
             }
             return Ok(());
         }
         match result {
             Ok(EditViewResult::Updated(mode) | EditViewResult::UnchangedAtTelegram(mode)) => {
+                let payload_str = edited.payload.to_string();
                 let committed = crate::core::update_user_state_for_admission(
                     &config,
                     user_id,
@@ -2676,7 +2727,7 @@ pub(crate) async fn update_view_cancellable(
                         message_id,
                         &payload_str,
                         &generation,
-                        view.next_state,
+                        edited.next_state.clone(),
                         cancellation,
                     )
                     .await?;
@@ -2684,15 +2735,35 @@ pub(crate) async fn update_view_cancellable(
                 return Ok(());
             }
             Ok(EditViewResult::NotModified) => return Ok(()),
-            Ok(EditViewResult::MessageMissing | EditViewResult::ModeChanged) => {
+            Ok(EditViewResult::ReplacedHtml(new_message)) => {
+                if commit_new_html_view(
+                    bot,
+                    &config,
+                    chat_id,
+                    user_id,
+                    new_message,
+                    view,
+                    cancellation,
+                )
+                .await?
+                {
+                    delete_old_view(bot, chat_id, message_id, new_message);
+                }
+                return Ok(());
+            }
+            Ok(
+                status @ (EditViewResult::MessageMissing
+                | EditViewResult::ModeChanged
+                | EditViewResult::ClassicFallback),
+            ) => {
                 match reanchor_view_cancellable(
                     bot,
-                    chat_id,
-                    message_id,
+                    (chat_id, message_id),
                     user_id,
                     view.clone(),
                     config.clone(),
                     cancellation,
+                    status.replacement_mode(),
                 )
                 .await
                 {
@@ -2725,7 +2796,10 @@ pub(crate) async fn update_view_cancellable(
                     outcome => return outcome.map(|_| ()),
                 }
             }
-            Err(RequestError::RetryAfter(retry_after)) => {
+            Err(error) if matches!(error.downcast_ref(), Some(RequestError::RetryAfter(_))) => {
+                let RequestError::RetryAfter(retry_after) = error.downcast_ref().unwrap() else {
+                    unreachable!();
+                };
                 let blocked_until =
                     block_user_ui_refresh(&config, user_id, retry_after.chrono_duration());
                 log_telegram_retry_after(
@@ -2735,7 +2809,7 @@ pub(crate) async fn update_view_cancellable(
                     blocked_until,
                 );
                 if retries >= 2 {
-                    return Err(RequestError::RetryAfter(retry_after).into());
+                    return Err(error);
                 }
                 retries += 1;
                 // Release the UI lock while waiting so a newer graph request or Back
@@ -2753,15 +2827,18 @@ pub(crate) async fn update_view_cancellable(
                 }
             }
             Err(e) => {
+                if !e.is::<RequestError>() {
+                    return Err(e);
+                }
                 log::info!("UI Mode transition for user {}: {}", user_id, e);
                 return reanchor_view_cancellable(
                     bot,
-                    chat_id,
-                    message_id,
+                    (chat_id, message_id),
                     user_id,
                     view,
                     config,
                     cancellation,
+                    NewViewMode::Preferred,
                 )
                 .await
                 .map(|_| ());
@@ -2787,9 +2864,9 @@ async fn edit_existing_view(
     user_id: u64,
     chat_id: ChatId,
     message_id: MessageId,
-    view: &View,
+    view: &mut Cow<'_, View>,
     delivery: DeliveryContext<'_>,
-) -> std::result::Result<EditViewResult, RequestError> {
+) -> Result<EditViewResult> {
     let cancellation = delivery.cancellation();
     let Some(generation) = view_admission(view, config, user_id, chat_id)
         .await
@@ -2802,28 +2879,34 @@ async fn edit_existing_view(
         return Ok(EditViewResult::NotModified);
     }
     let current_mode = config.sessions.get(&user_id).map(|s| s.ui_message_mode);
-    if super::html_ui::preferred(config, user_id).await && super::html_ui::eligible(view) {
-        if current_mode != Some(UiMessageMode::Html)
-            || !super::html_ui::renderer_matches(config, user_id, view)
-        {
-            return Ok(EditViewResult::ModeChanged);
-        }
-        return match super::html_ui::deliver(
+    let mut classic_replacement = EditViewResult::ModeChanged;
+    if super::html_ui::preferred(config, user_id).await {
+        let edit_html = current_mode == Some(UiMessageMode::Html)
+            && super::html_ui::renderer_matches(config, user_id, view);
+        match super::html_ui::deliver(
             bot,
             config,
             user_id,
             chat_id,
-            Some(message_id),
+            edit_html.then_some(message_id),
             view,
             delivery,
         )
         .await
         {
-            Ok(Some(_)) => Ok(EditViewResult::Updated(UiMessageMode::Html)),
-            Ok(None) => Ok(EditViewResult::NotModified),
+            Ok(DeliveryResult::Delivered(_)) if edit_html => {
+                return Ok(EditViewResult::Updated(UiMessageMode::Html));
+            }
+            Ok(DeliveryResult::Delivered(id)) => return Ok(EditViewResult::ReplacedHtml(id)),
+            Ok(DeliveryResult::Unchanged | DeliveryResult::Interrupted) => {
+                return Ok(EditViewResult::NotModified);
+            }
+            Ok(DeliveryResult::Unavailable) => {
+                classic_replacement = EditViewResult::ClassicFallback
+            }
             Err(error) => {
                 match error.downcast_ref::<RequestError>() {
-                    Some(error @ RequestError::RetryAfter(_)) => return Err(error.clone()),
+                    Some(RequestError::RetryAfter(_)) => return Err(error),
                     Some(RequestError::Api(teloxide::ApiError::MessageNotModified)) => {
                         return Ok(EditViewResult::NotModified)
                     }
@@ -2836,12 +2919,27 @@ async fn edit_existing_view(
                     config.html_ui.delivery_failed(user_id, &generation);
                     log::warn!("HTML edit failed; using classic view: {error}");
                 }
-                Ok(EditViewResult::ModeChanged)
+                return Ok(EditViewResult::ClassicFallback);
             }
-        };
+        }
     }
     if super::text_pages::needs_classic_pagination(view) {
-        return Ok(EditViewResult::ModeChanged);
+        if classic_replacement != EditViewResult::ClassicFallback
+            || !matches!(
+                current_mode,
+                Some(UiMessageMode::Photo | UiMessageMode::Text)
+            )
+        {
+            return Ok(classic_replacement);
+        }
+        super::text_pages::prepare_classic(view.to_mut(), user_id, config).await?;
+        if view_admission(view, config, user_id, chat_id)
+            .await?
+            .is_none()
+            || cancellation.is_some_and(|token| token.is_cancelled())
+        {
+            return Ok(EditViewResult::NotModified);
+        }
     }
     let text = view.get_text();
     let kb = view.kb.clone();
@@ -2851,7 +2949,7 @@ async fn edit_existing_view(
         view_mode(&view.get_plain_text())
     };
     if current_mode.is_some_and(|mode| mode != edit_mode) {
-        return Ok(EditViewResult::ModeChanged);
+        return Ok(classic_replacement);
     }
     if edit_mode == UiMessageMode::Text {
         log::debug!(
@@ -2874,11 +2972,11 @@ async fn edit_existing_view(
                 Ok(EditViewResult::UnchangedAtTelegram(UiMessageMode::Text))
             }
             Err(e) if is_missing_message_error(&e) => Ok(EditViewResult::MessageMissing),
-            Err(e) => Err(e),
+            Err(e) => Err(e.into()),
         };
     }
 
-    let mut delivery_view = view.clone();
+    let mut delivery_view = view.as_ref().clone();
     let input_file =
         InputFile::memory(resolve_view_image(&mut delivery_view, user_id, config).await);
     if view_admission(&delivery_view, config, user_id, chat_id)
@@ -2908,34 +3006,56 @@ async fn edit_existing_view(
             Ok(EditViewResult::UnchangedAtTelegram(UiMessageMode::Photo))
         }
         Err(e) if is_missing_message_error(&e) => Ok(EditViewResult::MessageMissing),
-        Err(e) => Err(e),
+        Err(e) => Err(e.into()),
     }
 }
 
-async fn reanchor_view_cancellable(
+pub(super) async fn reanchor_view_cancellable(
     bot: &Bot,
-    chat_id: ChatId,
-    old_message_id: MessageId,
+    (chat_id, old_message_id): (ChatId, MessageId),
     user_id: u64,
     view: View,
     config: Arc<AppConfig>,
     cancellation: Option<&tokio_util::sync::CancellationToken>,
+    mode: NewViewMode,
 ) -> Result<bool> {
-    if !send_new_view_inner(bot, chat_id, user_id, view, config.clone(), cancellation).await?
-        || !config
-            .sessions
-            .get(&user_id)
-            .is_some_and(|session| session.last_menu_id != old_message_id.0)
+    if !send_new_view_with_mode(
+        bot,
+        chat_id,
+        user_id,
+        view,
+        config.clone(),
+        cancellation,
+        mode,
+    )
+    .await?
     {
         return Ok(false);
     }
+    let Some(new_message_id) = config
+        .sessions
+        .get(&user_id)
+        .map(|s| MessageId(s.last_menu_id))
+    else {
+        return Ok(false);
+    };
+    Ok(delete_old_view(
+        bot,
+        chat_id,
+        old_message_id,
+        new_message_id,
+    ))
+}
 
+fn delete_old_view(bot: &Bot, chat_id: ChatId, old: MessageId, new: MessageId) -> bool {
+    if old == new {
+        return false;
+    }
     let b = bot.clone();
     crate::db::user::spawn_with_admission(async move {
-        let _ = b.delete_message(chat_id, old_message_id).await;
+        let _ = b.delete_message(chat_id, old).await;
     });
-
-    Ok(true)
+    true
 }
 
 pub(super) async fn view_admission(
@@ -3170,6 +3290,69 @@ pub(crate) async fn send_new_view_inner(
     config: Arc<AppConfig>,
     cancellation: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<bool> {
+    send_new_view_with_mode(
+        bot,
+        chat_id,
+        user_id,
+        view,
+        config,
+        cancellation,
+        NewViewMode::Preferred,
+    )
+    .await
+}
+
+async fn commit_new_html_view(
+    bot: &Bot,
+    config: &Arc<AppConfig>,
+    chat_id: ChatId,
+    user_id: u64,
+    message: MessageId,
+    view: View,
+    cancellation: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<bool> {
+    let generation = view
+        .admission_generation
+        .as_deref()
+        .context("Missing view admission")?;
+    let context = view.payload.to_string();
+    let committed = !cancellation.is_some_and(|token| token.is_cancelled())
+        && crate::core::update_user_state_for_admission(
+            config,
+            user_id,
+            message.0,
+            &context,
+            UiMessageMode::Html,
+            generation,
+        )
+        .await;
+    if !committed {
+        config.html_ui.clear_view(user_id);
+        let _ = bot.delete_message(chat_id, message).await;
+        return Ok(false);
+    }
+    publish_form(
+        config,
+        user_id,
+        message,
+        &context,
+        generation,
+        view.next_state,
+        cancellation,
+    )
+    .await?;
+    Ok(true)
+}
+
+async fn send_new_view_with_mode(
+    bot: &Bot,
+    chat_id: ChatId,
+    user_id: u64,
+    view: View,
+    config: Arc<AppConfig>,
+    cancellation: Option<&tokio_util::sync::CancellationToken>,
+    mode: NewViewMode,
+) -> Result<bool> {
     if cancellation.is_some_and(|token| token.is_cancelled()) {
         return Ok(false);
     }
@@ -3179,7 +3362,9 @@ pub(crate) async fn send_new_view_inner(
     let mut view = view;
     view.admission_generation = Some(generation.clone());
 
-    if super::html_ui::preferred(&config, user_id).await {
+    let try_html =
+        matches!(mode, NewViewMode::Preferred) && super::html_ui::preferred(&config, user_id).await;
+    if try_html {
         match super::html_ui::deliver(
             bot,
             &config,
@@ -3191,35 +3376,20 @@ pub(crate) async fn send_new_view_inner(
         )
         .await
         {
-            Ok(Some(message)) => {
-                let context = view.payload.to_string();
-                let committed = crate::core::update_user_state_for_admission(
+            Ok(DeliveryResult::Delivered(message)) => {
+                return commit_new_html_view(
+                    bot,
                     &config,
+                    chat_id,
                     user_id,
-                    message.0,
-                    &context,
-                    UiMessageMode::Html,
-                    &generation,
+                    message,
+                    view,
+                    cancellation,
                 )
                 .await;
-                if !committed {
-                    config.html_ui.clear_view(user_id);
-                    let _ = bot.delete_message(chat_id, message).await;
-                } else {
-                    publish_form(
-                        &config,
-                        user_id,
-                        message,
-                        &context,
-                        &generation,
-                        view.next_state,
-                        cancellation,
-                    )
-                    .await?;
-                }
-                return Ok(committed);
             }
-            Ok(None) => {}
+            Ok(DeliveryResult::Unavailable) => {}
+            Ok(DeliveryResult::Unchanged | DeliveryResult::Interrupted) => return Ok(false),
             Err(error)
                 if matches!(
                     error.downcast_ref::<RequestError>(),
@@ -3242,6 +3412,8 @@ pub(crate) async fn send_new_view_inner(
         {
             return Ok(false);
         }
+    }
+    if try_html || matches!(mode, NewViewMode::ClassicFallback) {
         view.notice.get_or_insert_with(|| {
             super::personal::words(
                 view.lang,

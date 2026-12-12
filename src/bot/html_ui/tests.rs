@@ -608,6 +608,167 @@ async fn opaque_keys_are_bound_to_current_message_and_claimed_once() -> Result<(
 }
 
 #[tokio::test]
+async fn final_html_header_overflow_switches_to_classic_and_keeps_preference() -> Result<()> {
+    let (config, _) = config().await?;
+    let fake = FakeTelegram::new().await?;
+    let initial = publish(&fake, &config, Payload::Home).await?;
+    let mut view = View {
+        html_title: Some("Home".into()),
+        payload: Payload::Home,
+        ..Default::default()
+    };
+    for len in 0..=600 {
+        view.html_context = Some("x".repeat(len));
+        if presentation::prepare(&view, "a".repeat(32), 10).is_err() {
+            break;
+        }
+    }
+    assert!(presentation::prepare(&view, "a".repeat(32), 1).is_ok());
+    assert!(presentation::prepare(&view, "a".repeat(32), 10).is_err());
+    SEQUENCE.fetch_max(10, Ordering::Relaxed);
+
+    fake.clear();
+    handlers::update_view(
+        &fake.bot,
+        ChatId(1),
+        MessageId(initial.message),
+        1,
+        view.clone(),
+        config.clone(),
+    )
+    .await?;
+    let replaced_message = {
+        let session = config.sessions.get(&1).unwrap();
+        assert_eq!(session.ui_message_mode, UiMessageMode::Photo);
+        assert_ne!(session.last_menu_id, initial.message);
+        session.last_menu_id
+    };
+    assert!(preferred(&config, 1).await);
+    assert!(fake
+        .calls()
+        .iter()
+        .any(|(method, _)| method.eq_ignore_ascii_case("sendPhoto")));
+    assert!(!fake
+        .calls()
+        .iter()
+        .any(|(method, _)| method == "editMessageWidgetData"));
+
+    fake.clear();
+    handlers::update_view(
+        &fake.bot,
+        ChatId(1),
+        MessageId(replaced_message),
+        1,
+        view,
+        config.clone(),
+    )
+    .await?;
+    assert_eq!(
+        config.sessions.get(&1).unwrap().last_menu_id,
+        replaced_message
+    );
+    assert!(fake
+        .calls()
+        .iter()
+        .any(|(method, _)| method.eq_ignore_ascii_case("editMessageMedia")));
+    assert!(!fake
+        .calls()
+        .iter()
+        .any(|(method, _)| method.eq_ignore_ascii_case("sendPhoto")));
+    Ok(())
+}
+
+#[test]
+fn html_page_accepts_exact_wire_limit_and_rejects_an_extra_byte() -> Result<()> {
+    let prepared = presentation::prepare(&View::default(), "a".repeat(32), 1)?;
+    let mut page = prepared.pages.into_iter().next().unwrap();
+    page.body = "x".repeat(1000 - page.json()?.len());
+    assert_eq!(page.json()?.len(), 1000);
+    page.body.push('x');
+    assert!(page.json().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn long_classic_fallback_edits_the_existing_text_page() -> Result<()> {
+    let (config, _) = config().await?;
+    let fake = FakeTelegram::new().await?;
+    let view = View {
+        html_context: Some("x".repeat(601)),
+        text: "One line of diagnostic data.\n".repeat(200),
+        ..Default::default()
+    };
+    db::interface::set(1, db::interface::InterfaceMode::Classic, &config.db).await?;
+    assert!(
+        handlers::send_new_view_inner(&fake.bot, ChatId(1), 1, view.clone(), config.clone(), None)
+            .await?
+    );
+    let old = MessageId(config.sessions.get(&1).unwrap().last_menu_id);
+    db::interface::set(1, db::interface::InterfaceMode::Html, &config.db).await?;
+    fake.clear();
+    handlers::update_view(&fake.bot, ChatId(1), old, 1, view, config.clone()).await?;
+
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].0.eq_ignore_ascii_case("editMessageText"));
+    assert_eq!(calls[0].1["message_id"], old.0);
+    assert!(calls[0].1["reply_markup"]["inline_keyboard"]
+        .as_array()
+        .is_some_and(|rows| !rows.is_empty()));
+    let session = config.sessions.get(&1).unwrap();
+    assert_eq!(session.last_menu_id, old.0);
+    assert!(matches!(
+        Payload::from_string(&session.current_context)?,
+        Payload::TextPage { .. }
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn home_refresh_edits_when_the_ha_warning_appears() -> Result<()> {
+    let (mut config, _) = config().await?;
+    Arc::get_mut(&mut config).unwrap().ha_current_states =
+        Some(Arc::new(crate::ha::CurrentStates::default()));
+    let fake = FakeTelegram::new().await?;
+    let warning = crate::i18n::t(config.default_language, "system.ha_state_stale");
+    let mut before = router(Payload::Home, 1, config.clone()).await?;
+    before.notifications.retain(|item| item.value != warning);
+    assert!(
+        handlers::send_new_view_inner(&fake.bot, ChatId(1), 1, before, config.clone(), None)
+            .await?
+    );
+    let message = MessageId(config.sessions.get(&1).unwrap().last_menu_id);
+    fake.clear();
+
+    handlers::refresh_current_view(
+        &fake.bot,
+        &config,
+        1,
+        ChatId(1),
+        message,
+        &Payload::Home.to_string(),
+    )
+    .await?;
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "editMessageWidgetData");
+    assert!(calls[0].1["chat_data"].as_str().unwrap().contains(warning));
+
+    fake.clear();
+    handlers::refresh_current_view(
+        &fake.bot,
+        &config,
+        1,
+        ChatId(1),
+        message,
+        &Payload::Home.to_string(),
+    )
+    .await?;
+    assert!(fake.calls().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn passive_html_home_keeps_its_revision_until_data_or_claim_changes() -> Result<()> {
     let (config, _) = config().await?;
     let fake = FakeTelegram::new().await?;
@@ -935,10 +1096,10 @@ async fn delivery_failure_and_unsupported_views_fall_back_without_changing_prefe
 
     let mut view = router(Payload::Home, 1, config.clone()).await?;
     view.next_state = Some(crate::bot::State::PersonalQuietHours);
-    assert!(eligible(&view));
+    assert!(supported(&view));
     view.next_state = None;
     view.image = Some(vec![1]);
-    assert!(!eligible(&view));
+    assert!(!supported(&view));
 
     let command = serde_json::from_value(
         json!({"message_id":99,"date":1,"from":{"id":1,"is_bot":false,"first_name":"U"},"chat":{"id":1,"type":"private"},"text":"/html"}),

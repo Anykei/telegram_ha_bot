@@ -194,7 +194,7 @@ pub async fn prepare(view: &mut View, user: u64, config: &AppConfig) -> Result<(
     // screens in a second classic pager or replace their form context.
     if view.text_page.is_none()
         && super::html_ui::preferred(config, user).await
-        && super::html_ui::eligible(view)
+        && super::html_ui::supported(view)
     {
         return Ok(());
     }

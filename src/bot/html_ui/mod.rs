@@ -18,6 +18,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use dashmap::DashMap;
+pub(super) use presentation::supported;
 use presentation::{Page, Prepared};
 use serde_json::json;
 use std::{
@@ -173,9 +174,6 @@ pub async fn preferred(config: &AppConfig, user: u64) -> bool {
     }
     db::interface::get(user, &config.db).await.ok() == Some(db::interface::InterfaceMode::Html)
 }
-pub fn eligible(view: &View) -> bool {
-    presentation::prepare(view, "0".repeat(32), 1).is_ok()
-}
 pub fn renderer_matches(config: &AppConfig, user: u64, view: &View) -> bool {
     config
         .html_ui
@@ -273,6 +271,13 @@ impl<'a> DeliveryContext<'a> {
     }
 }
 
+pub(super) enum DeliveryResult {
+    Delivered(MessageId),
+    Unchanged,
+    Unavailable,
+    Interrupted,
+}
+
 pub(super) async fn deliver(
     bot: &Bot,
     config: &Arc<AppConfig>,
@@ -281,13 +286,16 @@ pub(super) async fn deliver(
     message: Option<MessageId>,
     view: &View,
     delivery: DeliveryContext<'_>,
-) -> Result<Option<MessageId>> {
+) -> Result<DeliveryResult> {
     let cancellation = delivery.cancellation();
-    if !config.html_ui.available() || !presentation::supported(view) {
-        return Ok(None);
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Ok(DeliveryResult::Interrupted);
+    }
+    if !config.html_ui.available() || !supported(view) {
+        return Ok(DeliveryResult::Unavailable);
     }
     let Some(generation) = handlers::view_admission(view, config, user, chat).await? else {
-        return Ok(None);
+        return Ok(DeliveryResult::Interrupted);
     };
     let mut decorated = view.clone();
     let origin = origin::prepare(
@@ -309,7 +317,7 @@ pub(super) async fn deliver(
             Ok(prepared) => prepared,
             Err(error) => {
                 log::debug!("HTML uses classic fallback: {error}");
-                return Ok(None);
+                return Ok(DeliveryResult::Unavailable);
             }
         };
     for button in pages.iter_mut().flat_map(|p| p.rows.iter_mut().flatten()) {
@@ -350,7 +358,7 @@ pub(super) async fn deliver(
         })
         .unwrap_or(0);
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
-        return Ok(None);
+        return Ok(DeliveryResult::Interrupted);
     }
     if matches!(delivery, DeliveryContext::Background(_))
         && matches!(view.payload, Payload::Home)
@@ -362,9 +370,15 @@ pub(super) async fn deliver(
             })
         })
     {
-        return Ok(None);
+        return Ok(DeliveryResult::Unchanged);
     }
-    let data = pages[index].json()?;
+    let data = match pages[index].json() {
+        Ok(data) => data,
+        Err(error) => {
+            log::debug!("HTML uses classic fallback: {error}");
+            return Ok(DeliveryResult::Unavailable);
+        }
+    };
     let id = if let Some(message) = message {
         transport::call(
             bot,
@@ -408,13 +422,13 @@ pub(super) async fn deliver(
         if message.is_none() {
             let _ = bot.delete_message(chat, id).await;
         }
-        return Ok(None);
+        return Ok(DeliveryResult::Interrupted);
     }
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
         if message.is_none() {
             let _ = bot.delete_message(chat, id).await;
         }
-        return Ok(None);
+        return Ok(DeliveryResult::Interrupted);
     }
     if !matches!(
         view.html_kind.as_deref(),
@@ -439,7 +453,7 @@ pub(super) async fn deliver(
             origin_request: None,
         },
     );
-    Ok(Some(id))
+    Ok(DeliveryResult::Delivered(id))
 }
 
 /// Resolve a server-issued key only after the normal admission middleware.

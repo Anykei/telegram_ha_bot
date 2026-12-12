@@ -146,7 +146,7 @@ pub async fn send(
     // Keep the exact displayed snapshot and original action-free refresh route.
     // A new revision releases the claim; replaying the old key only resyncs it.
     // Failed uploads are never retried automatically, including on Read.
-    deliver(
+    let delivery = deliver(
         bot,
         config,
         user,
@@ -156,5 +156,17 @@ pub async fn send(
         DeliveryContext::Direct(None),
     )
     .await?;
+    if matches!(delivery, DeliveryResult::Unavailable) {
+        handlers::reanchor_view_cancellable(
+            bot,
+            (chat, MessageId(session.message)),
+            user,
+            view,
+            config.clone(),
+            None,
+            handlers::NewViewMode::ClassicFallback,
+        )
+        .await?;
+    }
     Ok(())
 }
