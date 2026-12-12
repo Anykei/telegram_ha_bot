@@ -3564,14 +3564,13 @@ mod ownership_tests {
             .bind(session)
             .execute(&config.db)
             .await?;
-        let expired = db::camera_recording_sessions::find_expired_sessions(&config.db).await?;
-        let quota =
-            db::camera_recording_segments::list_deletable_sessions_for_quota(&config.db).await?;
-        assert_eq!(expired[0].id, session);
-        assert_eq!(quota[0].id, session);
+        let expired = db::camera_recording_sessions::expired_session_ids(&config.db).await?;
+        let quota = db::camera_recording_segments::oldest_quota_candidate(&config.db).await?;
+        assert_eq!(expired, vec![session]);
+        assert_eq!(quota, Some(session));
         assert!(db::camera_recording_sessions::toggle_pin(session, 1, &config.db).await?);
-        // Both cleanup lists are now stale. Neither path may mark files pending.
-        for candidate in [expired[0].id, quota[0].id] {
+        // Both cleanup candidate reads are now stale. Neither path may mark files pending.
+        for candidate in expired.into_iter().chain(quota) {
             assert!(delete_recording_session_files_if_unpinned(&config, candidate).await?);
             assert_eq!(
                 db::camera_recording_segments::pending_file_count(&config.db).await?,

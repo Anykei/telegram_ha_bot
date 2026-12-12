@@ -1322,20 +1322,16 @@ async fn soft_delete_session_inner(
     Ok(true)
 }
 
-pub async fn find_expired_sessions(pool: &SqlitePool) -> Result<Vec<RecordingSession>> {
-    Ok(sqlx::query_as::<_, RecordingSession>(
+pub async fn expired_session_ids(pool: &SqlitePool) -> Result<Vec<i64>> {
+    Ok(sqlx::query_scalar(
         r#"
-        SELECT id, event_group_id, rule_id, camera_id, extended_by_rule_ids, trigger_summary,
-               status, error, first_event_at, last_event_at, stop_after_at, started_at,
-               completed_at, expires_at, notification_sent_at, deleted_at, created_at,
-               pinned_at, pinned_by, pin_note, pre_roll_from, pre_roll_seconds,
-               pre_roll_partial, pre_roll_warning, pre_roll_attempted_seconds, pre_roll_actual_seconds
-        FROM camera_recording_sessions
+        SELECT id FROM camera_recording_sessions
         WHERE deleted_at IS NULL
           AND status IN ('ready', 'failed')
           AND pinned_at IS NULL
           AND DATETIME(expires_at) < DATETIME(?)
         ORDER BY expires_at
+        LIMIT 128
         "#,
     )
     .bind(Utc::now())

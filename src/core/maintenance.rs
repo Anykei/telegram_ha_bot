@@ -258,11 +258,11 @@ pub(crate) async fn cleanup_camera_recordings(config: &Arc<AppConfig>) {
     }
     crate::core::camera_recording::cleanup_recording_tmp_files(config).await;
 
-    match db::camera_recording_sessions::find_expired_sessions(&config.db).await {
-        Ok(sessions) => {
-            for session in sessions.into_iter().take(128) {
+    match db::camera_recording_sessions::expired_session_ids(&config.db).await {
+        Ok(session_ids) => {
+            for session_id in session_ids {
                 match crate::core::camera_recording::delete_recording_session_files_if_unpinned(
-                    config, session.id,
+                    config, session_id,
                 )
                 .await
                 {
@@ -271,7 +271,7 @@ pub(crate) async fn cleanup_camera_recordings(config: &Arc<AppConfig>) {
                     Err(error) => {
                         error!(
                             "Maintenance: failed to delete expired recording session {}: {}",
-                            session.id, error
+                            session_id, error
                         );
                         return;
                     }
@@ -307,24 +307,18 @@ pub(crate) async fn cleanup_camera_recordings(config: &Arc<AppConfig>) {
             break;
         }
 
-        let sessions = match db::camera_recording_segments::list_deletable_sessions_for_quota(
-            &config.db,
-        )
-        .await
-        {
-            Ok(sessions) => sessions,
-            Err(error) => {
-                error!("Maintenance: failed to list quota recordings: {}", error);
-                return;
-            }
-        };
-
-        let Some(session) = sessions.first() else {
-            break;
-        };
+        let session_id =
+            match db::camera_recording_segments::oldest_quota_candidate(&config.db).await {
+                Ok(Some(session_id)) => session_id,
+                Ok(None) => break,
+                Err(error) => {
+                    error!("Maintenance: failed to find a quota recording: {}", error);
+                    return;
+                }
+            };
 
         match crate::core::camera_recording::delete_recording_session_files_if_unpinned(
-            config, session.id,
+            config, session_id,
         )
         .await
         {
@@ -333,7 +327,7 @@ pub(crate) async fn cleanup_camera_recordings(config: &Arc<AppConfig>) {
             Err(error) => {
                 error!(
                     "Maintenance: failed to delete quota recording session {}: {}",
-                    session.id, error
+                    session_id, error
                 );
                 break;
             }

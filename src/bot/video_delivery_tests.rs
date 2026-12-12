@@ -514,7 +514,7 @@ async fn manual_archive_preserves_original_after_chat_expiry_and_obeys_retention
     .execute(&config.db)
     .await?;
     assert_eq!(
-        db::camera_recording_sessions::find_expired_sessions(&config.db)
+        db::camera_recording_sessions::expired_session_ids(&config.db)
             .await?
             .len(),
         1

@@ -301,27 +301,19 @@ pub async fn sum_pinned_ready_size_bytes(pool: &SqlitePool) -> Result<i64> {
     .await?)
 }
 
-pub async fn list_deletable_sessions_for_quota(
-    pool: &SqlitePool,
-) -> Result<Vec<crate::db::camera_recording_sessions::RecordingSession>> {
-    Ok(
-        sqlx::query_as::<_, crate::db::camera_recording_sessions::RecordingSession>(
-            r#"
-        SELECT id, event_group_id, rule_id, camera_id, extended_by_rule_ids, trigger_summary,
-               status, error, first_event_at, last_event_at, stop_after_at, started_at,
-               completed_at, expires_at, notification_sent_at, deleted_at, created_at,
-               pinned_at, pinned_by, pin_note, pre_roll_from, pre_roll_seconds,
-               pre_roll_partial, pre_roll_warning, pre_roll_attempted_seconds, pre_roll_actual_seconds
-        FROM camera_recording_sessions
+pub async fn oldest_quota_candidate(pool: &SqlitePool) -> Result<Option<i64>> {
+    Ok(sqlx::query_scalar(
+        r#"
+        SELECT id FROM camera_recording_sessions
         WHERE deleted_at IS NULL
           AND status IN ('ready', 'failed')
           AND pinned_at IS NULL
         ORDER BY created_at ASC, id ASC
+        LIMIT 1
         "#,
-        )
-        .fetch_all(pool)
-        .await?,
     )
+    .fetch_optional(pool)
+    .await?)
 }
 
 /// Registers every possible output before any writer opens a file.
