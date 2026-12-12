@@ -1,3 +1,4 @@
+use crate::core::commands::VoiceDispatch;
 use crate::ha::models::Entity;
 use crate::ha::HomeAssistantClient;
 use crate::models::AppConfig;
@@ -112,6 +113,7 @@ impl std::error::Error for CriticalConsentRequired {}
 pub(crate) struct DeviceDispatchAuthorization<'a> {
     pub consent: Option<&'a CriticalConsent>,
     pub requires_voice: bool,
+    pub voice_dispatch: Option<&'a VoiceDispatch<'a>>,
 }
 
 #[derive(Debug)]
@@ -153,7 +155,7 @@ pub(crate) async fn validate_critical_consent(
 }
 
 #[async_trait::async_trait]
-pub trait SmartEntity {
+pub(crate) trait SmartEntity {
     fn get_info(&self) -> (&Entity, &str);
     fn render_button_text(&self, alias: &str) -> String;
     // Выполняет логику при нажатии (QuickAction)
@@ -161,7 +163,8 @@ pub trait SmartEntity {
         &self,
         ha: &dyn HomeAssistantClient,
         action: DeviceAction,
-    ) -> InteractionResult;
+        voice_dispatch: Option<&VoiceDispatch<'_>>,
+    ) -> Result<InteractionResult>;
 }
 
 pub enum SmartDevice {
@@ -222,11 +225,13 @@ impl SmartEntity for SmartDevice {
         &self,
         ha: &dyn HomeAssistantClient,
         action: DeviceAction,
-    ) -> InteractionResult {
+        voice_dispatch: Option<&VoiceDispatch<'_>>,
+    ) -> Result<InteractionResult> {
         let (entity, domain) = self.get_info();
         let entity_id = &entity.entity_id;
+        let begin_attempt = || voice_dispatch.map_or(Ok(()), VoiceDispatch::begin_attempt);
 
-        match self {
+        Ok(match self {
             Self::Light(_) | Self::Switch(_) => {
                 let service = match action {
                     DeviceAction::Toggle => "toggle",
@@ -234,21 +239,25 @@ impl SmartEntity for SmartDevice {
                     DeviceAction::TurnOff => "turn_off",
                     DeviceAction::SetLevel(v) => {
                         let data = serde_json::json!({ "brightness": v });
-                        return if ha
-                            .call_service_with_data(domain, "turn_on", entity_id, data)
-                            .await
-                            .is_ok()
-                        {
-                            InteractionResult::Processed
-                        } else {
-                            InteractionResult::Error {
-                                error: "Failed to set brightness".into(),
-                            }
-                        };
+                        begin_attempt()?;
+                        return Ok(
+                            if ha
+                                .call_service_with_data(domain, "turn_on", entity_id, data)
+                                .await
+                                .is_ok()
+                            {
+                                InteractionResult::Processed
+                            } else {
+                                InteractionResult::Error {
+                                    error: "Failed to set brightness".into(),
+                                }
+                            },
+                        );
                     }
-                    _ => return InteractionResult::RequiresDetail,
+                    _ => return Ok(InteractionResult::RequiresDetail),
                 };
 
+                begin_attempt()?;
                 if ha.call_service(domain, service, entity_id).await.is_ok() {
                     InteractionResult::Processed
                 } else {
@@ -266,17 +275,14 @@ impl SmartEntity for SmartDevice {
                         "off"
                     };
                     if !entity.supports_hvac_mode(mode) {
-                        return InteractionResult::Rejected {
+                        return Ok(InteractionResult::Rejected {
                             error: "Heating mode is unavailable or unsupported".into(),
-                        };
+                        });
                     }
+                    let data = serde_json::json!({"hvac_mode": mode});
+                    begin_attempt()?;
                     match ha
-                        .call_service_with_data(
-                            "climate",
-                            "set_hvac_mode",
-                            entity_id,
-                            serde_json::json!({"hvac_mode": mode}),
-                        )
+                        .call_service_with_data("climate", "set_hvac_mode", entity_id, data)
                         .await
                     {
                         Ok(()) => InteractionResult::ProcessedWithDetail,
@@ -287,14 +293,14 @@ impl SmartEntity for SmartDevice {
                 }
                 DeviceAction::AdjustTemperature(direction) => {
                     if !matches!(direction, -1 | 1) {
-                        return InteractionResult::Rejected {
+                        return Ok(InteractionResult::Rejected {
                             error: "Invalid temperature step".into(),
-                        };
+                        });
                     }
                     let Some(current) = entity.attributes.temperature else {
-                        return InteractionResult::Rejected {
+                        return Ok(InteractionResult::Rejected {
                             error: "Temperature unavailable".into(),
-                        };
+                        });
                     };
                     let step = entity
                         .attributes
@@ -303,17 +309,19 @@ impl SmartEntity for SmartDevice {
                         .unwrap_or(0.5);
                     let target =
                         ((current + f32::from(direction) * step) * 1000.0).round() / 1000.0;
-                    self.on_click(ha, DeviceAction::SetTemperature(target))
-                        .await
+                    return self
+                        .on_click(ha, DeviceAction::SetTemperature(target), voice_dispatch)
+                        .await;
                 }
                 DeviceAction::SetTemperature(tmp) => {
                     if !entity.temperature_target_is_valid(tmp) {
-                        return InteractionResult::Rejected {
+                        return Ok(InteractionResult::Rejected {
                             error: "Temperature target is unavailable or outside device limits"
                                 .into(),
-                        };
+                        });
                     }
                     let data = serde_json::json!({ "temperature": tmp });
+                    begin_attempt()?;
                     if ha
                         .call_service_with_data("climate", "set_temperature", entity_id, data)
                         .await
@@ -327,6 +335,7 @@ impl SmartEntity for SmartDevice {
                     }
                 }
                 DeviceAction::Toggle => {
+                    begin_attempt()?;
                     match ha.call_service("climate", "toggle", entity_id).await {
                         Ok(()) => InteractionResult::Processed,
                         Err(error) => InteractionResult::Error {
@@ -351,8 +360,9 @@ impl SmartEntity for SmartDevice {
 
             Self::Unknown(e) => {
                 if !matches!(action, DeviceAction::Toggle) {
-                    return InteractionResult::RequiresDetail;
+                    return Ok(InteractionResult::RequiresDetail);
                 }
+                begin_attempt()?;
                 match ha.call_service(domain, "toggle", &e.entity_id).await {
                     Ok(()) => InteractionResult::Processed,
                     Err(error) => InteractionResult::Error {
@@ -360,7 +370,7 @@ impl SmartEntity for SmartDevice {
                     },
                 }
             }
-        }
+        })
     }
 }
 
@@ -473,6 +483,9 @@ pub(crate) async fn handle_device_interaction_with_consent(
     }
     // Voice rights can be revoked while the HA state read is in flight.
     validate_voice_access().await?;
+    if let Some(dispatch) = authorization.voice_dispatch {
+        dispatch.check()?;
+    }
     let pending = crate::bot::html_ui::pending::begin(
         config,
         user_id,
@@ -482,7 +495,23 @@ pub(crate) async fn handle_device_interaction_with_consent(
         &action,
     )?;
     let smart_obj = SmartDevice::new(ha_state);
-    let res = smart_obj.on_click(config.ha_client.as_ref(), action).await;
+    let res = match smart_obj
+        .on_click(
+            config.ha_client.as_ref(),
+            action,
+            authorization.voice_dispatch,
+        )
+        .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            // The dispatch gate rejected the request before it was sent.
+            if let Some(pending) = pending {
+                pending.discard_unsent(config);
+            }
+            return Err(error);
+        }
+    };
     if let Some(pending) = pending {
         pending.finish(
             config,

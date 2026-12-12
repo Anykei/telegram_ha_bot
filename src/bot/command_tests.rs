@@ -959,6 +959,39 @@ async fn thirty_group_renders_reuse_pending_and_expiry_cleanup_cannot_replay_old
 }
 
 #[tokio::test]
+async fn voice_cancellation_after_the_ha_state_read_skips_the_service_call() -> anyhow::Result<()> {
+    let (config, ha) = setup().await?;
+    ha.pause_next_read.store(true, Ordering::SeqCst);
+    let token = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn({
+        let token = token.clone();
+        async move {
+            let dispatch = commands::VoiceDispatch::new(&token);
+            let result = commands::execute_voice_text_with_dispatch(
+                42,
+                false,
+                "выключи люстру",
+                &config,
+                Some(&dispatch),
+            )
+            .await?;
+            assert!(!dispatch.attempted());
+            anyhow::Ok(result)
+        }
+    });
+    let deadline = std::time::Duration::from_secs(3);
+    tokio::time::timeout(deadline, ha.read_started.notified()).await?;
+    token.cancel();
+    ha.release_read.notify_one();
+    let result = tokio::time::timeout(deadline, task).await???;
+    assert!(
+        matches!(result, CommandExecution::Done { message, .. } if message.contains("Отменено до отправки"))
+    );
+    assert!(ha.calls.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn full_voice_errors_after_dispatch_never_fall_back_to_local_write() -> anyhow::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     for response in [

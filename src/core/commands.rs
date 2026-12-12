@@ -12,7 +12,59 @@ use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug)]
+pub(crate) struct VoiceCancelled;
+
+impl VoiceCancelled {
+    pub(crate) const REASON: &str = "Cancelled before sending / Отменено до отправки";
+}
+
+impl std::fmt::Display for VoiceCancelled {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(Self::REASON)
+    }
+}
+
+impl std::error::Error for VoiceCancelled {}
+
+pub(crate) struct VoiceDispatch<'a> {
+    token: &'a CancellationToken,
+    attempted: AtomicBool,
+}
+
+impl<'a> VoiceDispatch<'a> {
+    pub(crate) fn new(token: &'a CancellationToken) -> Self {
+        Self {
+            token,
+            attempted: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        anyhow::ensure!(!self.token.is_cancelled(), VoiceCancelled);
+        Ok(())
+    }
+
+    pub(crate) fn begin_attempt(&self) -> Result<()> {
+        // The successful cancellation check accepts this one HA request.
+        // Callers immediately poll it and wait for its outcome.
+        self.check()?;
+        self.attempted.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub(crate) fn attempted(&self) -> bool {
+        self.attempted.load(Ordering::Relaxed)
+    }
+}
+
+fn check_voice_cancellation(dispatch: Option<&VoiceDispatch<'_>>) -> Result<()> {
+    dispatch.map_or(Ok(()), VoiceDispatch::check)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CommandSource {
@@ -134,6 +186,18 @@ pub async fn execute_text(
     text: &str,
     config: &Arc<AppConfig>,
 ) -> Result<CommandExecution> {
+    execute_text_with_dispatch(user_id, is_admin, source, text, config, None).await
+}
+
+async fn execute_text_with_dispatch(
+    user_id: u64,
+    is_admin: bool,
+    source: CommandSource,
+    text: &str,
+    config: &Arc<AppConfig>,
+    dispatch: Option<&VoiceDispatch<'_>>,
+) -> Result<CommandExecution> {
+    check_voice_cancellation(dispatch)?;
     if source == CommandSource::Voice
         && !db::access::can_use_voice(user_id, is_admin, &config.db).await?
     {
@@ -146,6 +210,7 @@ pub async fn execute_text(
     let admission = db::user::admission_generation(user_id, &config.db)
         .await?
         .context("Access revoked / Доступ отозван")?;
+    check_voice_cancellation(dispatch)?;
     db::command_choices::cancel_all(user_id, &config.db).await?;
     let parsed = match parse_text(user_id, is_admin, text, config).await {
         Ok(Some(parsed)) => parsed,
@@ -161,22 +226,43 @@ pub async fn execute_text(
             } else {
                 VoiceCommandEngine::LocalParser
             };
-            return handle_parse_error(error, user_id, source, text, engine.as_str(), config).await;
+            return handle_parse_error(
+                error,
+                user_id,
+                source,
+                text,
+                engine.as_str(),
+                config,
+                dispatch,
+            )
+            .await;
         }
     };
     anyhow::ensure!(
         db::user::admission_is_current(user_id, &admission, &config.db).await?,
         "Access revoked / Доступ отозван"
     );
-    execute_intent(user_id, is_admin, source, text, parsed, config).await
+    execute_intent(user_id, is_admin, source, text, parsed, config, dispatch).await
 }
 
+#[cfg(test)]
 pub async fn execute_voice_text(
     user_id: u64,
     is_admin: bool,
     text: &str,
     config: &Arc<AppConfig>,
 ) -> Result<CommandExecution> {
+    execute_voice_text_with_dispatch(user_id, is_admin, text, config, None).await
+}
+
+pub(crate) async fn execute_voice_text_with_dispatch(
+    user_id: u64,
+    is_admin: bool,
+    text: &str,
+    config: &Arc<AppConfig>,
+    dispatch: Option<&VoiceDispatch<'_>>,
+) -> Result<CommandExecution> {
+    check_voice_cancellation(dispatch)?;
     if !db::access::can_use_voice(user_id, is_admin, &config.db).await? {
         anyhow::bail!("голосовые команды выключены для пользователя");
     }
@@ -191,10 +277,19 @@ pub async fn execute_voice_text(
     let admission = db::user::admission_generation(user_id, &config.db)
         .await?
         .context("Access revoked / Доступ отозван")?;
+    check_voice_cancellation(dispatch)?;
     db::command_choices::cancel_all(user_id, &config.db).await?;
     match engine {
         VoiceCommandEngine::LocalParser => {
-            execute_text(user_id, is_admin, CommandSource::Voice, text, config).await
+            execute_text_with_dispatch(
+                user_id,
+                is_admin,
+                CommandSource::Voice,
+                text,
+                config,
+                dispatch,
+            )
+            .await
         }
         VoiceCommandEngine::HaConversationReadonly => {
             let parsed = match parse_bot_owned_text(user_id, text, config).await {
@@ -207,6 +302,7 @@ pub async fn execute_voice_text(
                         text,
                         engine.as_str(),
                         config,
+                        dispatch,
                     )
                     .await
                 }
@@ -219,6 +315,7 @@ pub async fn execute_voice_text(
                     text,
                     parsed,
                     config,
+                    dispatch,
                 )
                 .await;
             }
@@ -239,8 +336,16 @@ pub async fn execute_voice_text(
                 language,
                 &config.db,
                 config.voice_stt_timeout_s,
-            )
-            .await?;
+            );
+            let answer = if let Some(dispatch) = dispatch {
+                tokio::select! {
+                    biased;
+                    _ = dispatch.token.cancelled() => return Err(VoiceCancelled.into()),
+                    result = answer => result?,
+                }
+            } else {
+                answer.await?
+            };
             db::activity_log::log(
                 db::activity_log::NewActivity {
                     user_id: Some(user_id),
@@ -271,6 +376,7 @@ pub async fn execute_voice_text(
                         text,
                         engine.as_str(),
                         config,
+                        dispatch,
                     )
                     .await
                 }
@@ -283,6 +389,7 @@ pub async fn execute_voice_text(
                     text,
                     parsed,
                     config,
+                    dispatch,
                 )
                 .await;
             }
@@ -293,9 +400,13 @@ pub async fn execute_voice_text(
             if !can_dispatch_conversation(user_id, is_admin, &admission, config).await? {
                 return Ok(conversation_not_sent(language, admission));
             }
-            match execute_ha_conversation(user_id, text, &admission, language, config).await {
+            match execute_ha_conversation(user_id, text, &admission, language, config, dispatch)
+                .await
+            {
                 Ok(execution) => Ok(execution),
+                Err(error) if error.is::<VoiceCancelled>() => Err(error),
                 Err(ha_error) if crate::core::action_results::definitely_not_sent(&ha_error) => {
+                    check_voice_cancellation(dispatch)?;
                     if !can_dispatch_conversation(user_id, is_admin, &admission, config).await? {
                         return Ok(conversation_not_sent(language, admission));
                     }
@@ -304,7 +415,14 @@ pub async fn execute_voice_text(
                             user_id,
                             generation: admission,
                         },
-                        execute_text(user_id, is_admin, CommandSource::Voice, text, config),
+                        execute_text_with_dispatch(
+                            user_id,
+                            is_admin,
+                            CommandSource::Voice,
+                            text,
+                            config,
+                            dispatch,
+                        ),
                     )
                     .await
                 }
@@ -344,10 +462,13 @@ pub async fn confirm_pending(
                 user_id,
                 is_admin,
                 &intent,
-                pending.source,
                 &admission,
-                &consents,
                 config,
+                DeviceIntentAuthorization {
+                    source: pending.source,
+                    consents: &consents,
+                    voice_dispatch: None,
+                },
             )
             .await
         }
@@ -465,7 +586,15 @@ async fn unknown_message(user: u64, config: &Arc<AppConfig>) -> Result<String> {
     let lang = db::get_user_language(user, &config.db)
         .await?
         .unwrap_or(config.default_language);
-    Ok(if lang == crate::i18n::Language::En { "The send outcome could not be determined. Check states first; the command will not be retried automatically." } else { "Результат отправки не удалось определить. Сначала проверьте состояния; автоматического повтора не будет." }.into())
+    Ok(unknown_message_for_language(lang))
+}
+
+pub(crate) fn unknown_message_for_language(lang: crate::i18n::Language) -> String {
+    if lang == crate::i18n::Language::En {
+        "The send outcome could not be determined. Check states first; the command will not be retried automatically."
+    } else {
+        "Результат отправки не удалось определить. Сначала проверьте состояния; автоматического повтора не будет."
+    }.into()
 }
 
 pub async fn cancel_pending(user_id: u64, pending_id: i64, config: &Arc<AppConfig>) -> Result<()> {
@@ -636,7 +765,9 @@ async fn execute_intent(
     command_text: &str,
     parsed: ParsedCommand,
     config: &Arc<AppConfig>,
+    dispatch: Option<&VoiceDispatch<'_>>,
 ) -> Result<CommandExecution> {
+    check_voice_cancellation(dispatch)?;
     let was_mass = matches!(
         parsed.intent,
         CommandIntent::ScopedLightsAction { .. } | CommandIntent::AllLightsAction { .. }
@@ -661,6 +792,7 @@ async fn execute_intent(
             .context("Invalid command intent")?
             .insert("critical_consents".into(), serde_json::to_value(&consents)?);
         let intent_json = serde_json::to_string(&intent_json)?;
+        check_voice_cancellation(dispatch)?;
         let pending_id = db::pending_commands::create(
             user_id,
             source.pending_source(),
@@ -671,11 +803,15 @@ async fn execute_intent(
             &config.db,
         )
         .await?;
+        if dispatch.is_some_and(|dispatch| dispatch.token.is_cancelled()) {
+            db::pending_commands::mark_cancelled(pending_id, &config.db).await?;
+            return Err(VoiceCancelled.into());
+        }
 
         return Ok(CommandExecution::NeedsConfirmation { pending_id });
     }
 
-    execute_intent_without_confirmation(user_id, is_admin, source, parsed, config).await
+    execute_intent_without_confirmation(user_id, is_admin, source, parsed, config, dispatch).await
 }
 
 async fn execute_intent_without_confirmation(
@@ -684,7 +820,9 @@ async fn execute_intent_without_confirmation(
     source: CommandSource,
     parsed: ParsedCommand,
     config: &Arc<AppConfig>,
+    dispatch: Option<&VoiceDispatch<'_>>,
 ) -> Result<CommandExecution> {
+    check_voice_cancellation(dispatch)?;
     match parsed.intent {
         intent @ (CommandIntent::AllLightsAction { .. }
         | CommandIntent::MultiDeviceAction { .. }
@@ -697,10 +835,13 @@ async fn execute_intent_without_confirmation(
                 user_id,
                 is_admin,
                 &intent,
-                source.pending_source(),
                 &admission,
-                &[],
                 config,
+                DeviceIntentAuthorization {
+                    source: source.pending_source(),
+                    consents: &[],
+                    voice_dispatch: dispatch,
+                },
             )
             .await?;
             let lang = db::get_user_language(user_id, &config.db)
@@ -1339,6 +1480,7 @@ async fn execute_ha_conversation(
     admission: &str,
     language: crate::i18n::Language,
     config: &AppConfig,
+    dispatch: Option<&VoiceDispatch<'_>>,
 ) -> Result<CommandExecution> {
     let answer = crate::ha::conversation::process(
         &config.ha_url,
@@ -1346,10 +1488,11 @@ async fn execute_ha_conversation(
         text,
         language.code(),
         config.voice_stt_timeout_s,
+        || dispatch.map_or(Ok(()), VoiceDispatch::begin_attempt),
     )
     .await?;
 
-    db::activity_log::log(
+    let _ = db::activity_log::log(
         db::activity_log::NewActivity {
             user_id: Some(user_id),
             kind: "voice_command",
@@ -1361,7 +1504,7 @@ async fn execute_ha_conversation(
         },
         &config.db,
     )
-    .await?;
+    .await;
 
     Ok(CommandExecution::Done {
         message: format!("HA Assist: {}", answer),
@@ -1466,6 +1609,7 @@ async fn handle_parse_error(
     text: &str,
     engine: &str,
     config: &Arc<AppConfig>,
+    dispatch: Option<&VoiceDispatch<'_>>,
 ) -> Result<CommandExecution> {
     let request = match error.downcast::<ChoiceRequest>() {
         Ok(request) => request,
@@ -1485,8 +1629,13 @@ async fn handle_parse_error(
         engine: engine.to_string(),
         back,
     };
+    check_voice_cancellation(dispatch)?;
     let choice_id =
         db::command_choices::create(user, &serde_json::to_string(&context)?, &config.db).await?;
+    if dispatch.is_some_and(|dispatch| dispatch.token.is_cancelled()) {
+        db::command_choices::cancel(choice_id, user, &config.db).await?;
+        return Err(VoiceCancelled.into());
+    }
     Ok(CommandExecution::NeedsChoice { choice_id })
 }
 
@@ -1639,18 +1788,24 @@ pub async fn choose_target(
             target_label: label,
         },
         config,
+        None,
     )
     .await
+}
+
+struct DeviceIntentAuthorization<'a> {
+    source: PendingCommandSource,
+    consents: &'a [CriticalConsent],
+    voice_dispatch: Option<&'a VoiceDispatch<'a>>,
 }
 
 async fn execute_device_intent(
     user: u64,
     admin: bool,
     intent: &CommandIntent,
-    source: PendingCommandSource,
     admission: &str,
-    consents: &[CriticalConsent],
     config: &Arc<AppConfig>,
+    authorization: DeviceIntentAuthorization<'_>,
 ) -> Result<ActionResult> {
     let (ids, action) = match intent {
         CommandIntent::DeviceAction { device_id, action } => (vec![*device_id], *action),
@@ -1675,6 +1830,15 @@ async fn execute_device_intent(
     anyhow::ensure!(!ids.is_empty(), "No targets / Нет устройств");
     let mut targets = Vec::new();
     for id in ids {
+        if check_voice_cancellation(authorization.voice_dispatch).is_err() {
+            targets.push(TargetResult::new(
+                TargetKind::Device,
+                id,
+                Outcome::Failed,
+                Some(VoiceCancelled::REASON),
+            ));
+            continue;
+        }
         let result = async {
             anyhow::ensure!(
                 config
@@ -1728,7 +1892,7 @@ async fn execute_device_intent(
                     Some("Device removed / Устройство удалено"),
                 ));
             };
-            let consent = consents.iter().find(|scope| scope.targets_device(id));
+            let consent = authorization.consents.iter().find(|scope| scope.targets_device(id));
             match crate::core::devices::handle_device_interaction_with_consent(
                 config,
                 user,
@@ -1738,7 +1902,8 @@ async fn execute_device_intent(
                 expected_target,
                 DeviceDispatchAuthorization {
                     consent,
-                    requires_voice: source == PendingCommandSource::Voice,
+                    requires_voice: authorization.source == PendingCommandSource::Voice,
+                    voice_dispatch: authorization.voice_dispatch,
                 },
             )
             .await
@@ -1778,6 +1943,8 @@ async fn execute_device_intent(
                         "Critical device requires a new confirmation / Критичное устройство требует нового подтверждения"
                     } else if error.is::<VoiceAccessRevoked>() {
                         VoiceAccessRevoked::REASON
+                    } else if error.is::<VoiceCancelled>() {
+                        VoiceCancelled::REASON
                     } else {
                         "Device state unavailable / Состояние недоступно"
                     }),

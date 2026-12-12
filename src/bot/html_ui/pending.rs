@@ -258,6 +258,10 @@ pub(crate) fn begin(
 }
 
 impl PendingCommand {
+    pub(crate) fn discard_unsent(self, config: &AppConfig) {
+        config.html_ui.pending.remove(&self.0);
+    }
+
     pub fn finish(self, config: &Arc<AppConfig>, sent: bool) {
         self.finish_after(config, sent, CONFIRMATION_TIMEOUT);
     }

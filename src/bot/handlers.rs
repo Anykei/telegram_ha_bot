@@ -425,6 +425,8 @@ async fn handle_voice_message_inner(
     config: Arc<AppConfig>,
     token: &tokio_util::sync::CancellationToken,
 ) -> Result<()> {
+    use crate::core::commands::{self, VoiceCancelled, VoiceDispatch};
+
     if !config.voice_enabled {
         anyhow::bail!("голосовые команды выключены");
     }
@@ -536,8 +538,10 @@ async fn handle_voice_message_inner(
         let lang = db::get_user_language(user_id, &config.db)
             .await?
             .unwrap_or(config.default_language);
-        let _ = bot
-            .edit_message_text(
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => return Ok(()),
+            _ = bot.edit_message_text(
                 chat_id,
                 progress.id,
                 if lang == crate::i18n::Language::En {
@@ -545,8 +549,8 @@ async fn handle_voice_message_inner(
                 } else {
                     "Обрабатываю…"
                 },
-            )
-            .await;
+            ) => {},
+        }
         if matches!(
             response_format,
             crate::options::VoiceResponseFormat::Voice | crate::options::VoiceResponseFormat::Both
@@ -555,8 +559,10 @@ async fn handle_voice_message_inner(
         }
 
         if config.voice_show_recognized_text {
-            let sent = bot
-                .send_message(
+            let sent = tokio::select! {
+                biased;
+                _ = token.cancelled() => return Ok(()),
+                sent = bot.send_message(
                     chat_id,
                     format!(
                         "{}: {}",
@@ -567,25 +573,63 @@ async fn handle_voice_message_inner(
                         },
                         recognized
                     ),
-                )
-                .await?;
+                ) => sent?,
+            };
             crate::bot::utils::spawn_delayed_delete(bot.clone(), chat_id, sent.id, 12);
         }
 
-        let execution = crate::core::commands::execute_voice_text(
+        let Some(admission) = db::user::admission_generation(user_id, &config.db).await? else {
+            return Ok(());
+        };
+        let dispatch = VoiceDispatch::new(token);
+        let execution = match commands::execute_voice_text_with_dispatch(
             user_id,
             config.root_user == user_id,
             &recognized,
             &config,
+            Some(&dispatch),
         )
-        .await?;
+        .await
+        {
+            Ok(execution) => execution,
+            Err(error) if error.is::<VoiceCancelled>() => return Ok(()),
+            Err(_) if dispatch.attempted() => CommandExecution::Done {
+                message: commands::unknown_message_for_language(lang),
+                displayed_resources: Vec::new(),
+                admission_generation: admission,
+            },
+            Err(error) => return Err(error),
+        };
 
-        if matches!(execution, CommandExecution::NotACommand) {
-            send_command_help(bot, chat_id, user_id, &config, None).await?;
+        if dispatch.attempted() && matches!(execution, CommandExecution::Done { .. }) {
+            // The receipt belongs to the accepted request, even if navigation
+            // cancelled this worker's view token while HA was responding.
+            if let Err(error) =
+                apply_command_execution(bot, chat_id, user_id, execution, config.clone()).await
+            {
+                log::warn!("Voice command receipt delivery failed for {user_id}: {error}");
+            }
             return Ok(());
         }
 
-        if !token.is_cancelled() {
+        if matches!(execution, CommandExecution::NotACommand) {
+            if !token.is_cancelled() {
+                send_command_help(bot, chat_id, user_id, &config, None).await?;
+            }
+            return Ok(());
+        }
+
+        let pending_id = match &execution {
+            CommandExecution::NeedsConfirmation { pending_id } => Some(*pending_id),
+            _ => None,
+        };
+        let choice_id = match &execution {
+            CommandExecution::NeedsChoice { choice_id } => Some(*choice_id),
+            _ => None,
+        };
+        let delivered = if token.is_cancelled() {
+            Ok(())
+        } else {
             finish_voice_execution(
                 bot,
                 chat_id,
@@ -595,9 +639,17 @@ async fn handle_voice_message_inner(
                 config.clone(),
                 token,
             )
-            .await?;
+            .await
+        };
+        if token.is_cancelled() {
+            if let Some(id) = pending_id {
+                db::pending_commands::mark_cancelled(id, &config.db).await?;
+            }
+            if let Some(id) = choice_id {
+                db::command_choices::cancel(id, user_id, &config.db).await?;
+            }
         }
-        Ok::<(), anyhow::Error>(())
+        delivered
     }
     .await;
 
