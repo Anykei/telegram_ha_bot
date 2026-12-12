@@ -2,7 +2,11 @@ use crate::i18n::Language;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Deserializer};
 use std::fs;
+use std::ops::RangeInclusive;
 use std::path::Path;
+
+pub(crate) const VOICE_PCM_SAMPLE_RATE: RangeInclusive<u32> = 8_000..=48_000;
+pub(crate) const VOICE_MAX_DURATION_S: u32 = 120;
 
 /// Настройки приложения.
 /// Соответствует Google Rust Style Guide: использование документационных комментариев и явная типизация.
@@ -288,7 +292,7 @@ impl AppOptions {
             "voice_max_audio_size_mb must be between 1 and 50"
         );
         ensure!(
-            (1..=120).contains(&options.voice_max_audio_duration_s),
+            (1..=VOICE_MAX_DURATION_S).contains(&options.voice_max_audio_duration_s),
             "voice_max_audio_duration_s must be between 1 and 120 seconds"
         );
         ensure!(
@@ -296,8 +300,8 @@ impl AppOptions {
             "voice_stt_timeout_s must be between 5 and 300 seconds"
         );
         ensure!(
-            options.voice_stt_sample_rate >= 8000,
-            "voice_stt_sample_rate must be at least 8000"
+            VOICE_PCM_SAMPLE_RATE.contains(&options.voice_stt_sample_rate),
+            "voice_stt_sample_rate must be between 8000 and 48000"
         );
 
         Ok(options)

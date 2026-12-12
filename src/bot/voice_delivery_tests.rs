@@ -428,3 +428,90 @@ async fn confirmation_delivery_uses_fresh_text_after_device_revocation() -> Resu
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn cancelled_or_overlong_decoded_voice_never_starts_stt() -> Result<()> {
+    for (user, cancelled) in [(8_700_003, false), (8_700_004, true)] {
+        let mut config = crate::test_support::config().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let options = Arc::get_mut(&mut config).unwrap();
+        options.voice_enabled = true;
+        options.voice_max_audio_duration_s = 1;
+        // These PCM headers and silence fit the mock transport's string body.
+        options.voice_stt_sample_rate = 8_192;
+        options.ha_url = format!("http://{}", listener.local_addr()?);
+        let stt = tokio::spawn(async move { listener.accept().await });
+        db::add_user(user, &config.db).await?;
+        let samples = if cancelled { 8_192 } else { 12_288 };
+        let wav = String::from_utf8(crate::core::voice::mono_wav_fixture(8_192, samples))?;
+        let size = wav.len();
+        let release = Arc::new(Notify::new());
+        let (bot, mut requests, server) = api(
+            user,
+            vec![
+                Reply::json(json!({"ok":true,"result":{"file_id":"voice","file_unique_id":"voice_unique","file_size":size,"file_path":"voice/test.oga"}})),
+                Reply {
+                    status: 200,
+                    body: wav,
+                    release: None,
+                },
+                Reply {
+                    status: 200,
+                    body: message_reply(user).to_string(),
+                    release: Some(release.clone()),
+                },
+            ],
+        )
+        .await?;
+        let msg: Message = serde_json::from_value(json!({
+            "message_id":1,"date":1_700_000_000,"chat":{"id":user,"type":"private"},
+            "voice":{"file_id":"voice","file_unique_id":"voice_unique","file_size":size,"duration":1,"mime_type":"audio/wav"}
+        }))?;
+        assert!(msg.voice().is_some(), "{msg:?}");
+        let token = tokio_util::sync::CancellationToken::new();
+        let task_token = token.clone();
+        let mut task = tokio::spawn(async move {
+            handle_voice_message_inner(&bot, &msg, user, ChatId(user as i64), config, &task_token)
+                .await
+        });
+        for expected in ["getfile", "voice%2ftest.oga", "sendmessage"] {
+            let incoming = tokio::select! {
+                result = &mut task => anyhow::bail!("Voice handler finished before {expected}: {:?}", result?),
+                incoming = request(&mut requests) => incoming.with_context(|| format!("Waiting for {expected}"))?,
+            };
+            assert!(
+                incoming["method"]
+                    .as_str()
+                    .unwrap()
+                    .to_ascii_lowercase()
+                    .contains(expected),
+                "{incoming}"
+            );
+        }
+        if cancelled {
+            token.cancel();
+        }
+        release.notify_one();
+        let result = tokio::time::timeout(StdDuration::from_secs(3), task).await??;
+        if cancelled {
+            result?;
+        } else {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("предел длительности"));
+        }
+        assert!(
+            !stt.is_finished(),
+            "Unexpected connection to the STT pipeline"
+        );
+        assert!(request(&mut requests).await?["method"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("deletemessage"));
+        stt.abort();
+        server.abort();
+    }
+    Ok(())
+}

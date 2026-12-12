@@ -453,6 +453,9 @@ async fn handle_voice_message_inner(
     tokio::io::AsyncWriteExt::flush(&mut dst).await?;
     drop(dst);
 
+    if token.is_cancelled() {
+        return Ok(());
+    }
     let lang = db::get_user_language(user_id, &config.db)
         .await?
         .unwrap_or(config.default_language);
@@ -490,29 +493,28 @@ async fn handle_voice_message_inner(
             );
         }
 
-        let pcm = crate::core::voice::decode_audio_file_to_pcm_mono(
-            voice_file.clone(),
-            config.voice_stt_sample_rate,
-        )
-        .await?;
-        let estimated =
-            crate::core::voice::estimated_pcm_duration(pcm.len(), config.voice_stt_sample_rate);
-        if estimated.as_secs() > u64::from(config.voice_max_audio_duration_s) + 1 {
-            anyhow::bail!(
-                "voice слишком длинный: максимум {}с",
-                config.voice_max_audio_duration_s
-            );
-        }
-
-        let recognized = crate::ha::assist_pipeline::transcribe_pcm(
-            &config.ha_url,
-            &config.ha_token,
-            config.voice_ha_pipeline_id.as_deref(),
-            config.voice_stt_sample_rate,
-            config.voice_stt_timeout_s,
-            &pcm,
-        )
-        .await?;
+        let pcm = tokio::select! {
+            biased;
+            _ = token.cancelled() => return Ok(()),
+            decoded = crate::core::voice::decode_audio_file_to_pcm_mono(
+                voice_file.clone(),
+                config.voice_stt_sample_rate,
+                config.voice_max_audio_duration_s,
+                token,
+            ) => decoded?,
+        };
+        let recognized = tokio::select! {
+            biased;
+            _ = token.cancelled() => return Ok(()),
+            recognized = crate::ha::assist_pipeline::transcribe_pcm(
+                &config.ha_url,
+                &config.ha_token,
+                config.voice_ha_pipeline_id.as_deref(),
+                config.voice_stt_sample_rate,
+                config.voice_stt_timeout_s,
+                &pcm,
+            ) => recognized?,
+        };
 
         if token.is_cancelled() {
             return Ok(());
