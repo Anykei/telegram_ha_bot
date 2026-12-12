@@ -760,3 +760,96 @@ async fn voice_cancel_after_conversation_post_delivers_the_accepted_receipt() ->
     telegram.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn incomplete_voice_download_releases_the_file_and_admission_slot() -> Result<()> {
+    for cancel in [true, false] {
+        let user = if cancel { 8_700_005 } else { 8_700_006 };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?).parse()?;
+        let client = teloxide::net::default_reqwest_settings()
+            .no_proxy()
+            .build()?;
+        let bot = Bot::with_client("123:test", client).set_api_url(url);
+        let sent = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let telegram = tokio::spawn({
+            let sent = sent.clone();
+            let release = release.clone();
+            async move {
+                let (mut socket, _) = listener.accept().await?;
+                let request = read_request(&mut socket).await?;
+                assert!(request["method"]
+                    .as_str()
+                    .unwrap()
+                    .contains("voice%2Ftest.oga"));
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 128\r\nConnection: close\r\n\r\n",
+                    )
+                    .await?;
+                socket
+                    .write_all(if cancel { b"1234" } else { b"123456789" })
+                    .await?;
+                sent.notify_one();
+                release.notified().await;
+                Ok::<(), anyhow::Error>(())
+            }
+        });
+        db::user::with_test_admission_capacity(1, async {
+            let token = tokio_util::sync::CancellationToken::new();
+            let (done, result) = tokio::sync::oneshot::channel();
+            let slot = db::user::reserve_admission_task().unwrap();
+            let worker_token = token.clone();
+            assert!(slot.start(async move {
+                let download =
+                    download_voice_attachment(&bot, "voice/test.oga", user, 8, &worker_token).await;
+                let _ = done.send(download);
+            }));
+            let deadline = StdDuration::from_secs(3);
+            tokio::time::timeout(deadline, sent.notified()).await?;
+            if cancel {
+                let directories = voice_directories(user)?;
+                assert_eq!(directories.len(), 1);
+                let audio = directories[0].join("audio.oga");
+                tokio::time::timeout(deadline, async {
+                    while tokio::fs::metadata(&audio).await?.len() != 4 {
+                        tokio::task::yield_now().await;
+                    }
+                    anyhow::Ok(())
+                })
+                .await??;
+                assert!(db::user::reserve_admission_task().is_none());
+                token.cancel();
+            }
+            let download = tokio::time::timeout(deadline, result).await??;
+            if cancel {
+                assert!(download?.is_none());
+            } else {
+                let Err(error) = download else {
+                    anyhow::bail!("An oversized body was accepted")
+                };
+                assert!(error.to_string().contains("size limit"));
+            }
+            assert!(voice_directories(user)?.is_empty());
+            tokio::time::timeout(deadline, async {
+                loop {
+                    if db::user::reserve_admission_task().is_some() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            anyhow::Ok(())
+        })
+        .await?;
+        assert!(
+            !telegram.is_finished(),
+            "The client must finish before the server completes the body"
+        );
+        release.notify_one();
+        telegram.await??;
+    }
+    Ok(())
+}

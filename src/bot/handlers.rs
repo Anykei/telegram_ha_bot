@@ -416,6 +416,50 @@ async fn handle_voice_command_error(
         .await;
 }
 
+async fn download_voice_attachment(
+    bot: &Bot,
+    path: &str,
+    user_id: u64,
+    max_bytes: u64,
+    token: &tokio_util::sync::CancellationToken,
+) -> Result<Option<crate::core::voice::TemporaryVoice>> {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+
+    let (voice_file, mut destination) = tokio::select! {
+        biased;
+        _ = token.cancelled() => return Ok(None),
+        created = crate::core::voice::TemporaryVoice::create(user_id) => created?,
+    };
+    let mut stream = bot.download_file_stream(path);
+    let mut remaining = max_bytes;
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = token.cancelled() => return Ok(None),
+            chunk = stream.next() => chunk,
+        };
+        let Some(chunk) = chunk else {
+            break;
+        };
+        let chunk = chunk?;
+        remaining = remaining.checked_sub(u64::try_from(chunk.len())?).context(
+            "Voice download exceeds its size limit / Голосовой файл превышает допустимый размер",
+        )?;
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => return Ok(None),
+            written = destination.write_all(&chunk) => written?,
+        }
+    }
+    tokio::select! {
+        biased;
+        _ = token.cancelled() => return Ok(None),
+        flushed = destination.flush() => flushed?,
+    }
+    Ok(Some(voice_file))
+}
+
 async fn handle_voice_message_inner(
     bot: &Bot,
     msg: &Message,
@@ -455,7 +499,11 @@ async fn handle_voice_message_inner(
         );
     }
 
-    let file = bot.get_file(voice.file.id.clone()).await?;
+    let file = tokio::select! {
+        biased;
+        _ = token.cancelled() => return Ok(()),
+        result = bot.get_file(voice.file.id.clone()) => result?,
+    };
     if u64::from(file.size) > max_bytes {
         anyhow::bail!(
             "voice слишком большой: максимум {} MB",
@@ -463,14 +511,15 @@ async fn handle_voice_message_inner(
         );
     }
 
-    let (voice_file, mut dst) = crate::core::voice::TemporaryVoice::create(user_id).await?;
-    bot.download_file(&file.path, &mut dst).await?;
-    tokio::io::AsyncWriteExt::flush(&mut dst).await?;
-    drop(dst);
-
+    let Some(voice_file) =
+        download_voice_attachment(bot, &file.path, user_id, max_bytes, token).await?
+    else {
+        return Ok(());
+    };
     if token.is_cancelled() {
         return Ok(());
     }
+
     let lang = db::get_user_language(user_id, &config.db)
         .await?
         .unwrap_or(config.default_language);
@@ -498,16 +547,6 @@ async fn handle_voice_message_inner(
     );
 
     let result = async {
-        let metadata = tokio::fs::metadata(voice_file.path())
-            .await
-            .context("Не удалось проверить скачанный voice-файл")?;
-        if metadata.len() > max_bytes {
-            anyhow::bail!(
-                "voice слишком большой: максимум {} MB",
-                config.voice_max_audio_size_mb
-            );
-        }
-
         let pcm = tokio::select! {
             biased;
             _ = token.cancelled() => return Ok(()),
