@@ -638,11 +638,11 @@ pub async fn can_notify_entity_for_device_id(
 }
 
 macro_rules! device_acl_cte {
-    () => {
-        r#"WITH device_acl AS (
-            SELECT d.id, d.entity_id, d.alias, d.room_id, COALESCE(d.critical, 0) AS critical,
-                   r.hide AS room_hidden,
-                   COALESCE(uda.can_view, ura.can_view, CASE WHEN COALESCE(up.role, 'user') IN ('user', 'admin') THEN 1 ELSE 0 END) AS can_view,
+    ($columns:literal) => {
+        concat!(
+            "WITH device_acl AS (SELECT d.id, r.hide AS room_hidden, ",
+            $columns,
+            r#"COALESCE(uda.can_view, ura.can_view, CASE WHEN COALESCE(up.role, 'user') IN ('user', 'admin') THEN 1 ELSE 0 END) AS can_view,
                    COALESCE(uda.can_control, ura.can_control, CASE WHEN COALESCE(up.role, 'user') IN ('user', 'admin') THEN 1 ELSE 0 END) AS can_control
             FROM devices d
             JOIN rooms r ON r.id = d.room_id
@@ -651,6 +651,7 @@ macro_rules! device_acl_cte {
             LEFT JOIN user_profiles up ON up.user_id = ?1
             WHERE d.archived = 0
         ) "#
+        )
     };
 }
 
@@ -671,7 +672,7 @@ pub(crate) async fn command_review_devices(
     pool: &SqlitePool,
 ) -> Result<Vec<CommandReviewDevice>> {
     Ok(sqlx::query_as(concat!(
-        device_acl_cte!(),
+        device_acl_cte!("d.entity_id, d.alias, d.room_id, COALESCE(d.critical, 0) AS critical, "),
         "SELECT d.id, d.entity_id, d.alias, d.room_id, d.critical
          FROM json_each(?4) AS requested
          JOIN device_acl d ON d.id = requested.value
@@ -708,7 +709,7 @@ async fn get_effective_device_rule(
     get_user_role(user_id, pool).await?;
 
     let row = sqlx::query_as::<_, (i64, i64)>(concat!(
-        device_acl_cte!(),
+        device_acl_cte!(""),
         "SELECT can_view, can_control FROM device_acl WHERE id = ?2 AND room_hidden = 0"
     ))
     .bind(user_id as i64)
