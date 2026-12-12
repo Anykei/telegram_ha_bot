@@ -40,9 +40,9 @@ impl UserSession {
 
 pub struct DialogueAdmission {
     pub(crate) generation: String,
-    pub(crate) form: Option<Arc<PublishedForm>>,
+    pub(crate) form: Option<Arc<FormAnchor>>,
     pub(crate) input_suspended: bool,
-    form_transitions: Arc<AtomicUsize>,
+    opening_form: Option<FormAnchor>,
 }
 
 impl DialogueAdmission {
@@ -51,8 +51,18 @@ impl DialogueAdmission {
             generation,
             form: None,
             input_suspended: false,
-            form_transitions: Arc::default(),
+            opening_form: None,
         }
+    }
+
+    pub(crate) fn has_pending_form_opening(&self) -> bool {
+        self.opening_form
+            .as_ref()
+            .is_some_and(FormAnchor::transition_is_pending)
+    }
+
+    pub(crate) fn finish_form_opening(&mut self) {
+        self.opening_form = None;
     }
 }
 
@@ -64,9 +74,33 @@ impl Drop for FormTransition {
     }
 }
 
-pub(crate) struct PublishedForm {
+pub(crate) struct FormAnchor {
     pub(crate) message: i32,
     pub(crate) context: String,
+    transitions: Arc<AtomicUsize>,
+}
+
+impl FormAnchor {
+    pub(crate) fn new(message: i32, context: String) -> Self {
+        Self {
+            message,
+            context,
+            transitions: Arc::default(),
+        }
+    }
+
+    fn matches(&self, session: &UserSession) -> bool {
+        self.message == session.last_menu_id && self.context == session.current_context
+    }
+
+    fn begin_transition(&self) -> FormTransition {
+        self.transitions.fetch_add(1, Ordering::AcqRel);
+        FormTransition(self.transitions.clone())
+    }
+
+    fn transition_is_pending(&self) -> bool {
+        self.transitions.load(Ordering::Acquire) != 0
+    }
 }
 
 pub struct AppConfig {
@@ -129,13 +163,44 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
-    pub(crate) fn begin_form_transition(&self, user: u64) -> Option<FormTransition> {
-        let admission = self.dialogue_generations.get(&user)?;
+    pub(crate) fn begin_form_transition(
+        &self,
+        user: u64,
+        source_message: Option<i32>,
+        opens_form: bool,
+    ) -> Option<FormTransition> {
+        let mut admission = self.dialogue_generations.get_mut(&user)?;
         if !crate::db::user::request_admission_matches(user, &admission.generation) {
             return None;
         }
-        admission.form_transitions.fetch_add(1, Ordering::AcqRel);
-        Some(FormTransition(admission.form_transitions.clone()))
+        let session = self.sessions.get(&user)?;
+        if source_message.is_some_and(|message| message != session.last_menu_id) {
+            return None;
+        }
+        if let Some(form) = admission
+            .form
+            .as_ref()
+            .filter(|form| form.matches(&session))
+        {
+            return Some(form.begin_transition());
+        }
+        if !opens_form {
+            return None;
+        }
+        if admission
+            .opening_form
+            .as_ref()
+            .is_none_or(|form| !form.matches(&session))
+        {
+            admission.opening_form = Some(FormAnchor::new(
+                session.last_menu_id,
+                session.current_context.clone(),
+            ));
+        }
+        admission
+            .opening_form
+            .as_ref()
+            .map(FormAnchor::begin_transition)
     }
 
     pub(crate) fn form_transition_is_pending(&self, user: u64, generation: &str) -> bool {
@@ -143,7 +208,19 @@ impl AppConfig {
             .get(&user)
             .is_some_and(|admission| {
                 admission.generation == generation
-                    && admission.form_transitions.load(Ordering::Acquire) != 0
+                    && self.sessions.get(&user).is_some_and(|session| {
+                        admission
+                            .form
+                            .as_deref()
+                            .filter(|form| form.matches(&session))
+                            .or_else(|| {
+                                admission
+                                    .opening_form
+                                    .as_ref()
+                                    .filter(|form| form.matches(&session))
+                            })
+                            .is_some_and(FormAnchor::transition_is_pending)
+                    })
             })
     }
 
@@ -152,9 +229,9 @@ impl AppConfig {
             return false;
         };
         admission.form.as_ref().is_some_and(|form| {
-            self.sessions.get(&user).is_some_and(|session| {
-                form.message == session.last_menu_id && form.context == session.current_context
-            })
+            self.sessions
+                .get(&user)
+                .is_some_and(|session| form.matches(&session))
         })
     }
 

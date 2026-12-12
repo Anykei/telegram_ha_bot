@@ -3322,6 +3322,154 @@ async fn device_rename_form_validates_owner_state_and_updates_cache() -> anyhow:
 }
 
 #[tokio::test]
+async fn slow_room_navigation_does_not_consume_an_unrelated_text_command() -> anyhow::Result<()> {
+    use crate::bot::{published_form_tests::dispatch, State};
+    use teloxide::dispatching::dialogue::InMemStorage;
+
+    let (config, ha) = setup().await?;
+    let storage = InMemStorage::<State>::new();
+    save_home_for_form_test(&config).await;
+    ha.pause_next_read.store(true, Ordering::SeqCst);
+    let (bot, navigation) = mock_telegram_edits(vec![form_ack()]).await?;
+    assert!(
+        dispatch(
+            &config,
+            &bot,
+            &storage,
+            form_callback(
+                9001,
+                Payload::Control(ControlPayload::RoomDetail { room: 1 })
+            ),
+        )
+        .await?
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        ha.read_started.notified(),
+    )
+    .await?;
+
+    let (bot, text) = mock_telegram_edits(vec![form_card(), form_ack()]).await?;
+    assert!(
+        dispatch(
+            &config,
+            &bot,
+            &storage,
+            form_text(9002, "выключи light.bedroom")
+        )
+        .await?
+    );
+    assert_eq!(ha.calls.lock().unwrap()[0].0, "light.turn_off");
+    assert_eq!(ha.calls.lock().unwrap()[0].1, "light.bedroom");
+    ha.release_read.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), navigation).await???;
+    tokio::time::timeout(std::time::Duration::from_secs(5), text).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn new_temperature_form_accepts_input_while_an_old_write_is_waiting() -> anyhow::Result<()> {
+    use crate::bot::{published_form_tests::dispatch, State};
+    use teloxide::dispatching::dialogue::InMemStorage;
+
+    let (config, ha) = setup().await?;
+    let storage = InMemStorage::<State>::new();
+    save_home_for_form_test(&config).await;
+    ha.pause_next_write.store(true, Ordering::SeqCst);
+    let (bot, action) = mock_telegram_edits(vec![form_ack()]).await?;
+    assert!(
+        dispatch(
+            &config,
+            &bot,
+            &storage,
+            form_callback(
+                9011,
+                Payload::Control(ControlPayload::QuickAction {
+                    room: 1,
+                    device: 3,
+                    cmd: DeviceCmd::TurnOff,
+                })
+            ),
+        )
+        .await?
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        ha.write_started.notified(),
+    )
+    .await?;
+    assert_eq!(ha.calls.lock().unwrap()[0].1, "light.bedroom");
+
+    let (bot, form) = mock_telegram_edits(vec![form_ack(), form_card()]).await?;
+    assert!(
+        dispatch(
+            &config,
+            &bot,
+            &storage,
+            form_callback(9012, Payload::TemperatureInput { room: 1, device: 1 }),
+        )
+        .await?
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), form).await???;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while config.view_updates.contains_key(&42) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert!(config.published_form_is_current(42));
+
+    let (bot, input) = mock_telegram_edits(vec![form_card()]).await?;
+    assert!(dispatch(&config, &bot, &storage, form_text(9013, "23")).await?);
+    tokio::time::timeout(std::time::Duration::from_secs(5), input).await???;
+    let writes = ha.calls.lock().unwrap().clone();
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[1].1, "climate.bedroom");
+    assert_eq!(writes[1].2["temperature"], 23.0);
+    ha.release_write.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), action).await???;
+    config.climate_controls.shutdown().await?;
+    Ok(())
+}
+
+async fn save_home_for_form_test(config: &Arc<AppConfig>) {
+    crate::core::update_user_state_with_mode(
+        config,
+        42,
+        7,
+        &Payload::Home.to_string(),
+        crate::models::UiMessageMode::Photo,
+    )
+    .await;
+}
+
+fn form_callback(id: u32, payload: Payload) -> serde_json::Value {
+    serde_json::json!({"update_id":id,"callback_query":{
+        "id":format!("callback-{id}"),"from":{"id":42,"is_bot":false,"first_name":"Owner"},
+        "chat_instance":"private","data":payload.to_string(),
+        "message":{"message_id":7,"date":1,"chat":{"id":42,"type":"private"},"text":"Control"}
+    }})
+}
+
+fn form_text(id: u32, text: &str) -> serde_json::Value {
+    serde_json::json!({"update_id":id,"message":{"message_id":id,"date":1,
+        "from":{"id":42,"is_bot":false,"first_name":"Owner"},
+        "chat":{"id":42,"type":"private"},"text":text}})
+}
+
+fn form_ack() -> (u16, serde_json::Value) {
+    (200, serde_json::json!({"ok":true,"result":true}))
+}
+
+fn form_card() -> (u16, serde_json::Value) {
+    (
+        200,
+        serde_json::json!({"ok":true,"result":{"message_id":7,"date":1,
+        "chat":{"id":42,"type":"private"},"text":"OK"}}),
+    )
+}
+
+#[tokio::test]
 async fn climate_shutdown_rejects_queued_work_and_joins_started_ha_request() -> anyhow::Result<()> {
     use crate::core::climate_control::TemperatureCommand;
     let (config, ha) = setup().await?;

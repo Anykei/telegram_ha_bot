@@ -29,7 +29,7 @@ use crate::core::cameras::VideoSource;
 use crate::core::commands::{CommandExecution, CommandSource};
 use crate::db;
 use crate::models::UiMessageMode;
-use crate::models::{AppConfig, DialogueAdmission, PublishedForm};
+use crate::models::{AppConfig, DialogueAdmission, FormAnchor};
 
 pub type MyDialogue = Dialogue<State, InMemStorage<State>>;
 
@@ -91,7 +91,7 @@ pub async fn handle_command(
 ) -> Result<()> {
     let user_id = msg.from.as_ref().context("User missing")?.id.0;
     let chat_id = msg.chat.id;
-    let _form_transition = config.begin_form_transition(user_id);
+    let _form_transition = config.begin_form_transition(user_id, None, false);
     config.cancel_view_update(user_id);
     let cancelled_state = if matches!(cmd, Command::Cancel | Command::Classic | Command::Html) {
         dialogue.get().await?.unwrap_or_default()
@@ -831,6 +831,67 @@ async fn apply_command_execution_cancellable(
     Ok(())
 }
 
+/// Routes that can ask for text before their view has been rendered.
+pub(super) fn payload_opens_text_form(payload: &Payload) -> bool {
+    use crate::bot::router::SettingsPayload;
+
+    match payload {
+        Payload::TemperatureInput { .. }
+        | Payload::Personal(super::personal::PersonalPayload::QuietInput)
+        | Payload::Settings(
+            SettingsPayload::EditName { .. }
+            | SettingsPayload::EditStateAlias { .. }
+            | SettingsPayload::StateAliasEditContext { .. },
+        )
+        | Payload::AdminSettings(
+            SettingsPayload::EditName { .. }
+            | SettingsPayload::EditStateAlias { .. }
+            | SettingsPayload::StateAliasEditContext { .. },
+        )
+        | Payload::Control(ControlPayload::QuickAction {
+            cmd: DeviceCmd::EnterManualInput,
+            ..
+        })
+        | Payload::Schedule(
+            super::schedule_drafts::SchedulePayload::Start { .. }
+            | super::schedule_drafts::SchedulePayload::Time { .. },
+        ) => true,
+        Payload::Admin(payload) => admin_opens_text_form(payload),
+        _ => false,
+    }
+}
+
+fn admin_opens_text_form(payload: &AdminPayload) -> bool {
+    match payload {
+        AdminPayload::PromptAddUser
+        | AdminPayload::PromptDeleteUser
+        | AdminPayload::EditUserAlias { .. }
+        | AdminPayload::PromptAddCamera { .. }
+        | AdminPayload::PromptAddRecordingRule { .. }
+        | AdminPayload::PromptEditRecordingRule { .. }
+        | AdminPayload::PromptEditRecordingRuleNumber { .. }
+        | AdminPayload::PromptRecordingRuleActiveTimeCustom { .. }
+        | AdminPayload::RecordingRuleEditPickSensorOperator { .. }
+        | AdminPayload::WizardPickConditionOperator { .. }
+        | AdminPayload::WizardPromptActiveTimeCustom
+        | AdminPayload::WizardAdvancedCurrentText
+        | AdminPayload::WizardResume { .. }
+        | AdminPayload::PromptCreateRecordingRuleGroup
+        | AdminPayload::PromptCreateRecordingRuleGroupForRoom { .. }
+        | AdminPayload::PromptCreateRecordingRuleGroupForWizard
+        | AdminPayload::PromptCreateRecordingRuleGroupForEdit { .. }
+        | AdminPayload::PromptRenameRecordingRuleGroup { .. }
+        | AdminPayload::PromptRenameRecordingRuleGroupForRoom { .. }
+        | AdminPayload::PromptCreateActionGroup
+        | AdminPayload::PromptRenameActionGroup { .. }
+        | AdminPayload::PromptHaNativeActionAlias { .. }
+        | AdminPayload::PromptCreateActionScheduleTime { .. } => true,
+        AdminPayload::WizardPickMode { mode, .. } => mode.needs_value(),
+        AdminPayload::WizardDraft { action, .. } => admin_opens_text_form(action),
+        _ => false,
+    }
+}
+
 /// Основной диспетчер нажатий на кнопки.
 pub async fn handle_callback(
     bot: Bot,
@@ -839,13 +900,18 @@ pub async fn handle_callback(
     dialogue: MyDialogue,
 ) -> Result<()> {
     let user_id = q.from.id.0;
-    let form_transition = config.begin_form_transition(user_id);
-    if super::html_ui::is_widget(&q) {
-        let Some(data) = super::html_ui::resolve(&bot, &q, &config).await? else {
+    let widget = super::html_ui::is_widget(&q);
+    let widget_transition = if widget {
+        let Some((data, transition)) =
+            super::html_ui::resolve_for_callback(&bot, &q, &config).await?
+        else {
             return Ok(());
         };
         q.data = Some(data);
-    }
+        transition
+    } else {
+        None
+    };
     let data = q.data.as_ref().context("No callback data")?;
     let msg = q.message.as_ref().context("Message missing")?;
 
@@ -882,7 +948,6 @@ pub async fn handle_callback(
     // Native camera delivery can need a media worker as well as a view worker.
     let slot = if !super::html_ui::is_widget(&q) && !media_delivery {
         let Some(slot) = db::user::reserve_admission_task() else {
-            drop(form_transition);
             let _ = super::html_ui::reject(
                 &bot,
                 &q,
@@ -924,6 +989,11 @@ pub async fn handle_callback(
             }
         }
     }
+    let form_transition = if widget {
+        widget_transition
+    } else {
+        config.begin_form_transition(user_id, Some(msg.id().0), payload_opens_text_form(&payload))
+    };
     config.cancel_view_update(user_id);
     config
         .active_dialogues
@@ -2830,7 +2900,7 @@ pub(super) struct FormDelivery<'a> {
     config: &'a AppConfig,
     user: u64,
     generation: &'a str,
-    original: Option<Arc<PublishedForm>>,
+    original: Option<Arc<FormAnchor>>,
 }
 
 impl<'a> FormDelivery<'a> {
@@ -2948,7 +3018,9 @@ async fn publish_form(
         && !config
             .dialogue_generations
             .get(&user_id)
-            .is_some_and(|entry| entry.form.is_some() || entry.input_suspended)
+            .is_some_and(|entry| {
+                entry.form.is_some() || entry.input_suspended || entry.has_pending_form_opening()
+            })
     {
         return Ok(());
     }
@@ -2971,17 +3043,20 @@ async fn publish_form(
         if admission.generation != generation {
             *admission = DialogueAdmission::new(generation.to_owned());
         }
-        admission.form = Some(Arc::new(PublishedForm {
-            message: message_id.0,
-            context: context.to_owned(),
-        }));
+        admission.form = Some(Arc::new(FormAnchor::new(message_id.0, context.to_owned())));
+        admission.finish_form_opening();
         admission.input_suspended = false;
     } else {
-        if dialogue.get().await?.is_some() {
+        let closes_input = config
+            .dialogue_generations
+            .get(&user_id)
+            .is_some_and(|entry| entry.form.is_some() || entry.input_suspended);
+        if closes_input && dialogue.get().await?.is_some() {
             dialogue.exit().await?;
         }
         if let Some(mut admission) = config.dialogue_generations.get_mut(&user_id) {
             admission.form = None;
+            admission.finish_form_opening();
             admission.input_suspended = false;
         }
     }
@@ -3062,6 +3137,9 @@ pub(crate) async fn update_view_cancellable(
             .get(&user_id)
             .map(|session| MessageId(session.last_menu_id))
             .unwrap_or(message_id);
+        // Some persisted routes only reveal their input state after rendering.
+        let _form_transition =
+            config.begin_form_transition(user_id, Some(message_id.0), view.next_state.is_some());
         let mut edited = Cow::Borrowed(&view);
         let result = edit_existing_view(
             bot,
@@ -3740,6 +3818,7 @@ async fn send_new_view_with_mode(
     };
     let mut view = view;
     view.admission_generation = Some(generation.clone());
+    let _form_transition = config.begin_form_transition(user_id, None, view.next_state.is_some());
 
     let try_html =
         matches!(mode, NewViewMode::Preferred) && super::html_ui::preferred(&config, user_id).await;

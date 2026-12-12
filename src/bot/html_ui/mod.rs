@@ -499,11 +499,22 @@ async fn deliver_view_request(
 /// Resolve a server-issued key only after the normal admission middleware.
 /// UI lock serializes claims with delivery, pagination, and view replacement.
 /// Answers every query here; Some forwards a validated payload to the router.
+#[cfg(test)]
 pub async fn resolve(
     bot: &Bot,
     query: &CallbackQuery,
     config: &Arc<AppConfig>,
 ) -> Result<Option<String>> {
+    Ok(resolve_for_callback(bot, query, config)
+        .await?
+        .map(|(data, _)| data))
+}
+
+pub(super) async fn resolve_for_callback(
+    bot: &Bot,
+    query: &CallbackQuery,
+    config: &Arc<AppConfig>,
+) -> Result<Option<(String, Option<crate::models::FormTransition>)>> {
     let user = query.from.id.0;
     let Some(message) = query.message.as_ref() else {
         answer(bot, query, "denied").await?;
@@ -562,7 +573,10 @@ pub async fn resolve(
             .pending
             .reconcile(config, user, &snapshot.generation)
             .await;
-        return Ok(Some(snapshot.view.payload.for_refresh().to_string()));
+        return Ok(Some((
+            snapshot.view.payload.for_refresh().to_string(),
+            None,
+        )));
     }
     if snapshot.claimed {
         answer(bot, query, "").await?;
@@ -608,7 +622,10 @@ pub async fn resolve(
             .blocks(user, &snapshot.generation, &target)
     }) {
         answer(bot, query, "").await?;
-        return Ok(Some(snapshot.view.payload.for_refresh().to_string()));
+        return Ok(Some((
+            snapshot.view.payload.for_refresh().to_string(),
+            None,
+        )));
     }
     if let Payload::Control(super::router::ControlPayload::QuickAction { device, cmd, .. }) = action
     {
@@ -620,7 +637,10 @@ pub async fn resolve(
         {
             // A refreshed revision must not turn a still-pending command into a new write.
             answer(bot, query, "").await?;
-            return Ok(Some(snapshot.view.payload.for_refresh().to_string()));
+            return Ok(Some((
+                snapshot.view.payload.for_refresh().to_string(),
+                None,
+            )));
         }
     }
     if let Some(mut session) = config.html_ui.sessions.get_mut(&user) {
@@ -652,8 +672,13 @@ pub async fn resolve(
             }
         }
     }
+    let transition = config.begin_form_transition(
+        user,
+        Some(message.id().0),
+        handlers::payload_opens_text_form(action),
+    );
     // Acknowledge before handing off to handlers that may wait for HA. A failed
     // ACK keeps the claim consumed; recovery must read state, never retry a write.
     answer(bot, query, "").await?;
-    Ok(Some(action.to_string()))
+    Ok(Some((action.to_string(), transition)))
 }
