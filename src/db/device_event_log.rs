@@ -58,16 +58,17 @@ impl EventLogger {
         let now = Utc::now();
         let limit = now - chrono::Duration::minutes(window_mins as i64);
 
+        // The subscriptions index already orders this user's rows by entity_id.
         let rows = sqlx::query_as::<sqlx::Sqlite, AggregatedAlert>(
             r#"
         WITH recent AS (
-            SELECT log.entity_id, COUNT(*) AS event_count,
+            SELECT sub.entity_id, COUNT(*) AS event_count,
                    MAX(JULIANDAY(log.created_at)) AS event_time
             FROM device_event_log AS log
             JOIN subscriptions AS sub ON log.entity_id = sub.entity_id
             WHERE sub.user_id = ?1
               AND DATETIME(log.created_at) >= DATETIME(?2)
-            GROUP BY log.entity_id
+            GROUP BY sub.entity_id
         )
         SELECT recent.entity_id, latest.state AS last_state,
                recent.event_count, latest.created_at AS last_updated
