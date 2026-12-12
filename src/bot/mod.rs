@@ -5,6 +5,8 @@ pub(crate) mod handlers;
 pub(crate) mod help;
 pub(crate) mod html_ui;
 pub(crate) mod models;
+#[cfg(test)]
+mod native_callback_tests;
 pub(crate) mod notification;
 pub(crate) mod personal;
 #[cfg(test)]

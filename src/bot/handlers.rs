@@ -745,6 +745,35 @@ pub async fn handle_callback(
     ) {
         return super::html_ui::chart_export::send(&bot, &q, &config, &payload).await;
     }
+    if !super::html_ui::is_widget(&q)
+        && matches!(&payload, Payload::Control(ControlPayload::QuickAction { cmd, .. })
+            if crate::bot::router::action_requires_control(cmd))
+    {
+        let accepted = async {
+            let Some(generation) = db::admission_generation(user_id, &config.db).await? else {
+                return Ok(false);
+            };
+            db::ui_confirmations::claim_telegram_callback(user_id, &generation, &q.id.0, &config.db)
+                .await
+        }
+        .await;
+        match accepted {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = super::html_ui::answer(&bot, &q, "").await;
+                return Ok(());
+            }
+            Err(error) => {
+                let _ = super::html_ui::answer(
+                    &bot,
+                    &q,
+                    crate::i18n::t(config.default_language, "control.action_failed"),
+                )
+                .await;
+                return Err(error);
+            }
+        }
+    }
     config.cancel_view_update(user_id);
     close_input_form(&config, user_id, &dialogue).await?;
     config

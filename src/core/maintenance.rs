@@ -66,6 +66,9 @@ async fn cleanup_pending_commands(config: &Arc<AppConfig>) {
     if let Err(error) = db::ui_confirmations::purge_expired(&config.db).await {
         error!("UI confirmation cleanup error: {}", error);
     }
+    if let Err(error) = db::ui_confirmations::purge_old_telegram_callbacks(&config.db).await {
+        error!("Telegram callback claim cleanup error: {}", error);
+    }
     match db::pending_commands::expire_old(&config.db).await {
         Ok(count) if count > 0 => debug!("Maintenance: expired {} pending commands", count),
         Err(e) => error!("Pending command cleanup error: {}", e),

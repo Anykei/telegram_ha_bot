@@ -42,6 +42,48 @@ pub async fn claim(id: i64, user: u64, pool: &SqlitePool) -> Result<bool> {
         .bind(id).bind(user as i64).execute(pool).await?.rows_affected() == 1)
 }
 
+/// A claim belongs to the Telegram delivery, including across changes of admission.
+/// A caller that cannot tell whether an external action completed must leave its claim in place.
+pub(crate) async fn claim_telegram_callback(
+    user: u64,
+    generation: &str,
+    callback_id: &str,
+    pool: &SqlitePool,
+) -> Result<bool> {
+    let result = sqlx::query(
+        "INSERT INTO telegram_callback_claims (user_id, callback_id, claimed_at)
+         SELECT id, ?, unixepoch() FROM users WHERE id = ? AND admission_generation = ?
+         ON CONFLICT (user_id, callback_id) DO NOTHING",
+    )
+    .bind(callback_id)
+    .bind(user as i64)
+    .bind(generation)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+pub(crate) async fn purge_old_telegram_callbacks(pool: &SqlitePool) -> Result<u64> {
+    // Telegram keeps undelivered updates for at most 24 hours.
+    let cutoff = (chrono::Utc::now() - chrono::Duration::hours(48)).timestamp();
+    let expired: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM telegram_callback_claims WHERE claimed_at <= ?)",
+    )
+    .bind(cutoff)
+    .fetch_one(pool)
+    .await?;
+    if !expired {
+        return Ok(0);
+    }
+    Ok(
+        sqlx::query("DELETE FROM telegram_callback_claims WHERE claimed_at <= ?")
+            .bind(cutoff)
+            .execute(pool)
+            .await?
+            .rows_affected(),
+    )
+}
+
 pub async fn cancel(id: i64, user: u64, pool: &SqlitePool) -> Result<()> {
     sqlx::query("UPDATE ui_confirmations SET status = 'cancelled' WHERE id = ? AND user_id = ? AND status = 'pending'")
         .bind(id).bind(user as i64).execute(pool).await?;
@@ -225,6 +267,53 @@ pub async fn bind_callback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn native_claim_survives_reopen_and_regranted_admission() -> Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "ha-telegram-claim-{}-{}.db",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let url = format!("sqlite://{}", path.display());
+        let pool = crate::db::init(&url, "migrations").await?;
+        crate::db::add_user(42, &pool).await?;
+        let admission = crate::db::admission_generation(42, &pool).await?.unwrap();
+        let (first, duplicate) = tokio::join!(
+            claim_telegram_callback(42, &admission, "same-delivery", &pool),
+            claim_telegram_callback(42, &admission, "same-delivery", &pool),
+        );
+        assert_ne!(first?, duplicate?);
+        assert!(claim_telegram_callback(42, &admission, "different-tap", &pool).await?);
+
+        crate::db::delete_user(42, &pool).await?;
+        crate::db::add_user(42, &pool).await?;
+        let current = crate::db::admission_generation(42, &pool).await?.unwrap();
+        assert_ne!(admission, current);
+        assert!(!claim_telegram_callback(42, &admission, "new-after-revoke", &pool).await?);
+        pool.close().await;
+
+        let reopened = crate::db::init(&url, "migrations").await?;
+        assert!(!claim_telegram_callback(42, &current, "same-delivery", &reopened).await?);
+        assert!(claim_telegram_callback(42, &current, "new-after-revoke", &reopened).await?);
+        let writer = reopened.begin_with("BEGIN IMMEDIATE").await?;
+        let idle = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            purge_old_telegram_callbacks(&reopened),
+        )
+        .await;
+        writer.rollback().await?;
+        assert_eq!(idle??, 0);
+
+        sqlx::query("UPDATE telegram_callback_claims SET claimed_at = unixepoch() - 49 * 3600 WHERE callback_id = 'same-delivery'")
+            .execute(&reopened)
+            .await?;
+        assert_eq!(purge_old_telegram_callbacks(&reopened).await?, 1);
+        assert!(!claim_telegram_callback(42, &current, "different-tap", &reopened).await?);
+        reopened.close().await;
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
 
     fn proposal(critical: &[i64], description: &str) -> String {
         serde_json::json!({

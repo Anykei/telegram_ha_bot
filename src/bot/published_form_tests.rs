@@ -11,7 +11,7 @@ fn text(update: u32, text: &str) -> Value {
         "chat":{"id":1,"type":"private"},"text":text}})
 }
 
-async fn dispatch(
+pub(super) async fn dispatch(
     config: &Arc<AppConfig>,
     bot: &Bot,
     storage: &Arc<InMemStorage<State>>,
