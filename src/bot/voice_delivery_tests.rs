@@ -853,3 +853,135 @@ async fn incomplete_voice_download_releases_the_file_and_admission_slot() -> Res
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn slash_cancel_disarms_a_published_voice_confirmation_before_its_claim() -> Result<()> {
+    use crate::bot::{published_form_tests, telegram_message_tests};
+    use teloxide::types::InlineKeyboardButtonKind;
+
+    let database = telegram_message_tests::temporary_database();
+    let config =
+        telegram_message_tests::runtime(&format!("sqlite://{}", database.display())).await?;
+    let user = config.root_user;
+    let chat = ChatId(user as i64);
+    db::add_user(user, &config.db).await?;
+    let generation = db::user::admission_generation(user, &config.db)
+        .await?
+        .unwrap();
+    assert!(db::user::record_user_activity(user, &generation, Utc::now(), &config.db).await?);
+    assert_eq!(
+        sqlx::query("UPDATE devices SET critical = 1 WHERE entity_id = 'light.floor_lamp'")
+            .execute(&config.db)
+            .await?
+            .rows_affected(),
+        1,
+    );
+    let CommandExecution::NeedsConfirmation { pending_id } =
+        crate::core::commands::execute_voice_text(user, true, "переключи Торшер", &config).await?
+    else {
+        anyhow::bail!("Expected a critical voice confirmation");
+    };
+    let route = Payload::Command(CommandPayload::Result { id: pending_id });
+    let view = router(route.clone(), user, config.clone()).await?;
+    let confirm_data = view
+        .kb
+        .inline_keyboard
+        .iter()
+        .flatten()
+        .find_map(|button| {
+            let InlineKeyboardButtonKind::CallbackData(data) = &button.kind else {
+                return None;
+            };
+            matches!(Payload::from_string(data),
+            Ok(Payload::Command(CommandPayload::ConfirmReviewed { id, .. })) if id == pending_id)
+            .then(|| data.clone())
+        })
+        .context("Missing reviewed confirmation button")?;
+
+    let (bot, _requests, server) = api(user, vec![]).await?;
+    assert!(send_new_view_inner(&bot, chat, user, view, config.clone(), None).await?);
+    let anchor = config.sessions.get(&user).unwrap().last_menu_id;
+    assert_eq!(
+        config.sessions.get(&user).unwrap().current_context,
+        route.to_string()
+    );
+    let storage = InMemStorage::new();
+
+    let release_ack = Arc::new(Notify::new());
+    let (confirm_bot, mut confirm_requests, confirm_server) = api(
+        user,
+        vec![Reply {
+            status: 200,
+            body: json!({"ok":true,"result":true}).to_string(),
+            release: Some(release_ack.clone()),
+        }],
+    )
+    .await?;
+    let confirm = json!({"update_id":100,"callback_query":{
+        "id":"issued-before-slash-cancel",
+        "from":{"id":user,"is_bot":false,"first_name":"Owner"},
+        "chat_instance":"private","data":confirm_data,
+        "message":{"message_id":anchor,"date":1,"chat":{"id":user,"type":"private"},"text":"Review"}
+    }});
+    let cancel = json!({"update_id":101,"message":{"message_id":101,"date":1,
+        "from":{"id":user,"is_bot":false,"first_name":"Owner"},
+        "chat":{"id":user,"type":"private"},"text":"/cancel",
+        "entities":[{"type":"bot_command","offset":0,"length":7}]
+    }});
+    let state = db::user::with_test_admission_capacity(2, async {
+        let confirm = published_form_tests::dispatch(&config, &confirm_bot, &storage, confirm);
+        tokio::pin!(confirm);
+        let incoming = tokio::select! {
+            result = &mut confirm => anyhow::bail!("Confirm exited before its ACK: {:?}", result?),
+            incoming = request(&mut confirm_requests) => incoming?,
+        };
+        assert!(incoming["method"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("answercallbackquery"));
+        let pending = db::pending_commands::get_pending(pending_id, user, &config.db)
+            .await?
+            .unwrap();
+        assert_eq!(pending.status, "pending");
+
+        assert!(published_form_tests::dispatch(&config, &bot, &storage, cancel).await?);
+        assert!(matches!(
+            current_input_payload(&config, user).await?,
+            Some(Payload::Home)
+        ));
+        let after_cancel = db::pending_commands::get_pending(pending_id, user, &config.db)
+            .await?
+            .unwrap()
+            .status;
+
+        release_ack.notify_one();
+        assert!(confirm.await?);
+        tokio::time::timeout(StdDuration::from_secs(5), db::wait_admission_tasks()).await?;
+        let after_confirm = db::pending_commands::get_pending(pending_id, user, &config.db)
+            .await?
+            .unwrap()
+            .status;
+        let lamp = config
+            .ha_client
+            .fetch_states_by_ids(&["light.floor_lamp".into()])
+            .await?
+            .remove(0)
+            .state;
+        anyhow::Ok((after_cancel, after_confirm, lamp))
+    })
+    .await?;
+    server.abort();
+    confirm_server.abort();
+    config.db.close().await;
+    std::fs::remove_file(database)?;
+    assert_eq!(
+        state,
+        (
+            "cancelled".to_owned(),
+            "cancelled".to_owned(),
+            "off".to_owned()
+        )
+    );
+    Ok(())
+}

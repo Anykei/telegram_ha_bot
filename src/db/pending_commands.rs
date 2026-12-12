@@ -125,6 +125,27 @@ pub async fn mark_cancelled(id: i64, pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
+pub(crate) async fn cancel_active_review(
+    id: i64,
+    user_id: u64,
+    generation: &str,
+    pool: &SqlitePool,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE pending_commands
+         SET status = 'cancelled', cancelled_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE id = ?1 AND user_id = ?2 AND status = 'pending'
+           AND julianday(expires_at) > julianday('now')
+           AND EXISTS (SELECT 1 FROM users WHERE id = ?2 AND admission_generation = ?3)",
+    )
+    .bind(id)
+    .bind(user_id as i64)
+    .bind(generation)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 pub async fn expire_old(pool: &SqlitePool) -> Result<u64> {
     let expired: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM pending_commands WHERE status = 'pending' AND julianday(expires_at) <= julianday('now'))",

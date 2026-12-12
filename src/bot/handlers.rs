@@ -93,6 +93,19 @@ pub async fn handle_command(
     let chat_id = msg.chat.id;
     let _form_transition = config.begin_form_transition(user_id, None, false);
     config.cancel_view_update(user_id);
+    if matches!(cmd, Command::Cancel) {
+        // Resolve the review visible when cancellation began, including a
+        // classic continuation page. Cancel it before waiting on a redraw.
+        let visible = current_input_payload(&config, user_id).await?;
+        if let Some(Payload::Command(CommandPayload::Result { id })) =
+            visible.map(|payload| payload.for_refresh())
+        {
+            if let Some(generation) = db::admission_generation(user_id, &config.db).await? {
+                db::pending_commands::cancel_active_review(id, user_id, &generation, &config.db)
+                    .await?;
+            }
+        }
+    }
     let cancelled_state = if matches!(cmd, Command::Cancel | Command::Classic | Command::Html) {
         dialogue.get().await?.unwrap_or_default()
     } else {
