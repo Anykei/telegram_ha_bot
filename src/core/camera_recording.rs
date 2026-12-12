@@ -2437,7 +2437,7 @@ async fn recover_stale_recordings(config: &Arc<AppConfig>) -> Result<()> {
     sqlx::query("DELETE FROM recording_session_readers")
         .execute(&config.db)
         .await?;
-    recover_interrupted_manual_archives(config).await?;
+    recover_interrupted_archives(config).await?;
 
     let recovered = db::camera_recording_sessions::recover_stale_sessions(&config.db).await?;
     if recovered > 0 {
@@ -2452,20 +2452,20 @@ async fn recover_stale_recordings(config: &Arc<AppConfig>) -> Result<()> {
     Ok(())
 }
 
-async fn recover_interrupted_manual_archives(config: &AppConfig) -> Result<()> {
+async fn recover_interrupted_archives(config: &AppConfig) -> Result<()> {
     use db::{camera_recording_segments as segments, camera_recording_sessions as sessions};
 
     let root = tokio::fs::canonicalize(&config.camera_recording_storage_root).await?;
     let mut cursor = 0;
     loop {
-        let candidates = segments::interrupted_manual_segments(cursor, &config.db).await?;
+        let candidates = segments::interrupted_recording_segments(cursor, &config.db).await?;
         if candidates.is_empty() {
             return Ok(());
         }
         for candidate in candidates {
             cursor = candidate.segment_id;
             if let Some((path, size, completed_at)) =
-                validate_interrupted_manual_file(&root, &candidate).await?
+                validate_interrupted_recording_file(&root, &candidate).await?
             {
                 if candidate.status == "recording" {
                     segments::mark_ready(
@@ -2476,6 +2476,15 @@ async fn recover_interrupted_manual_archives(config: &AppConfig) -> Result<()> {
                         &config.db,
                     )
                     .await?;
+                }
+                if !candidate.manual {
+                    // A published part is usable even though the interrupted
+                    // event recording never completed its whole session.
+                    info!(
+                        "Restored recording segment {} of interrupted session {}",
+                        candidate.segment_id, candidate.session_id
+                    );
+                    continue;
                 }
                 if sessions::finish_manual_session(
                     candidate.session_id,
@@ -2493,19 +2502,21 @@ async fn recover_interrupted_manual_archives(config: &AppConfig) -> Result<()> {
                     continue;
                 }
             }
-            segments::discard_interrupted_manual_segment(
-                candidate.session_id,
-                candidate.segment_id,
-                &config.db,
-            )
-            .await?;
+            if candidate.manual {
+                segments::discard_interrupted_manual_segment(
+                    candidate.session_id,
+                    candidate.segment_id,
+                    &config.db,
+                )
+                .await?;
+            }
         }
     }
 }
 
-async fn validate_interrupted_manual_file<'a>(
+async fn validate_interrupted_recording_file<'a>(
     root: &Path,
-    candidate: &'a db::camera_recording_segments::InterruptedManualSegment,
+    candidate: &'a db::camera_recording_segments::InterruptedRecordingSegment,
 ) -> Result<Option<(&'a str, i64, DateTime<Utc>)>> {
     let Some(relative) = candidate.registered_path.as_deref() else {
         return Ok(None);
@@ -4562,6 +4573,136 @@ mod ownership_tests {
             0
         );
         assert!(delete_recording_session_files(&config, session).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn automatic_archive_restores_a_completed_part_after_reopening_storage() -> Result<()> {
+        use crate::db::{
+            camera_recording_segments as segments, camera_recording_sessions as sessions,
+        };
+
+        let _pool_test = crate::core::cameras::NATIVE_POOL_TEST_LOCK.lock().await;
+        let options = SqlitePoolOptions::new().max_connections(2);
+        let (config, owner, session, first) = fixture_with_pool(false, Some(options)).await?;
+        let camera = db::cameras::get_camera(1, &config.db).await?.unwrap();
+        let now = Utc::now();
+        segments::mark_ready(first, "segment.mp4", 4096, now, &config.db).await?;
+        let source = crate::core::cameras::TemporaryMedia::new()?;
+        crate::core::camera_pre_roll::prepared_history_for_test(now, 5)?
+            .write_archive_to_file(1, 5, now, now, source.path().to_path_buf())
+            .await?;
+        let original = tokio::fs::read(source.path()).await?;
+
+        let mut paths = Vec::new();
+        for index in 1..=3 {
+            let segment =
+                segments::create_segment(session, camera.id, index, 5, &config.db).await?;
+            let path = format!(
+                "2025/08/01/camera_{}_session_{session}_segment_{index}.mp4",
+                camera.id
+            );
+            register_recording_paths(segment, &path, &config.db).await?;
+            let final_path = recording_file_path(&config, &path);
+            tokio::fs::create_dir_all(final_path.parent().unwrap()).await?;
+            paths.push((segment, path, final_path));
+        }
+        let (captured_segment, captured_path, captured_file) = &paths[0];
+        tokio::fs::write(tmp_segment_path(captured_file), &original).await?;
+        let writer = WriterLease::begin(*captured_segment, "capture", &config.db).await?;
+        config.camera_recording_recovery.faults.publish.set(10);
+        let result = queue_capture_publication(
+            config.clone(),
+            camera,
+            CapturedSegment {
+                segment_id: *captured_segment,
+                session_id: session,
+                relative_path: captured_path.clone(),
+                captured_size_bytes: u64::try_from(original.len())?,
+            },
+            writer,
+        )?;
+        let error = tokio::time::timeout(StdDuration::from_secs(3), result)
+            .await??
+            .unwrap_err();
+        assert!(is_recording_storage_error(&error));
+        assert_eq!(tokio::fs::read(captured_file).await?, original);
+
+        let (partial_segment, _, partial_file) = &paths[1];
+        let partial_tmp = tmp_segment_path(partial_file);
+        tokio::fs::write(&partial_tmp, &original).await?;
+        segments::begin_writer(*partial_segment, "capture", &config.db).await?;
+        let (_, pending_path, pending_file) = &paths[2];
+        tokio::fs::write(pending_file, &original).await?;
+        sqlx::query("UPDATE recording_files SET delete_pending=1 WHERE path=?")
+            .bind(pending_path)
+            .execute(&config.db)
+            .await?;
+
+        assert!(!config.camera_recording_recovery.pending.is_empty());
+        config.camera_recording_recovery.clear_on_shutdown();
+        config.db.close().await;
+        drop(config);
+        let mut restarted = crate::test_support::config().await;
+        let inner = Arc::get_mut(&mut restarted).unwrap();
+        inner.camera_recording_storage_root =
+            owner.path().parent().unwrap().to_string_lossy().into();
+        inner.db = SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(owner.path().with_file_name("recordings.sqlite")),
+            )
+            .await?;
+
+        sqlx::query(
+            "CREATE TRIGGER pause_archive_recovery BEFORE UPDATE OF status ON camera_recording_segments
+             WHEN OLD.segment_index=1 AND NEW.status='ready' BEGIN SELECT RAISE(ABORT,'one startup write failed'); END",
+        )
+        .execute(&restarted.db)
+        .await?;
+        assert!(initialize_recording_storage(&restarted).await.is_err());
+        assert_eq!(
+            sessions::get_session(session, &restarted.db)
+                .await?
+                .unwrap()
+                .status,
+            "recording"
+        );
+        assert_eq!(tokio::fs::read(captured_file).await?, original);
+        assert!(partial_tmp.exists());
+        sqlx::query("DROP TRIGGER pause_archive_recovery")
+            .execute(&restarted.db)
+            .await?;
+
+        for _ in 0..2 {
+            initialize_recording_storage(&restarted).await?;
+            let restored = sessions::get_session(session, &restarted.db)
+                .await?
+                .unwrap();
+            assert_eq!(restored.status, "failed");
+            assert!(restored.notification_sent_at.is_none());
+            assert!(sessions::get_active_camera_session(1, &restarted.db)
+                .await?
+                .is_none());
+            let ready = segments::list_ready_segments(session, &restarted.db).await?;
+            assert_eq!(
+                ready.iter().map(|part| part.id).collect::<Vec<_>>(),
+                vec![first, *captured_segment]
+            );
+            assert_eq!(ready[1].file_path.as_deref(), Some(captured_path.as_str()));
+            assert_eq!(ready[1].size_bytes, Some(i64::try_from(original.len())?));
+            assert_eq!(tokio::fs::read(captured_file).await?, original);
+            assert_eq!(
+                tokio::fs::read(owner.path().with_file_name("segment.mp4")).await?,
+                vec![0; 4096]
+            );
+            assert!(!partial_tmp.exists() && !partial_file.exists() && !pending_file.exists());
+            assert_eq!(
+                segments::sum_ready_size_bytes(&restarted.db).await?,
+                4096 + i64::try_from(original.len())?
+            );
+        }
         Ok(())
     }
 

@@ -89,35 +89,41 @@ async fn create_segment_inner(
 }
 
 #[derive(sqlx::FromRow)]
-pub(crate) struct InterruptedManualSegment {
+pub(crate) struct InterruptedRecordingSegment {
     pub(crate) session_id: i64,
     pub(crate) segment_id: i64,
+    pub(crate) manual: bool,
     pub(crate) registered_path: Option<String>,
     pub(crate) status: String,
     pub(crate) file_path: Option<String>,
     pub(crate) expected_size: Option<i64>,
 }
 
-pub(crate) async fn interrupted_manual_segments(
+pub(crate) async fn interrupted_recording_segments(
     after_segment: i64,
     pool: &SqlitePool,
-) -> Result<Vec<InterruptedManualSegment>> {
+) -> Result<Vec<InterruptedRecordingSegment>> {
     Ok(sqlx::query_as(
         r#"
-        SELECT r.id AS session_id, s.id AS segment_id, s.status, s.file_path,
+        SELECT r.id AS session_id, s.id AS segment_id, r.rule_id IS NULL AS manual,
+               s.status, s.file_path,
                s.size_bytes AS expected_size,
                (SELECT MIN(f.path) FROM recording_files f
                 WHERE f.session_id=r.id AND f.segment_id=s.id AND f.delete_pending=0
                   AND f.path GLOB (
                     '[0-9][0-9][0-9][0-9]/[0-9][0-9]/[0-9][0-9]/camera_' ||
-                    r.camera_id || '_session_' || r.id || '_segment_1.mp4'
+                    r.camera_id || '_session_' || r.id || '_segment_' || s.segment_index || '.mp4'
                   )
                 HAVING COUNT(*)=1) AS registered_path
         FROM camera_recording_sessions r
         JOIN camera_recording_segments s ON s.session_id=r.id AND s.camera_id=r.camera_id
-        WHERE s.id>? AND s.segment_index=1 AND s.status IN ('recording','ready')
-          AND s.deleted_at IS NULL AND r.deleted_at IS NULL AND r.status='recording'
-          AND r.rule_id IS NULL AND r.event_group_id GLOB 'manual:*'
+        WHERE s.id>? AND s.deleted_at IS NULL AND r.deleted_at IS NULL AND r.status='recording'
+          AND (
+              (r.rule_id IS NULL AND r.event_group_id GLOB 'manual:*'
+               AND s.segment_index=1 AND s.status IN ('recording','ready')) OR
+              (r.rule_id IS NOT NULL AND s.segment_index>0
+               AND s.status='recording' AND s.file_path IS NULL)
+          )
         ORDER BY s.id LIMIT 64
         "#,
     )
