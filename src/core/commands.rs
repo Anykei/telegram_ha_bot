@@ -1820,13 +1820,18 @@ async fn confirmation_description_tracked(
         .await?
         .unwrap_or(config.default_language);
     let en = lang == crate::i18n::Language::En;
-    let (ids, action) = match &parsed.intent {
-        CommandIntent::DeviceAction { device_id, action } => (vec![*device_id], *action),
-        CommandIntent::MultiDeviceAction { device_ids, action } => (device_ids.clone(), *action),
+    let (targets, action) = match &parsed.intent {
+        CommandIntent::DeviceAction { device_id, action } => (vec![(*device_id, None)], *action),
+        CommandIntent::MultiDeviceAction { device_ids, action } => {
+            (device_ids.iter().map(|id| (*id, None)).collect(), *action)
+        }
         CommandIntent::ScopedLightsAction {
             targets, action, ..
         } => (
-            targets.iter().map(|target| target.device_id).collect(),
+            targets
+                .iter()
+                .map(|target| (target.device_id, Some(target)))
+                .collect(),
             *action,
         ),
         _ => return Ok(parsed.target_label.clone()),
@@ -1840,29 +1845,55 @@ async fn confirmation_description_tracked(
         (SerializableDeviceAction::Toggle, false) => "Переключить",
     };
     let mut text = if en {
-        format!("{verb} · {} devices. Confirm sending?", ids.len())
+        format!("{verb} · {} devices. Confirm sending?", targets.len())
     } else {
-        format!("{verb} · {} устройств. Подтвердить отправку?", ids.len())
+        format!(
+            "{verb} · {} устройств. Подтвердить отправку?",
+            targets.len()
+        )
     };
     if let CommandIntent::ScopedLightsAction { scope_label, .. } = &parsed.intent {
         text = format!("{scope_label}\n{text}");
     }
-    for id in ids {
-        if !db::access::can_view_device(user, admin, id, &config.db).await? {
+    let mut unavailable = targets.len();
+    for (id, expected) in targets {
+        if !db::access::can_control_device(user, admin, id, &config.db).await? {
             continue;
         }
-        if let Some(device) = db::devices::get_device_by_id(id, &config.db).await? {
-            if db::devices::is_device_critical(&device.entity_id, &config.db).await? {
-                track(crate::core::types::DisplaySource::Device {
-                    id: device.id,
-                    entity_id: device.entity_id.clone(),
-                });
-                text.push_str(&format!(
-                    "\n⚠ {}",
-                    device.alias.as_deref().unwrap_or(&device.entity_id)
-                ));
-            }
+        let Some((entity_id, alias, room_id, critical)) =
+            sqlx::query_as::<_, (String, Option<String>, Option<i64>, bool)>(
+                "SELECT entity_id, alias, room_id, COALESCE(critical, 0)
+                 FROM devices WHERE id = ? AND archived = 0",
+            )
+            .bind(id)
+            .fetch_optional(&config.db)
+            .await?
+        else {
+            continue;
+        };
+        if expected
+            .is_some_and(|target| target.entity_id != entity_id || Some(target.room_id) != room_id)
+        {
+            continue;
         }
+        let marker = if critical { "⚠" } else { "•" };
+        if let Some(name) = alias
+            .as_deref()
+            .filter(|name| !name.trim().is_empty() && *name != entity_id)
+        {
+            text.push_str(&format!("\n{marker} {name} ({entity_id})"));
+        } else {
+            text.push_str(&format!("\n{marker} {entity_id}"));
+        }
+        track(crate::core::types::DisplaySource::Device { id, entity_id });
+        unavailable -= 1;
+    }
+    if unavailable > 0 {
+        text.push_str(&if en {
+            format!("\nCurrently unavailable targets: {unavailable}.")
+        } else {
+            format!("\nСейчас недоступно целей: {unavailable}.")
+        });
     }
     Ok(text)
 }

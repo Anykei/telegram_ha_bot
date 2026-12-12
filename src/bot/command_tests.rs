@@ -362,6 +362,14 @@ async fn multi_target_clarification_executes_nothing_until_all_parts_resolve() -
         panic!();
     };
     assert!(ha.calls.lock().unwrap().is_empty());
+    let review = router(
+        Payload::Command(CommandPayload::Result { id: pending_id }),
+        42,
+        config.clone(),
+    )
+    .await?;
+    assert!(review.text.contains("• Свет"));
+    assert!(review.text.contains("• Стол"));
     commands::confirm_pending(42, false, pending_id, &config).await?;
     assert_eq!(ha.calls.lock().unwrap().len(), 2);
     assert!(ha
@@ -370,6 +378,80 @@ async fn multi_target_clarification_executes_nothing_until_all_parts_resolve() -
         .unwrap()
         .iter()
         .any(|call| call.1 == "switch.desk"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_confirmation_lists_only_currently_authorized_active_targets() -> anyhow::Result<()>
+{
+    let (config, ha) = setup().await?;
+    second_light(&config, &ha).await?;
+    db::devices::set_manual_alias(3, "Люстра", &config.db).await?;
+    db::devices::toggle_device_critical(3, &config.db).await?;
+    let CommandExecution::NeedsConfirmation { pending_id } = commands::execute_text(
+        42,
+        false,
+        CommandSource::Text,
+        "выключи light.bedroom и light.second",
+        &config,
+    )
+    .await?
+    else {
+        panic!("Expected an explicit confirmation");
+    };
+    let route = Payload::Command(CommandPayload::Result { id: pending_id });
+    let review = router(route.clone(), 42, config.clone()).await?;
+    assert!(review.text.contains("⚠ Люстра"));
+    assert!(review.text.contains("• Свет"));
+    assert_eq!(review.displayed_resources.len(), 2);
+
+    db::access::set_device_access(42, "light.bedroom", false, false, &config.db).await?;
+    let review = router(route, 42, config.clone()).await?;
+    assert!(!review.text.contains("Люстра"));
+    assert!(review.text.contains("• Свет"));
+    assert!(review.text.contains("Сейчас недоступно целей: 1"));
+    assert!(matches!(
+        review.displayed_resources.as_slice(),
+        [crate::core::types::DisplaySource::Device { entity_id, .. }] if entity_id == "light.second"
+    ));
+    assert!(ha.calls.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn long_pending_confirmation_keeps_its_classic_pager() -> anyhow::Result<()> {
+    let (config, ha) = setup().await?;
+    sqlx::query(
+        "WITH RECURSIVE targets(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM targets WHERE n < 64)
+         INSERT INTO devices (id, room_id, entity_id, alias, device_domain)
+         SELECT 1000+n, (SELECT id FROM rooms WHERE area = 'bedroom'),
+                printf('light.review%d', n), printf('Device %03d %064d', n, n), 'light'
+         FROM targets",
+    )
+    .execute(&config.db)
+    .await?;
+    let intent = commands::CommandIntent::MultiDeviceAction {
+        device_ids: (1001..=1064).collect(),
+        action: commands::SerializableDeviceAction::TurnOn,
+    };
+    let id = db::pending_commands::create(
+        42,
+        db::pending_commands::PendingCommandSource::Text,
+        "test",
+        &serde_json::to_string(&intent)?,
+        None,
+        chrono::Utc::now() + chrono::Duration::minutes(1),
+        &config.db,
+    )
+    .await?;
+    let first = router(Payload::Command(CommandPayload::Result { id }), 42, config.clone()).await?;
+    let Payload::TextPage { screen, page: 0 } = first.payload else {
+        panic!("Long confirmation must start on the first text page");
+    };
+    let second = router(Payload::TextPage { screen, page: 1 }, 42, config).await?;
+    assert!(first.text.contains("light.review1"));
+    assert!(second.text.contains("light.review64"));
+    assert!(ha.calls.lock().unwrap().is_empty());
     Ok(())
 }
 
