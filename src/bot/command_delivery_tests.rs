@@ -550,33 +550,64 @@ async fn confirmed_command_receipt_cannot_replace_home_after_waiting_for_ui_lock
 
 #[tokio::test]
 async fn confirmed_command_delivers_and_saves_receipt_when_view_is_current() -> Result<()> {
-    let (config, ha, pending_id) = fixture().await?;
-    let mut api = telegram_api(None).await?;
-    let token = config.begin_view_update(42);
-    handle_command_callback(
-        &api.bot,
-        ChatId(42),
-        MessageId(7),
-        42,
-        rendered_confirmation(&config, pending_id).await?,
-        config.clone(),
-        &token,
-    )
-    .await?;
-    assert!(next_request(&mut api).await?["method"]
-        .as_str()
-        .unwrap()
-        .contains("deletemessage"));
-    let receipt = next_request(&mut api).await?;
-    assert!(receipt.to_string().contains("Команды отправлены"));
-    assert_session(
-        &config,
-        Payload::Command(CommandPayload::Result { id: pending_id }),
-        100,
-    )
-    .await?;
-    assert_receipt(&config, &ha, pending_id).await?;
-    assert_no_more_requests(&mut api).await?;
+    enum ReviewContext {
+        Direct,
+        Paginated,
+        PersistedConfirm,
+    }
+
+    for context in [
+        ReviewContext::Direct,
+        ReviewContext::Paginated,
+        ReviewContext::PersistedConfirm,
+    ] {
+        let (config, ha, pending_id) = fixture().await?;
+        let result = Payload::Command(CommandPayload::Result { id: pending_id });
+        let mut review = router(result.clone(), 42, config.clone()).await?;
+        let context = match context {
+            ReviewContext::Direct => result.clone(),
+            ReviewContext::Paginated => {
+                review.text.push_str(&"\nReviewed target".repeat(400));
+                crate::bot::text_pages::prepare_classic(&mut review, 42, &config).await?;
+                assert!(matches!(review.payload, Payload::TextPage { .. }));
+                review.payload.clone()
+            }
+            ReviewContext::PersistedConfirm => {
+                Payload::Command(CommandPayload::Confirm { id: pending_id })
+            }
+        };
+        crate::core::update_user_state_with_mode(
+            &config,
+            42,
+            7,
+            &context.to_string(),
+            UiMessageMode::Text,
+        )
+        .await;
+        let mut api = telegram_api(None).await?;
+        let token = config.begin_view_update(42);
+        handle_command_callback(
+            &api.bot,
+            ChatId(42),
+            MessageId(7),
+            42,
+            confirmation_button(&review)?,
+            config.clone(),
+            &token,
+        )
+        .await?;
+        let deleted = next_request(&mut api).await?;
+        assert!(deleted["method"]
+            .as_str()
+            .unwrap()
+            .contains("deletemessage"));
+        assert_eq!(deleted["message_id"], 7);
+        let receipt = next_request(&mut api).await?;
+        assert!(receipt.to_string().contains("Команды отправлены"));
+        assert_session(&config, result, 100).await?;
+        assert_receipt(&config, &ha, pending_id).await?;
+        assert_no_more_requests(&mut api).await?;
+    }
     Ok(())
 }
 

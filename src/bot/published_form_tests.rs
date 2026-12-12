@@ -368,6 +368,112 @@ async fn bedroom_temperature(config: &AppConfig) -> Result<Option<f32>> {
 }
 
 #[tokio::test]
+async fn delayed_reviewed_confirmation_preserves_the_new_temperature_form() -> Result<()> {
+    use crate::bot::router::CommandPayload;
+    use crate::core::commands::{self, CommandExecution, CommandSource};
+    use teloxide::types::{InlineKeyboardButtonKind, MessageId};
+
+    for changed_scope in [false, true] {
+        let (config, storage, form) = temperature_menu().await?;
+        let user = config.root_user;
+        sqlx::query("UPDATE devices SET critical=1 WHERE entity_id='light.floor_lamp'")
+            .execute(&config.db)
+            .await?;
+        let CommandExecution::NeedsConfirmation { pending_id } =
+            commands::execute_text(user, true, CommandSource::Text, "переключи Торшер", &config)
+                .await?
+        else {
+            panic!("expected a persisted confirmation")
+        };
+        let review = Payload::Command(CommandPayload::Result { id: pending_id });
+        let result_view = router::router(review.clone(), user, config.clone()).await?;
+        let confirm = result_view
+            .kb
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .find_map(|button| {
+                let InlineKeyboardButtonKind::CallbackData(data) = &button.kind else {
+                    return None;
+                };
+                let payload = Payload::from_string(data).ok()?;
+                matches!(payload, Payload::Command(CommandPayload::ConfirmReviewed { id, .. }) if id == pending_id)
+                    .then_some(payload)
+            })
+            .expect("rendered reviewed confirmation");
+        let (bot, publication) =
+            router::control_tests::mock_telegram_edits(vec![temperature_card_reply()]).await?;
+        super::handlers::update_view(
+            &bot,
+            ChatId(1),
+            MessageId(7),
+            user,
+            result_view,
+            config.clone(),
+        )
+        .await?;
+        tokio::time::timeout(Duration::from_secs(5), publication).await???;
+        assert_eq!(
+            config.sessions.get(&user).unwrap().current_context,
+            review.to_string()
+        );
+
+        // The confirmation key was already issued when navigation reused the message.
+        open_temperature_form(&config, &storage, 8811, form.clone()).await?;
+        assert_eq!(bedroom_temperature(&config).await?, Some(22.0));
+        if changed_scope {
+            sqlx::query("UPDATE devices SET critical=0 WHERE entity_id='light.floor_lamp'")
+                .execute(&config.db)
+                .await?;
+        }
+        for update in if changed_scope {
+            vec![8812]
+        } else {
+            vec![8812, 8813]
+        } {
+            let mut replies = vec![(200, json!({"ok":true,"result":true}))];
+            if !changed_scope {
+                replies.push(temperature_card_reply());
+            }
+            let (bot, server) = router::control_tests::mock_telegram_edits(replies).await?;
+            assert!(dispatch(&config, &bot, &storage, callback(update, confirm.clone())).await?);
+            let requests = tokio::time::timeout(Duration::from_secs(5), server).await???;
+            wait_for_publication(&config).await?;
+            if !changed_scope {
+                let method = requests[1]["method"].as_str().unwrap().to_ascii_lowercase();
+                assert!(method.contains("sendmessage"), "{method}");
+                assert!(requests[1]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Команды отправлены"));
+            }
+            let session = config.sessions.get(&user).unwrap();
+            assert_eq!(session.last_menu_id, 7);
+            assert_eq!(session.current_context, form.to_string());
+            drop(session);
+            assert!(config.published_form_is_current(user));
+        }
+        assert_eq!(
+            config
+                .ha_client
+                .fetch_states_by_ids(&["light.floor_lamp".into()])
+                .await?[0]
+                .state,
+            if changed_scope { "off" } else { "on" },
+        );
+
+        let (bot, input) =
+            router::control_tests::mock_telegram_edits(vec![temperature_card_reply()]).await?;
+        assert!(dispatch(&config, &bot, &storage, text(8814, "23")).await?);
+        tokio::time::timeout(Duration::from_secs(5), input).await???;
+        wait_for_publication(&config).await?;
+        assert_eq!(bedroom_temperature(&config).await?, Some(23.0));
+        config.climate_controls.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn text_cannot_execute_during_a_form_transition() -> Result<()> {
     use super::telegram_message_tests;
 

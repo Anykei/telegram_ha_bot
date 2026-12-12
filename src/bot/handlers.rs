@@ -1096,6 +1096,7 @@ impl QueuedCallbackTemperature {
                 ViewUpdateObservation {
                     cancellation: Some(token),
                     delivered: Some(&mut delivered),
+                    expected_context: None,
                 },
             )
             .await
@@ -1487,46 +1488,83 @@ async fn handle_command_callback(
 ) -> Result<()> {
     match payload {
         CommandPayload::ConfirmReviewed { id, scope } => {
-            let Some(execution) = crate::core::commands::confirm_reviewed_pending(
-                user_id,
-                user_id == config.root_user,
-                id,
-                scope,
-                &config,
+            let Some(generation) = db::admission_generation(user_id, &config.db).await? else {
+                return Ok(());
+            };
+            let Some(execution) = db::user::with_admission(
+                db::user::Admission {
+                    user_id,
+                    generation: generation.clone(),
+                },
+                crate::core::commands::confirm_reviewed_pending(
+                    user_id,
+                    user_id == config.root_user,
+                    id,
+                    scope,
+                    &config,
+                ),
             )
             .await?
             else {
-                let view = router(
+                let Some(context) =
+                    command_result_context(&config, user_id, message_id, id).await?
+                else {
+                    return Ok(());
+                };
+                let mut view = router(
                     Payload::Command(CommandPayload::Result { id }),
                     user_id,
                     config.clone(),
                 )
                 .await?;
-                update_view_cancellable(
+                view.admission_generation = Some(generation);
+                update_view_observed(
                     bot,
                     chat_id,
                     message_id,
                     user_id,
                     view,
                     config,
-                    Some(token),
+                    ViewUpdateObservation {
+                        cancellation: Some(token),
+                        delivered: None,
+                        expected_context: Some(&context),
+                    },
                 )
                 .await?;
                 return Ok(());
             };
-            {
-                // Keep a delayed DELETE from removing a newer screen edited
-                // into the same anchor while this result was being delivered.
+            let replace_command_view = {
                 let ui_lock = config.ui_lock_for(user_id);
                 let _guard = tokio::select! {
                     biased;
                     _ = token.cancelled() => return Ok(()),
                     guard = ui_lock.lock() => guard,
                 };
+                let current = command_result_context(&config, user_id, message_id, id).await?;
+                if chat_id.0 != user_id as i64
+                    || !db::user::admission_is_current(user_id, &generation, &config.db).await?
+                {
+                    return Ok(());
+                }
                 if token.is_cancelled() {
                     return Ok(());
                 }
-                let _ = bot.delete_message(chat_id, message_id).await;
+                if current.is_some_and(|context| {
+                    is_current_session(&config, user_id, message_id, &context)
+                }) {
+                    let form =
+                        FormDelivery::capture(&config, user_id, &generation, Some(message_id));
+                    let deleted = bot.delete_message(chat_id, message_id).await;
+                    form.observe(&deleted).await;
+                    true
+                } else {
+                    false
+                }
+            };
+            if !replace_command_view {
+                return send_saved_command_receipt(bot, chat_id, user_id, id, generation, config)
+                    .await;
             }
             apply_command_execution_cancellable(
                 bot,
@@ -1598,6 +1636,64 @@ async fn handle_command_callback(
         }
     }
 
+    Ok(())
+}
+
+async fn command_result_context(
+    config: &AppConfig,
+    user_id: u64,
+    message_id: MessageId,
+    pending_id: i64,
+) -> Result<Option<String>> {
+    let Some(context) = config.sessions.get(&user_id).and_then(|session| {
+        (session.last_menu_id == message_id.0).then(|| session.current_context.clone())
+    }) else {
+        return Ok(None);
+    };
+    let matches_command = matches!(
+        current_input_payload(config, user_id)
+            .await?
+            .map(|payload| payload.for_refresh()),
+        Some(Payload::Command(CommandPayload::Result { id })) if id == pending_id
+    );
+    Ok(
+        (matches_command && is_current_session(config, user_id, message_id, &context))
+            .then_some(context),
+    )
+}
+
+async fn send_saved_command_receipt(
+    bot: &Bot,
+    chat_id: ChatId,
+    user_id: u64,
+    pending_id: i64,
+    generation: String,
+    config: Arc<AppConfig>,
+) -> Result<()> {
+    let pending = db::pending_commands::get_pending(pending_id, user_id, &config.db).await?;
+    let mut displayed_resources = Vec::new();
+    let (text, _) = crate::core::commands::pending_result_text_tracked(
+        user_id,
+        pending.as_ref(),
+        &generation,
+        &config,
+        |source| displayed_resources.push(source),
+    )
+    .await?;
+    for message in super::text_pages::split_message(&text) {
+        apply_command_execution(
+            bot,
+            chat_id,
+            user_id,
+            CommandExecution::Done {
+                message,
+                displayed_resources: displayed_resources.clone(),
+                admission_generation: generation.clone(),
+            },
+            config.clone(),
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -3313,6 +3409,7 @@ pub(crate) async fn update_view_cancellable(
         ViewUpdateObservation {
             cancellation,
             delivered: None,
+            expected_context: None,
         },
     )
     .await
@@ -3321,6 +3418,7 @@ pub(crate) async fn update_view_cancellable(
 struct ViewUpdateObservation<'a> {
     cancellation: Option<&'a tokio_util::sync::CancellationToken>,
     delivered: Option<&'a mut bool>,
+    expected_context: Option<&'a str>,
 }
 
 async fn update_view_observed(
@@ -3333,6 +3431,7 @@ async fn update_view_observed(
     ViewUpdateObservation {
         cancellation,
         mut delivered,
+        expected_context,
     }: ViewUpdateObservation<'_>,
 ) -> anyhow::Result<()> {
     let Some(generation) = view_admission(&view, &config, user_id, chat_id).await? else {
@@ -3348,6 +3447,8 @@ async fn update_view_observed(
         let guard = ui_lock.lock().await;
         if cancellation.is_some_and(|token| token.is_cancelled())
             || !db::user::admission_is_current(user_id, &generation, &config.db).await?
+            || expected_context
+                .is_some_and(|context| !is_current_session(&config, user_id, message_id, context))
         {
             return Ok(());
         }

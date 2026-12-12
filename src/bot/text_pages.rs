@@ -59,6 +59,10 @@ pub fn text_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
+pub(super) fn split_message(text: &str) -> Vec<String> {
+    split_text(text, TEXT_LIMIT)
+}
+
 /// Prefer line boundaries, preserve all whitespace and never split a UTF-8 character.
 fn split_text(text: &str, limit: usize) -> Vec<String> {
     let mut rest = text;
