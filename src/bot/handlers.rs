@@ -92,13 +92,13 @@ pub async fn handle_command(
 ) -> Result<()> {
     let user_id = msg.from.as_ref().context("User missing")?.id.0;
     let chat_id = msg.chat.id;
+    let _form_transition = config.begin_form_transition(user_id);
     config.cancel_view_update(user_id);
     let cancelled_state = if matches!(cmd, Command::Cancel | Command::Classic | Command::Html) {
         dialogue.get().await?.unwrap_or_default()
     } else {
         State::Idle
     };
-    close_input_form(&config, user_id, &dialogue).await?;
 
     log::info!("Processing command {:?} for user {}", cmd, user_id);
 
@@ -177,10 +177,14 @@ pub async fn handle_command(
         }
         Command::Start => {
             db::command_choices::cancel_all(user_id, &config.db).await?;
-            if let Some(session) = config.sessions.get(&user_id) {
-                let _ = bot
-                    .delete_message(chat_id, MessageId(session.last_menu_id))
-                    .await;
+            let message = config
+                .sessions
+                .get(&user_id)
+                .map(|s| MessageId(s.last_menu_id));
+            if let Some(message) = message {
+                if bot.delete_message(chat_id, message).await.is_ok() {
+                    close_input_form(&config, user_id, &dialogue).await?;
+                }
             }
 
             let view = router(Payload::Home, user_id, config.clone()).await?;
@@ -732,6 +736,8 @@ pub async fn handle_callback(
     config: Arc<AppConfig>,
     dialogue: MyDialogue,
 ) -> Result<()> {
+    let user_id = q.from.id.0;
+    let form_transition = config.begin_form_transition(user_id);
     if super::html_ui::is_widget(&q) {
         let Some(data) = super::html_ui::resolve(&bot, &q, &config).await? else {
             return Ok(());
@@ -739,7 +745,6 @@ pub async fn handle_callback(
         q.data = Some(data);
     }
     let data = q.data.as_ref().context("No callback data")?;
-    let user_id = q.from.id.0;
     let msg = q.message.as_ref().context("Message missing")?;
 
     // 2. Декодирование (Infallible logic)
@@ -796,7 +801,6 @@ pub async fn handle_callback(
         }
     }
     config.cancel_view_update(user_id);
-    close_input_form(&config, user_id, &dialogue).await?;
     config
         .active_dialogues
         .entry(user_id)
@@ -913,6 +917,7 @@ pub async fn handle_callback(
                 .await
             }
             .await;
+            drop(form_transition);
             config.finish_view_update(user_id, &token);
             if let Err(error) = result {
                 log::warn!("Device view update failed for user {}: {}", user_id, error);
@@ -954,6 +959,7 @@ pub async fn handle_callback(
             if result.is_err() && !token.is_cancelled() {
                 let _ = send_command_help(&bot, chat_id, user_id, &config, Some("Command unavailable. Check states / Команда недоступна. Проверьте состояния.")).await;
             }
+            drop(form_transition);
             config.finish_view_update(user_id, &token);
         });
         return Ok(());
@@ -1031,6 +1037,7 @@ pub async fn handle_callback(
                     }
                 }
             }
+            drop(form_transition);
             config.finish_view_update(user_id, &token);
         });
         return Ok(());
@@ -1065,6 +1072,7 @@ pub async fn handle_callback(
             .await
         }
         .await;
+        drop(form_transition);
         config.finish_view_update(user_id, &token);
         if let Some(rendered) = video_rendered {
             let _ = rendered.send(());
@@ -2643,16 +2651,17 @@ async fn publish_form(
     }
     if let Some(state) = state {
         dialogue.update(state).await?;
-        config.dialogue_generations.insert(
-            user_id,
-            DialogueAdmission {
-                generation: generation.to_owned(),
-                form: Some(PublishedForm {
-                    message: message_id.0,
-                    context: context.to_owned(),
-                }),
-            },
-        );
+        let mut admission = config
+            .dialogue_generations
+            .entry(user_id)
+            .or_insert_with(|| DialogueAdmission::new(generation.to_owned()));
+        if admission.generation != generation {
+            *admission = DialogueAdmission::new(generation.to_owned());
+        }
+        admission.form = Some(PublishedForm {
+            message: message_id.0,
+            context: context.to_owned(),
+        });
     } else if config.clear_form_binding(user_id) && dialogue.get().await?.is_some() {
         dialogue.exit().await?;
     }

@@ -133,6 +133,12 @@ pub fn schema() -> UpdateHandler<anyhow::Error> {
                 }
                 _ => {}
             }
+            if config.form_transition_is_pending(user_id, &generation)
+                && matches!(&update.kind, UpdateKind::Message(msg)
+                    if msg.text().is_some_and(|text| !text.trim_start().starts_with('/')))
+            {
+                return None;
+            }
             let same = config
                 .dialogue_generations
                 .get(&user_id)
@@ -167,13 +173,9 @@ pub fn schema() -> UpdateHandler<anyhow::Error> {
                 }
             }
             if !same {
-                config.dialogue_generations.insert(
-                    user_id,
-                    DialogueAdmission {
-                        generation: generation.clone(),
-                        form: None,
-                    },
-                );
+                config
+                    .dialogue_generations
+                    .insert(user_id, DialogueAdmission::new(generation.clone()));
             }
             if let Err(error) = db::user_display::capture(
                 user_id,

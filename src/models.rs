@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::ha::HomeAssistantClient;
@@ -40,6 +41,25 @@ impl UserSession {
 pub struct DialogueAdmission {
     pub(crate) generation: String,
     pub(crate) form: Option<PublishedForm>,
+    form_transitions: Arc<AtomicUsize>,
+}
+
+impl DialogueAdmission {
+    pub(crate) fn new(generation: String) -> Self {
+        Self {
+            generation,
+            form: None,
+            form_transitions: Arc::default(),
+        }
+    }
+}
+
+pub(crate) struct FormTransition(Arc<AtomicUsize>);
+
+impl Drop for FormTransition {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 pub(crate) struct PublishedForm {
@@ -107,6 +127,24 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
+    pub(crate) fn begin_form_transition(&self, user: u64) -> Option<FormTransition> {
+        let admission = self.dialogue_generations.get(&user)?;
+        if !crate::db::user::request_admission_matches(user, &admission.generation) {
+            return None;
+        }
+        admission.form_transitions.fetch_add(1, Ordering::AcqRel);
+        Some(FormTransition(admission.form_transitions.clone()))
+    }
+
+    pub(crate) fn form_transition_is_pending(&self, user: u64, generation: &str) -> bool {
+        self.dialogue_generations
+            .get(&user)
+            .is_some_and(|admission| {
+                admission.generation == generation
+                    && admission.form_transitions.load(Ordering::Acquire) != 0
+            })
+    }
+
     pub(crate) fn published_form_is_current(&self, user: u64) -> bool {
         let Some(admission) = self.dialogue_generations.get(&user) else {
             return false;

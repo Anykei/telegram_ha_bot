@@ -429,18 +429,19 @@ pub async fn with_admission<F: std::future::Future>(admission: Admission, future
     REQUEST_ADMISSION.scope(admission, future).await
 }
 
+pub(crate) fn request_admission_matches(user_id: u64, generation: &str) -> bool {
+    REQUEST_ADMISSION
+        .try_with(|request| request.user_id != user_id || request.generation == generation)
+        .unwrap_or(true)
+}
+
 pub async fn admission_generation(user_id: u64, pool: &SqlitePool) -> Result<Option<String>> {
     let current: Option<String> =
         sqlx::query_scalar("SELECT admission_generation FROM users WHERE id = ?")
             .bind(user_id as i64)
             .fetch_optional(pool)
             .await?;
-    let revoked = REQUEST_ADMISSION
-        .try_with(|request| {
-            request.user_id == user_id && current.as_ref() != Some(&request.generation)
-        })
-        .unwrap_or(false);
-    Ok(if revoked { None } else { current })
+    Ok(current.filter(|generation| request_admission_matches(user_id, generation)))
 }
 
 pub async fn admission_is_current(
