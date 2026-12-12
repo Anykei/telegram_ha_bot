@@ -405,9 +405,9 @@ impl CameraPreRollRegistry {
             self.archive_attempts
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
-        // Clone the selected packet references before waiting for native capacity.
+        // Copy the selected packets before waiting for native capacity.
         // Buffer eviction or owner replacement cannot discard this accepted head.
-        let (parameters, input_time_base, fallback_duration, mut packets, partial_from_cache) =
+        let (parameters, input_time_base, fallback_duration, packets, partial_from_cache) =
             self.select_packets(camera_id, seconds, trigger_at, end_at)?;
         let from = packets
             .first()
@@ -422,7 +422,7 @@ impl CameraPreRollRegistry {
                 parameters,
                 input_time_base,
                 fallback_duration,
-                &mut packets,
+                packets,
             )
         };
         let write_result = if archive {
@@ -481,37 +481,28 @@ impl CameraPreRollRegistry {
         let requested_start_at = trigger_at - ChronoDuration::seconds(i64::from(seconds));
         let min_wall_at =
             requested_start_at - ChronoDuration::seconds(i64::from(BUFFER_KEYFRAME_GRACE_S));
-        let mut packets = buffer
-            .packets
-            .iter()
-            .filter(|packet| {
-                packet.captured_wall_at >= min_wall_at && packet.captured_wall_at <= end_at
+        let window = buffer.packets.iter().enumerate().filter(|(_, packet)| {
+            packet.captured_wall_at >= min_wall_at && packet.captured_wall_at <= end_at
+        });
+        if window.clone().next().is_none() {
+            return Err(anyhow!("pre-roll buffer has no packets yet"));
+        }
+        let (start_index, first) = window
+            .clone()
+            .rfind(|(_, packet)| {
+                packet.packet.is_key() && packet.captured_wall_at <= requested_start_at
             })
-            .map(|packet| SelectedPacket {
+            .or_else(|| window.clone().find(|(_, packet)| packet.packet.is_key()))
+            .ok_or_else(|| anyhow!("pre-roll buffer has no keyframe in requested window"))?;
+        let partial = first.captured_wall_at > requested_start_at;
+        let packets = window
+            .skip_while(|(index, _)| *index < start_index)
+            .map(|(_, packet)| SelectedPacket {
                 packet: packet.packet.clone(),
                 captured_at: packet.captured_at,
                 captured_wall_at: packet.captured_wall_at,
             })
-            .collect::<Vec<_>>();
-
-        if packets.is_empty() {
-            return Err(anyhow!("pre-roll buffer has no packets yet"));
-        }
-
-        let start_index = packets
-            .iter()
-            .enumerate()
-            .filter(|(_, packet)| {
-                packet.packet.is_key() && packet.captured_wall_at <= requested_start_at
-            })
-            .map(|(index, _)| index)
-            .next_back()
-            .or_else(|| packets.iter().position(|packet| packet.packet.is_key()))
-            .ok_or_else(|| anyhow!("pre-roll buffer has no keyframe in requested window"))?;
-        let partial = packets[start_index].captured_wall_at > requested_start_at;
-        if start_index > 0 {
-            packets.drain(..start_index);
-        }
+            .collect();
 
         Ok((
             parameters,
@@ -782,7 +773,7 @@ fn write_packets_to_mp4(
     parameters: codec::Parameters,
     input_time_base: Rational,
     fallback_packet_duration: i64,
-    packets: &mut [SelectedPacket],
+    packets: Vec<SelectedPacket>,
 ) -> Result<PacketWriteResult> {
     if packets.is_empty() {
         return Err(anyhow!("pre-roll packet list is empty"));
@@ -827,7 +818,7 @@ fn write_packets_to_mp4(
 
     for selected in packets {
         crate::core::cameras::check_native_cancelled()?;
-        let mut packet = selected.packet.clone();
+        let mut packet = selected.packet;
         if let Some(pts) = packet.pts() {
             packet.set_pts(Some(pts.saturating_sub(base_ts).max(0)));
         }
@@ -987,6 +978,60 @@ mod tests {
     const MIB: usize = 1024 * 1024;
     fn packet(size: usize) -> ffmpeg::Packet {
         ffmpeg::Packet::copy(&vec![0; size])
+    }
+
+    #[test]
+    fn pre_roll_selects_keyframe_and_preserves_capture_order() -> Result<()> {
+        let registry = CameraPreRollRegistry::new();
+        registry.apply_limits(&[(1, 15)], MIB, MIB)?;
+        let writer = registry.new_writer(1)?;
+        writer.configure(codec::Parameters::new(), Rational::new(1, 1), 1);
+        let wall = Utc::now();
+        let clock = Instant::now();
+        {
+            let mut buffer = writer.inner.lock().unwrap();
+            for (index, (offset, key)) in [
+                (0, false),
+                (2, true),
+                (4, false),
+                (5, true),
+                (6, false),
+                (11, false),
+                (7, true),
+                (8, false),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut packet = packet(1);
+                packet.set_pts(Some(offset));
+                if key {
+                    packet.set_flags(ffmpeg::packet::Flags::KEY);
+                }
+                buffer.packets.push_back(BufferedPacket {
+                    packet,
+                    captured_at: clock + Duration::from_secs(index as u64),
+                    captured_wall_at: wall + ChronoDuration::seconds(offset),
+                    size: 1,
+                });
+                buffer.bytes += 1;
+            }
+        }
+        let trigger = wall + ChronoDuration::seconds(10);
+        for (request, expected_pts, expected_partial) in [
+            (4, &[5, 6, 7, 8][..], false),
+            (9, &[2, 4, 5, 6, 7, 8][..], true),
+        ] {
+            let (_, _, _, packets, partial) =
+                registry.select_packets(1, request, trigger, trigger)?;
+            let pts: Vec<_> = packets
+                .iter()
+                .map(|packet| packet.packet.pts().unwrap())
+                .collect();
+            assert_eq!(pts, expected_pts);
+            assert_eq!(partial, expected_partial);
+        }
+        Ok(())
     }
 
     #[test]
