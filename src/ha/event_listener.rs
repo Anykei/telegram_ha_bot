@@ -319,12 +319,19 @@ async fn run_connection(
                 let Some((event, change)) = read_state_change(&value["event"], received_at) else {
                     continue;
                 };
+                let attributes_only =
+                    change.current.is_some() && event.old_state == event.new_state;
                 let previous = changes_during_sync.get(&event.entity_id);
                 if !change.is_older_than(previous.and_then(|delta| delta.updated_at)) {
                     change.apply(&mut states.view.write().await.by_entity, &event.entity_id);
                     if snapshot.is_some() {
                         changes_during_sync.insert(event.entity_id.clone(), change);
                     }
+                }
+                // The notification processor skips unchanged states. Keep their live
+                // metadata here without consuming capacity needed for real transitions.
+                if attributes_only {
+                    continue;
                 }
                 let forwarding_at = Instant::now();
                 if !forward_event(tx, event, cancel).await {
@@ -798,6 +805,89 @@ mod tests {
         }
         sender.await.unwrap();
         assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn attributes_do_not_delay_the_next_visible_state_behind_a_full_queue() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let cancel = CancellationToken::new();
+        let _cancel_on_return = cancel.clone().drop_guard();
+        let states = Arc::new(CurrentStates::default());
+        let (tx, mut rx) = mpsc::channel(1);
+        let worker = spawn_event_listener(
+            format!("http://{}", listener.local_addr()?),
+            "test-token".into(),
+            cancel.clone(),
+            tx,
+            states.clone(),
+        );
+
+        timeout(Duration::from_secs(5), async {
+            let mut socket = subscribe(&listener).await?;
+            allow_subscription(&mut socket).await?;
+            send_snapshot(
+                &mut socket,
+                json!([{"entity_id":"binary_sensor.door","state":"off"}]),
+            )
+            .await?;
+            wait_until_fresh(&states, true).await;
+            let change = |old, new, class| {
+                json!({
+                    "type": "event", "id": SUBSCRIBE_ID, "event": {
+                        "event_type": "state_changed",
+                        "data": {"entity_id": "binary_sensor.door", "old_state": {"state": old},
+                            "new_state": {"state": new, "attributes": {"device_class": class}}}
+                    }
+                })
+            };
+            send(&mut socket, change("off", "on", "door")).await?;
+            while rx.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            send(&mut socket, change("on", "on", "garage_door")).await?;
+            send(&mut socket, change("on", "on", "window")).await?;
+            timeout(Duration::from_secs(1), async {
+                while states.read().await.by_entity["binary_sensor.door"]
+                    .device_class
+                    .as_deref()
+                    != Some("window")
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .context("The full event queue blocked attribute updates in the live cache")?;
+            send(&mut socket, change("on", "off", "window")).await?;
+            timeout(Duration::from_secs(1), async {
+                while states.read().await.by_entity["binary_sensor.door"].state != "off" {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .context("The next transition did not reach the live cache")?;
+
+            assert_eq!(rx.len(), 1);
+            assert_eq!(
+                rx.recv()
+                    .await
+                    .context("Missing first transition")?
+                    .new_state,
+                "on"
+            );
+            assert_eq!(
+                rx.recv()
+                    .await
+                    .context("Missing second transition")?
+                    .new_state,
+                "off"
+            );
+            assert!(rx.try_recv().is_err());
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        cancel.cancel();
+        worker.await?;
+        Ok(())
     }
 
     #[tokio::test]
