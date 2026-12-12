@@ -33,6 +33,7 @@ use crate::models::{AppConfig, DialogueAdmission, PublishedForm};
 
 pub type MyDialogue = Dialogue<State, InMemStorage<State>>;
 
+const TELEGRAM_PHOTO_UPLOAD_LIMIT_BYTES: usize = 10_000_000;
 const TELEGRAM_STANDARD_UPLOAD_LIMIT_BYTES: u64 = 50_000_000;
 const TELEGRAM_MIN_COMPRESSED_VIDEO_BYTES: u64 = 500_000;
 const TELEGRAM_PHOTO_CAPTION_LIMIT_CHARS: usize = 1024;
@@ -1397,6 +1398,31 @@ impl CameraDeliveryAccess {
     }
 }
 
+async fn photo_within_telegram_limits(bytes: Vec<u8>) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        bytes.len() <= TELEGRAM_PHOTO_UPLOAD_LIMIT_BYTES,
+        "размер кадра превышает лимит Telegram для фото (10 МБ)"
+    );
+    crate::core::cameras::run_local_media_job(move || {
+        let (width, height) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format()
+            .context("не удалось определить формат кадра")?
+            .into_dimensions()
+            .context("не удалось определить размеры кадра")?;
+        let (width, height) = (u64::from(width), u64::from(height));
+        anyhow::ensure!(
+            width + height <= 10_000,
+            "сумма ширины и высоты кадра {width}×{height} превышает 10 000 пикселей"
+        );
+        anyhow::ensure!(
+            width.min(height) > 0 && width.max(height) <= 20 * width.min(height),
+            "пропорции кадра {width}×{height} превышают лимит Telegram для фото (20:1)"
+        );
+        Ok(bytes)
+    })
+    .await
+}
+
 async fn send_camera_snapshot(
     bot: &Bot,
     chat_id: ChatId,
@@ -1468,6 +1494,28 @@ async fn send_camera_snapshot(
         }
     };
 
+    let bytes = match photo_within_telegram_limits(bytes).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            access.check().await?;
+            let reason = error.to_string();
+            let _ = log_activity(
+                config,
+                Some(user_id),
+                "camera",
+                "camera",
+                Some(&camera.id.to_string()),
+                "snapshot_send",
+                "error",
+                Some(&reason),
+            )
+            .await;
+            access.check().await?;
+            bot.send_message(chat_id, format!("Не удалось отправить снимок: {reason}"))
+                .await?;
+            return Ok(());
+        }
+    };
     access.check().await?;
     match bot
         .send_photo(chat_id, InputFile::memory(bytes))
@@ -5741,6 +5789,14 @@ mod video_delivery_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn snapshot_photo_upload_checks_byte_limit_before_dimensions() {
+        let error = photo_within_telegram_limits(vec![0; TELEGRAM_PHOTO_UPLOAD_LIMIT_BYTES + 1])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("10 МБ"));
+    }
 
     #[tokio::test]
     async fn live_refresh_updates_the_visible_classic_home_text_page() -> Result<()> {
