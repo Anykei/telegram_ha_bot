@@ -405,9 +405,14 @@ async fn pending_confirmation_lists_only_currently_authorized_active_targets() -
     assert!(review.text.contains("• Свет"));
     assert_eq!(review.displayed_resources.len(), 2);
 
-    db::access::set_device_access(42, "light.bedroom", false, false, &config.db).await?;
+    db::devices::set_manual_alias(3, "Новая люстра", &config.db).await?;
+    let review = router(route.clone(), 42, config.clone()).await?;
+    assert!(review.text.contains("⚠ Новая люстра"));
+    assert!(!review.text.contains("⚠ Люстра"));
+
+    db::access::set_device_access(42, "light.bedroom", false, true, &config.db).await?;
     let review = router(route, 42, config.clone()).await?;
-    assert!(!review.text.contains("Люстра"));
+    assert!(!review.text.contains("Новая люстра"));
     assert!(review.text.contains("• Свет"));
     assert!(review.text.contains("Сейчас недоступно целей: 1"));
     assert!(matches!(
@@ -444,7 +449,12 @@ async fn long_pending_confirmation_keeps_its_classic_pager() -> anyhow::Result<(
         &config.db,
     )
     .await?;
-    let first = router(Payload::Command(CommandPayload::Result { id }), 42, config.clone()).await?;
+    let first = router(
+        Payload::Command(CommandPayload::Result { id }),
+        42,
+        config.clone(),
+    )
+    .await?;
     let Payload::TextPage { screen, page: 0 } = first.payload else {
         panic!("Long confirmation must start on the first text page");
     };

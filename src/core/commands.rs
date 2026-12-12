@@ -749,19 +749,31 @@ async fn capture_critical_consents(
         _ => return Ok(Vec::new()),
     };
     let mut consents = Vec::new();
-    for id in ids {
-        let device = db::devices::get_device_by_id(id, &config.db)
-            .await?
-            .context("Device missing")?;
-        if db::devices::is_device_critical(&device.entity_id, &config.db).await? {
+    for (id, entity_id, critical) in critical_target_snapshot(&ids, &config.db).await? {
+        let entity_id = entity_id.context("Device missing")?;
+        if critical {
             consents.push(CriticalConsent::new(
                 id,
-                device.entity_id,
+                entity_id,
                 action.to_device_action(),
             ));
         }
     }
     Ok(consents)
+}
+
+async fn critical_target_snapshot(
+    ids: &[i64],
+    pool: &sqlx::SqlitePool,
+) -> Result<Vec<(i64, Option<String>, bool)>> {
+    Ok(sqlx::query_as(
+        "SELECT requested.value, device.entity_id, COALESCE(device.critical, 0)
+         FROM json_each(?) requested LEFT JOIN devices device ON device.id = requested.value
+         ORDER BY requested.key",
+    )
+    .bind(serde_json::to_string(ids)?)
+    .fetch_all(pool)
+    .await?)
 }
 
 async fn requires_critical_confirmation(
@@ -770,20 +782,18 @@ async fn requires_critical_confirmation(
 ) -> Result<bool> {
     match intent {
         CommandIntent::MultiDeviceAction { device_ids, .. } => {
-            for id in device_ids {
-                if let Some(device) = db::devices::get_device_by_id(*id, &config.db).await? {
-                    if db::devices::is_device_critical(&device.entity_id, &config.db).await? {
-                        return Ok(true);
-                    }
-                }
-            }
-            Ok(false)
+            Ok(critical_target_snapshot(device_ids, &config.db)
+                .await?
+                .iter()
+                .any(|(_, _, critical)| *critical))
         }
         CommandIntent::DeviceAction { device_id, .. } => {
-            let device = db::devices::get_device_by_id(*device_id, &config.db)
+            let (_, _, critical) = critical_target_snapshot(&[*device_id], &config.db)
                 .await?
+                .into_iter()
+                .find(|(_, entity_id, _)| entity_id.is_some())
                 .context("устройство не найдено")?;
-            db::devices::is_device_critical(&device.entity_id, &config.db).await
+            Ok(critical)
         }
         _ => Ok(false),
     }
@@ -1173,9 +1183,7 @@ async fn load_command_device_candidates(
             entity_id: row.get("entity_id"),
             alias: row.get("alias"),
         };
-        if !db::access::can_view_device(user_id, is_admin, device.id, &config.db).await?
-            || !db::access::can_control_device(user_id, is_admin, device.id, &config.db).await?
-        {
+        if !db::access::can_control_device(user_id, is_admin, device.id, &config.db).await? {
             continue;
         }
 
@@ -1552,8 +1560,7 @@ pub async fn choose_target(
             remaining,
         } => {
             anyhow::ensure!(
-                db::access::can_view_device(user, admin, target, &config.db).await?
-                    && db::access::can_control_device(user, admin, target, &config.db).await?,
+                db::access::can_control_device(user, admin, target, &config.db).await?,
                 "Access revoked / Доступ отозван"
             );
             if !resolved.contains(&target) {
