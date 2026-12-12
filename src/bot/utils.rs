@@ -31,18 +31,7 @@ pub async fn delete_message_after(bot: Bot, chat_id: ChatId, msg_id: MessageId, 
 
 pub mod md {
     pub fn plain(text: &str) -> String {
-        let mut escaped = String::with_capacity(text.len() * 2);
-        for c in text.chars() {
-            match c {
-                '_' | '*' | '[' | ']' | '(' | ')' | '~' | '`' | '>' | '#' | '+' | '-' | '='
-                | '|' | '{' | '}' | '.' | '!' => {
-                    escaped.push('\\');
-                    escaped.push(c);
-                }
-                _ => escaped.push(c),
-            }
-        }
-        escaped
+        teloxide::utils::markdown::escape(text)
     }
 
     pub fn bold(text: &str) -> String {
@@ -70,5 +59,7 @@ mod tests {
     fn markdown_helpers_escape_inner_text() {
         assert_eq!(md::bold("A_B"), "*A\\_B*");
         assert_eq!(md::italic("10.5"), "_10\\.5_");
+        assert_eq!(md::bold(r"A\*B\"), r"*A\\\*B\\*");
+        assert_eq!(md::italic(r"A\"), r"_A\\_");
     }
 }

@@ -1596,6 +1596,66 @@ async fn mock_telegram_responses(
     Ok((teloxide::Bot::new("123:test").set_api_url(api_url), server))
 }
 
+#[tokio::test]
+async fn classic_photo_caption_preserves_literal_backslashes_on_send_and_edit() -> anyhow::Result<()>
+{
+    let (config, _) = setup().await?;
+    let (bot, server) = mock_telegram_edits(vec![
+        (200, telegram_message(7, true)),
+        (200, telegram_message(7, true)),
+    ])
+    .await?;
+    let chat = teloxide::types::ChatId(42);
+    let view = View {
+        text: r"Имя \*свет\".into(),
+        image: Some(crate::bot::utils::UI_PLACEHOLDER_BYTES.to_vec()),
+        ..Default::default()
+    };
+    assert!(
+        crate::bot::handlers::send_new_view_inner(
+            &bot,
+            chat,
+            42,
+            view.clone(),
+            config.clone(),
+            None,
+        )
+        .await?
+    );
+    crate::bot::handlers::update_view_cancellable(
+        &bot,
+        chat,
+        teloxide::types::MessageId(7),
+        42,
+        view,
+        config,
+        None,
+    )
+    .await?;
+
+    let requests = server.await??;
+    let expected = r"Имя \\\*свет\\";
+    assert!(requests[0]["method"]
+        .as_str()
+        .unwrap()
+        .to_lowercase()
+        .contains("sendphoto"));
+    let send = requests[0]["multipart"].as_str().unwrap();
+    assert!(send.contains("name=\"parse_mode\"\r\n\r\nMarkdownV2\r\n"));
+    assert!(send.contains(expected));
+    assert!(requests[1]["method"]
+        .as_str()
+        .unwrap()
+        .to_lowercase()
+        .contains("editmessagemedia"));
+    let edit = requests[1]["multipart"].as_str().unwrap();
+    let media = edit.split("name=\"media\"\r\n\r\n").nth(1).unwrap();
+    let media: serde_json::Value = serde_json::from_str(media.lines().next().unwrap())?;
+    assert_eq!(media["parse_mode"], "MarkdownV2");
+    assert!(media["caption"].as_str().unwrap().contains(expected));
+    Ok(())
+}
+
 fn graph_update_view() -> View {
     View {
         // Keep these retry/cancellation fixtures in Telegram's text fallback.
