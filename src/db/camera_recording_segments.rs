@@ -448,6 +448,45 @@ pub async fn begin_derivative_writer(
     Ok(writer)
 }
 
+pub async fn begin_reader(
+    camera_id: i64,
+    session_id: i64,
+    segment_id: i64,
+    source_path: &str,
+    pool: &SqlitePool,
+) -> Result<Option<i64>> {
+    anyhow::ensure!(
+        safe_relative_path(source_path),
+        "Unsafe recording source path"
+    );
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let id = sqlx::query_scalar(
+        "INSERT INTO recording_readers(path) \
+         SELECT f.path FROM camera_recording_segments s \
+         JOIN camera_recording_sessions r ON r.id=s.session_id AND r.camera_id=s.camera_id \
+         JOIN recording_files f ON f.path=s.file_path AND f.segment_id=s.id AND f.session_id=r.id \
+         WHERE s.id=? AND s.session_id=? AND s.camera_id=? AND f.path=? AND f.delete_pending=0 \
+           AND s.status='ready' AND s.deleted_at IS NULL AND r.deleted_at IS NULL \
+         RETURNING id",
+    )
+    .bind(segment_id)
+    .bind(session_id)
+    .bind(camera_id)
+    .bind(source_path)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+pub async fn finish_reader(id: i64, pool: &SqlitePool) -> Result<()> {
+    sqlx::query("DELETE FROM recording_readers WHERE id=?")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub async fn finish_writer(id: i64, pool: &SqlitePool) -> Result<()> {
     sqlx::query("DELETE FROM recording_writers WHERE id=?")
         .bind(id)

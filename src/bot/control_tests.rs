@@ -1502,7 +1502,7 @@ pub(crate) async fn mock_telegram_edits(
     mock_telegram_responses(responses, None).await
 }
 
-async fn mock_telegram_responses(
+pub(crate) async fn mock_telegram_responses(
     responses: Vec<(u16, serde_json::Value)>,
     pause_first: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 ) -> anyhow::Result<(

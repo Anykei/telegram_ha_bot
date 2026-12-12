@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::{json, Value};
+use std::path::Path;
 
 fn message(id: i32) -> Value {
     json!({"ok":true,"result":{"message_id":id,"date":1_700_000_000,"chat":{"id":42,"type":"private"},"text":"ok"}})
@@ -21,7 +22,7 @@ async fn archive_fixture(config: &AppConfig, root: &Path, total: i64, present: i
         .execute(&config.db)
         .await?
         .last_insert_rowid();
-    let session = sqlx::query("INSERT INTO camera_recording_sessions(event_group_id,rule_id,camera_id,trigger_summary,status,first_event_at,last_event_at,stop_after_at,expires_at) VALUES('video-test',?,1,'Test','completed',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,datetime('now','+1 day'))").bind(rule).execute(&config.db).await?.last_insert_rowid();
+    let session = sqlx::query("INSERT INTO camera_recording_sessions(event_group_id,rule_id,camera_id,trigger_summary,status,first_event_at,last_event_at,stop_after_at,expires_at) VALUES('video-test',?,1,'Test','ready',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,datetime('now','+1 day'))").bind(rule).execute(&config.db).await?.last_insert_rowid();
     for index in 0..total {
         let path = format!("{index}.mp4");
         if index < present {
@@ -31,8 +32,9 @@ async fn archive_fixture(config: &AppConfig, root: &Path, total: i64, present: i
                 crate::bot::utils::UI_PLACEHOLDER_BYTES,
             )?;
         }
-        sqlx::query("INSERT INTO camera_recording_segments(session_id,camera_id,segment_index,file_path,duration_s,status,expires_at) VALUES(?,1,?,?,10,'ready',datetime('now','+1 day'))")
-            .bind(session).bind(index).bind(&path).execute(&config.db).await?;
+        let segment = sqlx::query("INSERT INTO camera_recording_segments(session_id,camera_id,segment_index,file_path,duration_s,status,expires_at) VALUES(?,1,?,?,10,'ready',datetime('now','+1 day'))")
+            .bind(session).bind(index).bind(&path).execute(&config.db).await?.last_insert_rowid();
+        db::camera_recording_segments::register_paths(segment, &[path], &config.db).await?;
     }
     Ok(session)
 }
@@ -131,10 +133,13 @@ async fn archive_delivery_reports_partial_success_and_keeps_source_files() -> Re
     let (bot, server) = crate::bot::router::control_tests::mock_telegram_edits(vec![
         (200, message(700)),
         (200, message(701)),
-        (200, message(702)),
+        (
+            400,
+            json!({"ok":false,"error_code":400,"description":"Bad Request: failed to deliver notice"}),
+        ),
     ])
     .await?;
-    let outcome = send_recording_all(&bot, ChatId(42), 42, 1, session, &config, &access).await?;
+    let outcome = send_recording_all(&bot, ChatId(42), session, &access).await?;
     assert_eq!(
         outcome,
         VideoOutcome {
@@ -155,9 +160,64 @@ async fn archive_delivery_reports_partial_success_and_keeps_source_files() -> Re
             .count(),
         2
     );
+    assert!(requests[2]["method"]
+        .as_str()
+        .unwrap()
+        .contains("SendMessage"));
     assert!(root.join("0.mp4").exists());
     assert!(root.join("1.mp4").exists());
     std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn archive_video_stays_on_disk_until_telegram_request_finishes() -> Result<()> {
+    let storage = crate::core::cameras::TemporaryMedia::new()?;
+    let root = storage.path().parent().unwrap().to_path_buf();
+    let mut config = camera_config(0).await?;
+    Arc::get_mut(&mut config)
+        .unwrap()
+        .camera_recording_storage_root = root.to_string_lossy().into_owned();
+    let session = archive_fixture(&config, &root, 1, 1).await?;
+    let segment =
+        db::camera_recording_segments::list_ready_segments(session, &config.db).await?[0].id;
+    let access = CameraDeliveryAccess::new(ChatId(42), 42, 1, &config).await?;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (bot, server) = crate::bot::router::control_tests::mock_telegram_responses(
+        vec![(200, message(701))],
+        Some((started.clone(), release.clone())),
+    )
+    .await?;
+    let delivery = send_recording_segment(&bot, ChatId(42), session, segment, &access);
+    tokio::pin!(delivery);
+    tokio::select! {
+        outcome = &mut delivery => panic!("Delivery finished before Telegram reply: {outcome:?}"),
+        result = tokio::time::timeout(StdDuration::from_secs(5), started.notified()) => { result?; }
+    }
+
+    assert!(
+        !crate::core::camera_recording::delete_recording_session_files_if_unpinned(
+            &config, session,
+        )
+        .await?
+    );
+    assert!(root.join("0.mp4").exists());
+    release.notify_one();
+    assert_eq!(delivery.await?, VideoOutcome::sent());
+    let requests = server.await??;
+    assert!(requests[0]["method"]
+        .as_str()
+        .unwrap()
+        .contains("SendVideo"));
+    tokio::time::timeout(StdDuration::from_secs(2), async {
+        while !crate::core::camera_recording::retry_pending_recording_deletes(&config).await? {
+            tokio::time::sleep(StdDuration::from_millis(5)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    assert!(!root.join("0.mp4").exists());
     Ok(())
 }
 

@@ -1,6 +1,5 @@
 use anyhow::{Context, Result};
 use std::borrow::Cow;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
@@ -25,6 +24,8 @@ use crate::bot::router::{
     RecordingRuleEditField,
 };
 use crate::bot::State;
+use crate::core::camera_recording::ArchiveReadLease;
+use crate::core::cameras::VideoSource;
 use crate::core::commands::{CommandExecution, CommandSource};
 use crate::db;
 use crate::models::UiMessageMode;
@@ -1273,8 +1274,8 @@ async fn spawn_video_delivery(
             VideoTarget::Segment {
                 session, segment, ..
             } => send_recording_segment(&bot, chat_id, session, segment, &access).await,
-            VideoTarget::All { camera, session } => {
-                send_recording_all(&bot, chat_id, user_id, camera, session, &config, &access).await
+            VideoTarget::All { session, .. } => {
+                send_recording_all(&bot, chat_id, session, &access).await
             }
         };
         let outcome = match result {
@@ -1731,11 +1732,10 @@ async fn send_manual_camera_video(
     send_camera_video_file(
         bot,
         chat_id,
-        &owner.path(),
+        VideoSource::Temporary(owner),
         &caption,
         None,
         access,
-        Some(owner.clone()),
     )
     .await
 }
@@ -1838,43 +1838,28 @@ async fn send_recording_segment(
         return Ok(VideoOutcome::reported_failure());
     }
 
-    let Some(path) = segment.file_path else {
+    let Some(path) = segment.file_path.as_deref() else {
         bot.send_message(chat_id, "Файл записи отсутствует.")
             .await?;
         return Ok(VideoOutcome::reported_failure());
     };
 
-    let (full_path, _) = match crate::core::camera_recording::recording_file_info(config, &path)
-        .await
-    {
-        Ok(file) => file,
-        Err(error) => {
-            log::warn!(
-                "Recording segment file is unavailable before send: user={}, camera={}, session={}, segment={}, path={}, error={:#}",
-                user_id,
-                camera_id,
-                session_id,
-                segment_id,
-                path,
-                error
-            );
-            bot.send_message(
-                chat_id,
-                "Файл записи недоступен на диске. Проверьте папку хранения записей и логи сервиса.",
-            )
-            .await?;
-            return Ok(VideoOutcome::reported_failure());
-        }
+    let Some(source) = open_archive_video(access, &segment, path).await? else {
+        bot.send_message(
+            chat_id,
+            "Файл записи недоступен на диске. Проверьте папку хранения записей и логи сервиса.",
+        )
+        .await?;
+        return Ok(VideoOutcome::reported_failure());
     };
-    let thumbnail = recording_video_thumbnail(config, &path).await;
+    let thumbnail = recording_video_thumbnail(config, path).await;
     let sent = send_camera_video_file(
         bot,
         chat_id,
-        &full_path,
+        source,
         &format!("🎞 Часть {}", segment.segment_index),
         thumbnail,
         access,
-        None,
     )
     .await?;
 
@@ -1885,15 +1870,52 @@ async fn send_recording_segment(
     })
 }
 
+async fn open_archive_video(
+    access: &CameraDeliveryAccess,
+    segment: &db::camera_recording_segments::RecordingSegment,
+    path: &str,
+) -> Result<Option<VideoSource>> {
+    access.check().await?;
+    let Some(lease) = ArchiveReadLease::begin(
+        &access.config.db,
+        access.camera_id,
+        segment.session_id,
+        segment.id,
+        path,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    match crate::core::camera_recording::recording_file_info(&access.config, path).await {
+        Ok((path, _)) => Ok(Some(VideoSource::Archive {
+            path,
+            _lease: lease,
+        })),
+        Err(error) => {
+            log::warn!(
+                "Recording segment file is unavailable before send: user={}, camera={}, session={}, segment={}, path={}, error={:#}",
+                access.user_id,
+                access.camera_id,
+                segment.session_id,
+                segment.id,
+                path,
+                error
+            );
+            Ok(None)
+        }
+    }
+}
+
 async fn send_recording_all(
     bot: &Bot,
     chat_id: ChatId,
-    user_id: u64,
-    camera_id: i64,
     session_id: i64,
-    config: &Arc<AppConfig>,
     access: &CameraDeliveryAccess,
 ) -> Result<VideoOutcome> {
+    let user_id = access.user_id;
+    let camera_id = access.camera_id;
+    let config = &access.config;
     access.check().await?;
     ensure_recording_access(bot, chat_id, user_id, camera_id, config).await?;
 
@@ -1916,77 +1938,40 @@ async fn send_recording_all(
         return Ok(VideoOutcome::reported_failure());
     }
 
-    let mut files = Vec::new();
-    let mut missing_files = 0usize;
-    for segment in segments {
-        if let Some(path) = segment.file_path {
-            match crate::core::camera_recording::recording_file_info(config, &path).await {
-                Ok((full_path, _)) => files.push((segment.segment_index, full_path, path)),
-                Err(error) => {
-                    missing_files += 1;
-                    log::warn!(
-                        "Recording segment file is unavailable before send-all: user={}, camera={}, session={}, segment={}, path={}, error={:#}",
-                        user_id,
-                        camera_id,
-                        session_id,
-                        segment.id,
-                        path,
-                        error
-                    );
-                }
-            }
-        } else {
-            missing_files += 1;
-        }
-    }
-
-    if files.is_empty() {
-        bot.send_message(
-            chat_id,
-            "Файлы записи недоступны на диске. Проверьте папку хранения записей и логи сервиса.",
-        )
-        .await?;
-        return Ok(VideoOutcome::reported_failure());
-    }
-
-    if missing_files > 0 {
-        bot.send_message(
-            chat_id,
-            format!(
-                "Часть файлов записи недоступна на диске: {}. Отправляю доступные части.",
-                missing_files
-            ),
-        )
-        .await?;
-    }
-
-    let mut outcome = VideoOutcome {
-        failed: missing_files,
-        ..Default::default()
-    };
+    let mut outcome = VideoOutcome::default();
+    let mut missing_files = 0;
     let mut reported_failures = 0;
-    let file_count = files.len();
-    for (index, (segment_index, full_path, relative_path)) in files.into_iter().enumerate() {
-        if access.check().await.is_err() {
-            outcome.failed += file_count - index;
-            return Ok(outcome);
+    let file_count = segments.len();
+    for (index, segment) in segments.into_iter().enumerate() {
+        let result = async {
+            let Some(path) = segment.file_path.as_deref() else {
+                return Ok(None);
+            };
+            let Some(source) = open_archive_video(access, &segment, path).await? else {
+                return Ok(None);
+            };
+            let thumbnail = recording_video_thumbnail(config, path).await;
+            send_camera_video_file(
+                bot,
+                chat_id,
+                source,
+                &format!("🎞 Часть {}", segment.segment_index),
+                thumbnail,
+                access,
+            )
+            .await
+            .map(Some)
         }
-        let thumbnail = recording_video_thumbnail(config, &relative_path).await;
-        let result = send_camera_video_file(
-            bot,
-            chat_id,
-            &full_path,
-            &format!("🎞 Часть {}", segment_index),
-            thumbnail,
-            access,
-            None,
-        )
         .await;
         match result {
-            Ok(true) => outcome.sent += 1,
-            Ok(false) => {
+            Ok(Some(true)) => outcome.sent += 1,
+            Ok(Some(false)) => {
                 outcome.failed += 1;
                 reported_failures += 1;
+            }
+            Ok(None) => {
+                outcome.failed += 1;
+                missing_files += 1;
             }
             Err(error) => {
                 outcome.failed += file_count - index;
@@ -1996,6 +1981,20 @@ async fn send_recording_all(
         }
     }
 
+    if missing_files > 0 && access.check().await.is_ok() {
+        let notice = if missing_files == file_count {
+            "Файлы записи недоступны на диске. Проверьте папку хранения записей и логи сервиса."
+                .to_owned()
+        } else {
+            format!(
+                "Часть файлов записи недоступна на диске: {}.",
+                missing_files
+            )
+        };
+        if bot.send_message(chat_id, notice).await.is_ok() {
+            reported_failures += missing_files;
+        }
+    }
     outcome.reported_in_chat = outcome.sent == 0 && reported_failures == outcome.failed;
     Ok(outcome)
 }
@@ -2003,14 +2002,14 @@ async fn send_recording_all(
 async fn send_camera_video_file(
     bot: &Bot,
     chat_id: ChatId,
-    path: &Path,
+    source: VideoSource,
     caption: &str,
     thumbnail: Option<Vec<u8>>,
     access: &CameraDeliveryAccess,
-    input_owner: Option<crate::core::cameras::TemporaryMedia>,
 ) -> Result<bool> {
     access.check().await?;
-    let metadata = match tokio::fs::metadata(path).await {
+    let path = source.path();
+    let metadata = match tokio::fs::metadata(&path).await {
         Ok(metadata) => metadata,
         Err(error) => {
             log::warn!(
@@ -2047,7 +2046,7 @@ async fn send_camera_video_file(
         return Ok(false);
     }
     let (send_path, send_size, media_owner) = if size > TELEGRAM_STANDARD_UPLOAD_LIMIT_BYTES {
-        match prepare_telegram_compressed_video(path, input_owner.clone()).await {
+        match prepare_telegram_compressed_video(source.clone()).await {
             Ok(Some((owner, size))) => (owner.path(), size, Some(owner)),
             Ok(None) => {
                 access.check().await?;
@@ -2129,6 +2128,7 @@ async fn send_camera_video_file(
         access.config.delete_notification_messages_timeout_s,
     );
     drop(media_owner);
+    drop(source);
 
     Ok(true)
 }
@@ -2158,13 +2158,11 @@ async fn recording_video_thumbnail(config: &Arc<AppConfig>, file_path: &str) -> 
 }
 
 async fn prepare_telegram_compressed_video(
-    path: &Path,
-    input_owner: Option<crate::core::cameras::TemporaryMedia>,
+    source: VideoSource,
 ) -> Result<Option<(crate::core::cameras::TemporaryMedia, u64)>> {
     let owner = crate::core::cameras::TemporaryMedia::new()?;
     crate::core::cameras::compress_clip_for_telegram(
-        path.to_path_buf(),
-        input_owner,
+        source,
         owner.clone(),
         TELEGRAM_STANDARD_UPLOAD_LIMIT_BYTES,
     )

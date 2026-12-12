@@ -209,13 +209,15 @@ fn reap_media_tasks(tasks: &mut Vec<tokio::task::JoinHandle<()>>) {
     }
 }
 
-fn pending_media_tasks() -> usize {
+fn media_tasks_drained() -> bool {
     let mut tasks = NATIVE_CLEANUPS
         .get_or_init(|| Mutex::new(Vec::new()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     reap_media_tasks(&mut tasks);
-    tasks.len()
+    // Dropping the last lease enqueues its release before decrementing the
+    // count. Check both while holding the task list lock.
+    tasks.is_empty() && crate::core::camera_recording::active_file_leases() == 0
 }
 
 pub(crate) async fn wait_native_jobs() {
@@ -228,10 +230,7 @@ pub(crate) async fn wait_native_jobs() {
             reap_native_threads(&mut jobs);
             jobs.len()
         };
-        if remaining == 0
-            && pending_media_tasks() == 0
-            && crate::core::camera_recording::active_writer_leases() == 0
-        {
+        if remaining == 0 && media_tasks_drained() {
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -765,9 +764,26 @@ fn remove_abandoned_media(path: &Path, directory: &std::fs::Metadata, owner: u32
     }
 }
 
-pub async fn compress_clip_for_telegram(
-    input_path: PathBuf,
-    input_owner: Option<TemporaryMedia>,
+#[derive(Clone)]
+pub(crate) enum VideoSource {
+    Temporary(TemporaryMedia),
+    Archive {
+        path: PathBuf,
+        _lease: super::camera_recording::ArchiveReadLease,
+    },
+}
+
+impl VideoSource {
+    pub(crate) fn path(&self) -> PathBuf {
+        match self {
+            Self::Temporary(owner) => owner.path(),
+            Self::Archive { path, .. } => path.clone(),
+        }
+    }
+}
+
+pub(crate) async fn compress_clip_for_telegram(
+    source: VideoSource,
     owner: TemporaryMedia,
     max_bytes: u64,
 ) -> Result<()> {
@@ -775,9 +791,8 @@ pub async fn compress_clip_for_telegram(
         CameraJobPool::LocalMedia,
         Duration::from_secs(180),
         move || {
-            // Keep both temporary input and output alive after async cancellation.
-            let _input_owner = input_owner;
-            compress_clip_blocking(&input_path, &owner.path(), max_bytes)
+            // The input lease and output owner survive cancellation of the caller.
+            compress_clip_blocking(&source.path(), &owner.path(), max_bytes)
         },
     )
     .await

@@ -21,36 +21,79 @@ tokio::task_local! {
 }
 
 #[derive(Clone)]
-pub(crate) struct WriterLease(Arc<WriterLeaseInner>);
+pub(crate) struct WriterLease(Arc<FileLeaseInner>);
 
-struct WriterLeaseInner {
-    id: i64,
+#[derive(Clone)]
+pub(crate) struct ArchiveReadLease {
+    _lease: Arc<FileLeaseInner>,
+}
+
+#[derive(Clone, Copy)]
+enum FileLeaseId {
+    Writer(i64),
+    Reader(i64),
+}
+
+impl FileLeaseId {
+    fn value(self) -> i64 {
+        match self {
+            Self::Writer(id) | Self::Reader(id) => id,
+        }
+    }
+
+    async fn release(self, pool: &sqlx::SqlitePool) -> Result<()> {
+        match self {
+            Self::Writer(id) => db::camera_recording_segments::finish_writer(id, pool).await,
+            Self::Reader(id) => db::camera_recording_segments::finish_reader(id, pool).await,
+        }
+    }
+}
+
+struct FileLeaseInner {
+    id: FileLeaseId,
     pool: sqlx::SqlitePool,
     runtime: tokio::runtime::Handle,
     released: std::sync::atomic::AtomicBool,
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
-static ACTIVE_WRITER_LEASES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static ACTIVE_FILE_LEASES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-pub(crate) fn active_writer_leases() -> usize {
-    ACTIVE_WRITER_LEASES.load(std::sync::atomic::Ordering::Acquire)
+pub(crate) fn active_file_leases() -> usize {
+    ACTIVE_FILE_LEASES.load(std::sync::atomic::Ordering::Acquire)
 }
 
 static WRITER_CAPACITY: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
+static READER_CAPACITY: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
 
-enum WriterAuthorization {
-    Segment(i64),
+enum FileLeaseAuthorization {
+    Segment {
+        segment: i64,
+        kind: String,
+    },
     Derivative {
         source_path: String,
+        kind: String,
         paths: Vec<String>,
+    },
+    ArchiveRead {
+        camera: i64,
+        session: i64,
+        segment: i64,
+        source_path: String,
     },
 }
 
 impl WriterLease {
     async fn begin(segment: i64, kind: &str, pool: &sqlx::SqlitePool) -> Result<Self> {
-        Self::begin_authorized(WriterAuthorization::Segment(segment), kind, pool).await
+        Self::begin_authorized(
+            FileLeaseAuthorization::Segment {
+                segment,
+                kind: kind.to_owned(),
+            },
+            pool,
+        )
+        .await
     }
 
     async fn begin_derivative(
@@ -59,48 +102,115 @@ impl WriterLease {
         pool: &sqlx::SqlitePool,
     ) -> Result<Self> {
         Self::begin_authorized(
-            WriterAuthorization::Derivative {
+            FileLeaseAuthorization::Derivative {
                 source_path: source_path.to_owned(),
+                kind: kind.to_owned(),
                 paths: owned_recording_paths(source_path),
             },
-            kind,
             pool,
         )
         .await
     }
 
     async fn begin_authorized(
-        owner: WriterAuthorization,
-        kind: &str,
+        owner: FileLeaseAuthorization,
         pool: &sqlx::SqlitePool,
     ) -> Result<Self> {
-        let permit = WRITER_CAPACITY
+        let lease = FileLeaseInner::begin_authorized(owner, pool)
+            .await?
+            .context("Recording owner no longer permits writing")?;
+        Ok(Self(lease))
+    }
+
+    async fn finish(&self) -> Result<()> {
+        self.0.id.release(&self.0.pool).await?;
+        self.0
+            .released
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+}
+
+impl ArchiveReadLease {
+    pub(crate) async fn begin(
+        pool: &sqlx::SqlitePool,
+        camera: i64,
+        session: i64,
+        segment: i64,
+        source_path: &str,
+    ) -> Result<Option<Self>> {
+        let lease = FileLeaseInner::begin_authorized(
+            FileLeaseAuthorization::ArchiveRead {
+                camera,
+                session,
+                segment,
+                source_path: source_path.to_owned(),
+            },
+            pool,
+        )
+        .await?;
+        Ok(lease.map(|lease| Self { _lease: lease }))
+    }
+}
+
+impl FileLeaseInner {
+    async fn begin_authorized(
+        owner: FileLeaseAuthorization,
+        pool: &sqlx::SqlitePool,
+    ) -> Result<Option<Arc<Self>>> {
+        let capacity = match &owner {
+            FileLeaseAuthorization::ArchiveRead { .. } => &READER_CAPACITY,
+            _ => &WRITER_CAPACITY,
+        };
+        let permit = capacity
             .get_or_init(|| Arc::new(Semaphore::new(64)))
             .clone()
             .try_acquire_owned()
-            .context("Recording writer capacity exhausted")?;
+            .context("Recording file lease capacity exhausted")?;
         let pool = pool.clone();
-        let kind = kind.to_string();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        // Cancellation during SQLite INSERT must not lose the generated writer ID.
+        // Cancellation during SQLite INSERT must not lose the generated lease ID.
         crate::core::cameras::spawn_media_task(async move {
             let outcome = async {
                 let id = match owner {
-                    WriterAuthorization::Segment(segment) => {
-                        db::camera_recording_segments::begin_writer(segment, &kind, &pool).await?
-                    }
-                    WriterAuthorization::Derivative { source_path, paths } => {
+                    FileLeaseAuthorization::Segment { segment, kind } => FileLeaseId::Writer(
+                        db::camera_recording_segments::begin_writer(segment, &kind, &pool).await?,
+                    ),
+                    FileLeaseAuthorization::Derivative {
+                        source_path,
+                        kind,
+                        paths,
+                    } => FileLeaseId::Writer(
                         db::camera_recording_segments::begin_derivative_writer(
                             &source_path,
                             &kind,
                             &paths,
                             &pool,
                         )
+                        .await?,
+                    ),
+                    FileLeaseAuthorization::ArchiveRead {
+                        camera,
+                        session,
+                        segment,
+                        source_path,
+                    } => {
+                        let Some(id) = db::camera_recording_segments::begin_reader(
+                            camera,
+                            session,
+                            segment,
+                            &source_path,
+                            &pool,
+                        )
                         .await?
+                        else {
+                            return Ok(None);
+                        };
+                        FileLeaseId::Reader(id)
                     }
                 };
-                ACTIVE_WRITER_LEASES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                Ok(Self(Arc::new(WriterLeaseInner {
+                ACTIVE_FILE_LEASES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                Ok(Some(Arc::new(Self {
                     id,
                     pool,
                     runtime: tokio::runtime::Handle::current(),
@@ -112,24 +222,16 @@ impl WriterLease {
             let _ = tx.send(outcome);
         })?;
         rx.await
-            .context("Recording writer registration interrupted")?
-    }
-
-    async fn finish(&self) -> Result<()> {
-        db::camera_recording_segments::finish_writer(self.0.id, &self.0.pool).await?;
-        self.0
-            .released
-            .store(true, std::sync::atomic::Ordering::Release);
-        Ok(())
+            .context("Recording file lease registration interrupted")?
     }
 }
 
-impl Drop for WriterLeaseInner {
+impl Drop for FileLeaseInner {
     fn drop(&mut self) {
         struct DecrementLease;
         impl Drop for DecrementLease {
             fn drop(&mut self) {
-                ACTIVE_WRITER_LEASES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                ACTIVE_FILE_LEASES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             }
         }
         let _decrement = DecrementLease;
@@ -143,13 +245,11 @@ impl Drop for WriterLeaseInner {
         // alive until this tracked database release completes at shutdown.
         crate::core::cameras::track_media_task(self.runtime.spawn(async move {
             let _permit = permit;
-            if let Err(error) = retry_recording_write("release writer", id, || {
-                db::camera_recording_segments::finish_writer(id, &pool)
-            })
-            .await
+            if let Err(error) =
+                retry_recording_write("release file lease", id.value(), || id.release(&pool)).await
             {
                 error!(
-                    "Recording writer release failed; recovery will retry: {}",
+                    "Recording file lease release failed; recovery will retry: {}",
                     error
                 );
             }
@@ -795,7 +895,7 @@ fn queue_capture_publication(
             })
             .await;
         let release =
-            retry_recording_write("release writer", writer.0.id, || writer.finish()).await;
+            retry_recording_write("release writer", writer.0.id.value(), || writer.finish()).await;
         let _ = tx.send(result.and_then(|file| release.map(|()| file)));
     })?;
     Ok(rx)
@@ -1712,6 +1812,9 @@ async fn recover_stale_recordings(config: &Arc<AppConfig>) -> Result<()> {
     sqlx::query("DELETE FROM recording_writers")
         .execute(&config.db)
         .await?;
+    sqlx::query("DELETE FROM recording_readers")
+        .execute(&config.db)
+        .await?;
     sqlx::query("UPDATE recording_files SET delete_pending=1 WHERE segment_id IN (SELECT id FROM camera_recording_segments WHERE status IN ('failed','deleted'))").execute(&config.db).await?;
     let _ = retry_pending_recording_deletes(config).await?;
     cleanup_recording_tmp_files(config).await;
@@ -1817,7 +1920,7 @@ async fn delete_recording_session_files_inner(
 }
 
 pub(crate) async fn retry_pending_recording_deletes(config: &AppConfig) -> Result<bool> {
-    let rows: Vec<(String, i64)> = sqlx::query_as("SELECT path,attempts FROM recording_files f WHERE delete_pending=1 AND (retry_at IS NULL OR julianday(retry_at)<=julianday('now')) AND NOT EXISTS(SELECT 1 FROM recording_writers w WHERE w.session_id=f.session_id) LIMIT 128")
+    let rows: Vec<(String, i64)> = sqlx::query_as("SELECT path,attempts FROM recording_files f WHERE delete_pending=1 AND (retry_at IS NULL OR julianday(retry_at)<=julianday('now')) AND NOT EXISTS(SELECT 1 FROM recording_writers w WHERE w.session_id=f.session_id) AND NOT EXISTS(SELECT 1 FROM recording_readers r WHERE r.path=f.path) LIMIT 128")
         .fetch_all(&config.db).await?;
     let root = tokio::fs::canonicalize(&config.camera_recording_storage_root).await?;
     for (path, attempts) in rows {
@@ -2919,6 +3022,114 @@ mod ownership_tests {
         assert!(retry_pending_recording_deletes(&config).await?);
         assert!(!preview.exists());
         assert!(delete_recording_session_files(&config, session).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn archive_read_lease_matches_the_published_file_and_allows_parallel_readers(
+    ) -> Result<()> {
+        let (config, _owner, session, segment) = fixture(true).await?;
+        let pool = &config.db;
+        for (camera, session, segment, path) in [
+            (2, session, segment, "segment.mp4"),
+            (1, session + 1, segment, "segment.mp4"),
+            (1, session, segment + 1, "segment.mp4"),
+            (1, session, segment, "segment.preview.jpg"),
+        ] {
+            assert!(
+                ArchiveReadLease::begin(pool, camera, session, segment, path)
+                    .await?
+                    .is_none()
+            );
+        }
+        let first = ArchiveReadLease::begin(pool, 1, session, segment, "segment.mp4")
+            .await?
+            .unwrap();
+        let second = ArchiveReadLease::begin(pool, 1, session, segment, "segment.mp4")
+            .await?
+            .unwrap();
+
+        let root = Path::new(&config.camera_recording_storage_root);
+        let preview = root.join("segment.preview.jpg");
+        tokio::fs::write(&preview, b"preview").await?;
+        assert!(!delete_recording_session_files_if_unpinned(&config, session).await?);
+        assert!(!preview.exists());
+        assert!(root.join("segment.mp4").exists());
+        assert!(
+            ArchiveReadLease::begin(pool, 1, session, segment, "segment.mp4")
+                .await?
+                .is_none()
+        );
+
+        drop(first);
+        drop(second);
+        tokio::time::timeout(StdDuration::from_secs(2), async {
+            while !retry_pending_recording_deletes(&config).await? {
+                tokio::time::sleep(StdDuration::from_millis(5)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        assert!(!root.join("segment.mp4").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_archive_read_remains_owned_by_native_work() -> Result<()> {
+        let _pool_test = crate::core::cameras::NATIVE_POOL_TEST_LOCK.lock().await;
+        let (config, _owner, session, segment) = fixture(true).await?;
+        let lease = ArchiveReadLease::begin(&config.db, 1, session, segment, "segment.mp4")
+            .await?
+            .unwrap();
+        let path = Path::new(&config.camera_recording_storage_root).join("segment.mp4");
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let native_path = path.clone();
+        let task = tokio::spawn(async move {
+            let native_lease = lease.clone();
+            crate::core::cameras::run_local_media_job(move || {
+                let _lease = native_lease;
+                let _ = started_tx.send(());
+                release_rx.recv_timeout(StdDuration::from_secs(5))?;
+                std::fs::File::open(native_path)?;
+                Ok(())
+            })
+            .await
+        });
+        tokio::time::timeout(StdDuration::from_secs(2), started_rx).await??;
+        task.abort();
+        let _ = task.await;
+        assert!(!delete_recording_session_files_if_unpinned(&config, session).await?);
+        assert!(path.exists());
+        release_tx.send(())?;
+        tokio::time::timeout(StdDuration::from_secs(2), async {
+            while !retry_pending_recording_deletes(&config).await? {
+                tokio::time::sleep(StdDuration::from_millis(5)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn archive_read_lease_from_interrupted_process_is_recovered_at_startup() -> Result<()> {
+        let (config, _owner, session, segment) = fixture(true).await?;
+        assert!(db::camera_recording_segments::begin_reader(
+            1,
+            session,
+            segment,
+            "segment.mp4",
+            &config.db,
+        )
+        .await?
+        .is_some());
+        assert!(!delete_recording_session_files_if_unpinned(&config, session).await?);
+        let path = Path::new(&config.camera_recording_storage_root).join("segment.mp4");
+        assert!(path.exists());
+        recover_stale_recordings(&config).await?;
+        assert!(!path.exists());
         Ok(())
     }
 
