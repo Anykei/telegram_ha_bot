@@ -66,6 +66,11 @@ jobs:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: python3 scripts/release.py store --path "store_repo/$CONFIG_PATH" --version "$RELEASE_VERSION" --image "$IMAGE" --config-source ha-addon/config.yaml --changelog ha-addon/CHANGELOG.md --check
 
+      - name: Reserve the version before publishing an image
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: python3 scripts/release.py reserve --version "$RELEASE_VERSION" --sha "$GITHUB_SHA"
+
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
@@ -74,36 +79,28 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Inspect existing version (never overwrite a different release)
+      - name: Resolve any existing version
         id: existing
         env:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: |
-          if docker buildx imagetools inspect "$IMAGE:$RELEASE_VERSION" --raw > "$RUNNER_TEMP/image.json" 2> "$RUNNER_TEMP/image-error.txt"; then
-            python3 scripts/release.py verify-image --path "$RUNNER_TEMP/image.json" --version "$RELEASE_VERSION" --sha "$GITHUB_SHA"
-            echo 'found=true' >> "$GITHUB_OUTPUT"
-          elif grep -Eiq 'manifest unknown|not found' "$RUNNER_TEMP/image-error.txt"; then
-            echo 'found=false' >> "$GITHUB_OUTPUT"
-          else
-            cat "$RUNNER_TEMP/image-error.txt" >&2
-            exit 1
-          fi
+          DIGEST="$(python3 scripts/release.py resolve-image --image "$IMAGE" --tag "$RELEASE_VERSION" --allow-missing)"
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
 
       - name: Stamp binary version in the release checkout
-        if: steps.existing.outputs.found != 'true'
+        if: steps.existing.outputs.digest == ''
         env:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: python3 scripts/release.py stamp --version "$RELEASE_VERSION"
 
-      - name: Build and push immutable version
-        if: steps.existing.outputs.found != 'true'
+      - name: Build and upload the image by digest
+        id: build
+        if: steps.existing.outputs.digest == ''
         uses: docker/build-push-action@v7
         with:
           context: .
-          push: true
-          outputs: type=registry,oci-mediatypes=true
+          outputs: type=image,name=${{ env.IMAGE }},push=true,push-by-digest=true,name-canonical=true,oci-mediatypes=true
           platforms: linux/amd64,linux/arm64
-          tags: ${{ env.IMAGE }}:${{ steps.version.outputs.version }}
           labels: |
             org.opencontainers.image.version=${{ steps.version.outputs.version }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -121,20 +118,29 @@ jobs:
         id: image
         env:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          EXISTING_DIGEST: ${{ steps.existing.outputs.digest }}
+          BUILD_DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          docker buildx imagetools inspect "$IMAGE:$RELEASE_VERSION" --raw > "$RUNNER_TEMP/image.json"
-          python3 scripts/release.py verify-image --path "$RUNNER_TEMP/image.json" --version "$RELEASE_VERSION" --sha "$GITHUB_SHA"
-          DIGEST="$(docker buildx imagetools inspect "$IMAGE:$RELEASE_VERSION" --format '{{.Manifest.Digest}}')"
+          DIGEST="${EXISTING_DIGEST:-$BUILD_DIGEST}"
           [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          docker buildx imagetools inspect "$IMAGE@$DIGEST" --raw > "$RUNNER_TEMP/image.json"
+          python3 scripts/release.py verify-image --path "$RUNNER_TEMP/image.json" --version "$RELEASE_VERSION" --sha "$GITHUB_SHA"
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
 
       - name: Verify both runtime binaries without HA or Telegram
         env:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
         run: |
           for platform in linux/amd64 linux/arm64; do
-            test "$(docker run --rm --network none --platform "$platform" "$IMAGE:$RELEASE_VERSION" --version)" = "telegram_ha_bot $RELEASE_VERSION"
+            test "$(docker run --rm --network none --platform "$platform" "$IMAGE@$IMAGE_DIGEST" --version)" = "telegram_ha_bot $RELEASE_VERSION"
           done
+
+      - name: Publish the verified version tag
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+        run: python3 scripts/release.py publish-image-tag --image "$IMAGE" --version "$RELEASE_VERSION" --digest "$IMAGE_DIGEST"
 
       # Save the version before the cross-repo update. A failed store push can
       # then be retried on this same SHA without another bump or image overwrite.
@@ -152,6 +158,7 @@ jobs:
       - name: Update Addons Store without downgrading
         env:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
         run: |
           git -C store_repo config user.name 'github-actions[bot]'
           git -C store_repo config user.email 'github-actions[bot]@users.noreply.github.com'
@@ -161,6 +168,7 @@ jobs:
             git -C store_repo fetch origin main
             git -C store_repo reset --hard origin/main
             python3 scripts/release.py store --path "store_repo/$CONFIG_PATH" --version "$RELEASE_VERSION" --image "$IMAGE" --config-source ha-addon/config.yaml --changelog ha-addon/CHANGELOG.md
+            python3 scripts/release.py resolve-image --image "$IMAGE" --tag "$RELEASE_VERSION" --expect "$IMAGE_DIGEST"
             git -C store_repo add "$CONFIG_PATH" "$CHANGELOG_PATH"
             if git -C store_repo diff --cached --quiet; then
               exit 0
@@ -175,5 +183,10 @@ jobs:
 
       - name: Promote latest after the store update
         env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
           IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
-        run: docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$IMAGE_DIGEST"
+        run: |
+          git -C store_repo fetch origin main
+          git -C store_repo reset --hard origin/main
+          python3 scripts/release.py store --path "store_repo/$CONFIG_PATH" --version "$RELEASE_VERSION" --image "$IMAGE" --config-source ha-addon/config.yaml --changelog ha-addon/CHANGELOG.md --check --require-current
+          python3 scripts/release.py publish-image-tag --image "$IMAGE" --version "$RELEASE_VERSION" --digest "$IMAGE_DIGEST" --latest

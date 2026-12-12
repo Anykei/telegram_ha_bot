@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic release planning, version stamping and add-on metadata (no publishing)."""
+"""Plan releases, reserve their Git versions, and verify release metadata."""
 import argparse
 import json
 import os
@@ -9,6 +9,8 @@ import subprocess
 import tomllib
 
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
+DIGEST = re.compile(r"sha256:[a-f0-9]{64}\Z")
+RESERVATION_PREFIX = "release-reservations/"
 
 
 def semver(value):
@@ -40,7 +42,11 @@ def plan(repo):
         raise ValueError("Release planning requires full history and all tags")
     head = git(repo, "rev-parse", "HEAD")
     tags = []
+    reservations = []
     for tag in git(repo, "tag", "--list").splitlines():
+        if tag.startswith(RESERVATION_PREFIX):
+            reservations.append((semver(tag.removeprefix(RESERVATION_PREFIX)), git(repo, "rev-list", "-1", tag)))
+            continue
         raw = tag.removeprefix("v")
         if VERSION.fullmatch(raw):
             tags.append((semver(raw), tag, git(repo, "rev-list", "-1", tag)))
@@ -55,12 +61,39 @@ def plan(repo):
         history = f"{commit}..HEAD"
     else:
         version, history = (0, 0, 0), "HEAD"
+
+    owned = [number for number, commit in reservations if commit == head]
+    if owned:
+        if len(owned) != 1 or owned[0] <= version:
+            raise ValueError("Release reservations disagree with public tags; refusing a rollback")
+        value = ".".join(map(str, owned[0]))
+        return dict(version=value, tag=value, sha=head, bump="none", reused=True)
+
     messages = git(repo, "log", "--format=%B%x00", history).split("\0")
     bump = release_type([m.strip() for m in messages if m.strip()])
     major, minor, patch = version
     updated = {"major": (major + 1, 0, 0), "minor": (major, minor + 1, 0), "patch": (major, minor, patch + 1)}[bump]
+    if reservations:
+        high_major, high_minor, high_patch = max(number for number, _ in reservations)
+        updated = max(updated, (high_major, high_minor, high_patch + 1))
     value = ".".join(map(str, updated))
     return dict(version=value, tag=value, sha=head, bump=bump, reused=False)
+
+
+def reserve(repo, version, sha):
+    """Publish an immutable version-to-commit binding before any image upload."""
+    semver(version)
+    if git(repo, "rev-parse", "HEAD") != sha:
+        raise ValueError("The checkout no longer matches the planned release commit")
+    ref = f"refs/tags/{RESERVATION_PREFIX}{version}"
+    push = subprocess.run(["git", "-C", str(repo), "push", "origin", f"{sha}:{ref}"])
+    current = git(repo, "ls-remote", "--refs", "origin", ref)
+    if current == f"{sha}\t{ref}":
+        return
+    if current:
+        raise ValueError(f"Release {version} was reserved by another commit; refresh tags and replan")
+    push.check_returncode()
+    raise ValueError(f"Could not verify the remote reservation for release {version}")
 
 
 def stamp(repo, version):
@@ -127,7 +160,7 @@ def config_scalar(text, key):
     return values[0].strip().strip("\"'")
 
 
-def update_store(path, version, image, changelog=None, check=False, config_source=None):
+def update_store(path, version, image, changelog=None, check=False, config_source=None, require_current=False):
     """Validate both files before updating; the workflow commits them together."""
     semver(version)
     path = Path(path)
@@ -135,6 +168,8 @@ def update_store(path, version, image, changelog=None, check=False, config_sourc
     old = config_scalar(text, "version")
     if semver(old) > semver(version):
         raise ValueError("Refusing to downgrade the add-on store")
+    if require_current and old != version:
+        raise ValueError(f"Expected the add-on store to already publish release {version}")
     if config_scalar(text, "image") != image:
         raise ValueError("Add-on image does not match the image built by this repository")
     source = text
@@ -152,6 +187,8 @@ def update_store(path, version, image, changelog=None, check=False, config_sourc
     if changelog is not None:
         notes = render_changelog(Path(changelog).read_text(encoding="utf-8"), version, previous_notes)
     changed = updated != text or notes != previous_notes
+    if require_current and changed:
+        raise ValueError(f"Add-on store configuration or changelog differs from release {version}")
     if not check:
         if notes != previous_notes:
             notes_path.write_text(notes, encoding="utf-8")
@@ -172,12 +209,67 @@ def verify_image(manifest, version, sha):
         raise ValueError("Release image is missing a required architecture")
 
 
+def resolve_image_digest(image, tag, allow_missing=False):
+    if tag != "latest":
+        semver(tag)
+    reference = f"{image}:{tag}"
+    result = subprocess.run(
+        ["docker", "buildx", "imagetools", "inspect", reference, "--format", "{{.Manifest.Digest}}"],
+        capture_output=True, text=True,
+    )
+    if result.returncode:
+        error = result.stderr.strip()
+        # Buildx uses containerd's resolver. Its manifest HEAD 404 names the
+        # exact reference; other "not found" errors can denote a failed fetch.
+        if allow_missing and error == f"ERROR: {reference}: not found":
+            return None
+        raise ValueError(f"Cannot resolve {reference}: {error}")
+    digest = result.stdout.strip()
+    if not DIGEST.fullmatch(digest):
+        raise ValueError(f"Invalid image digest for {reference}")
+    return digest
+
+
+def verify_latest(manifest, version):
+    current = manifest.get("annotations", {}).get("org.opencontainers.image.version", "")
+    if semver(current) >= semver(version):
+        raise ValueError(f"A different latest digest already publishes release {current}")
+
+
+def publish_image_tag(image, version, digest, latest=False):
+    semver(version)
+    if not DIGEST.fullmatch(digest):
+        raise ValueError("Invalid verified image digest")
+    if latest and resolve_image_digest(image, version) != digest:
+        raise ValueError(f"Image tag {version} moved away from the verified digest")
+    tag = "latest" if latest else version
+    current = resolve_image_digest(image, tag, allow_missing=True)
+    if current == digest:
+        return
+    if current is not None:
+        if not latest:
+            raise ValueError(f"Image tag {version} already names a different digest")
+        raw = subprocess.check_output(
+            ["docker", "buildx", "imagetools", "inspect", f"{image}@{current}", "--raw"], text=True,
+        )
+        verify_latest(json.loads(raw), version)
+    subprocess.run(
+        ["docker", "buildx", "imagetools", "create", "--tag", f"{image}:{tag}", f"{image}@{digest}"], check=True,
+    )
+    if resolve_image_digest(image, tag) != digest:
+        raise ValueError(f"Image tag {tag} did not retain the verified digest")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     p = commands.add_parser("plan")
     p.add_argument("--repo", default=".")
     p.add_argument("--github-output", action="store_true")
+    p = commands.add_parser("reserve")
+    p.add_argument("--repo", default=".")
+    p.add_argument("--version", required=True)
+    p.add_argument("--sha", required=True)
     p = commands.add_parser("stamp")
     p.add_argument("--repo", default=".")
     p.add_argument("--version", required=True)
@@ -188,10 +280,22 @@ def main():
     p.add_argument("--changelog", help="Versioned HA release notes from the source repository")
     p.add_argument("--config-source", help="Authoritative add-on config; version is stamped for this release")
     p.add_argument("--check", action="store_true", help="Validate without modifying store files")
+    p.add_argument("--require-current", action="store_true", help="Verify the store already matches the release")
     p = commands.add_parser("verify-image")
     p.add_argument("--path", required=True)
     p.add_argument("--version", required=True)
     p.add_argument("--sha", required=True)
+    p = commands.add_parser("resolve-image")
+    p.add_argument("--image", required=True)
+    p.add_argument("--tag", required=True)
+    resolution = p.add_mutually_exclusive_group()
+    resolution.add_argument("--allow-missing", action="store_true")
+    resolution.add_argument("--expect")
+    p = commands.add_parser("publish-image-tag")
+    p.add_argument("--image", required=True)
+    p.add_argument("--version", required=True)
+    p.add_argument("--digest", required=True)
+    p.add_argument("--latest", action="store_true")
     args = parser.parse_args()
     try:
         if args.command == "plan":
@@ -201,12 +305,23 @@ def main():
                 with open(os.environ["GITHUB_OUTPUT"], "a") as out:
                     for key, value in result.items():
                         out.write(f"{key}={str(value).lower() if isinstance(value, bool) else value}\n")
+        elif args.command == "reserve":
+            reserve(args.repo, args.version, args.sha)
         elif args.command == "stamp":
             stamp(args.repo, args.version)
         elif args.command == "store":
-            update_store(args.path, args.version, args.image, args.changelog, args.check, args.config_source)
-        else:
+            update_store(args.path, args.version, args.image, args.changelog, args.check, args.config_source,
+                         args.require_current)
+        elif args.command == "verify-image":
             verify_image(json.loads(Path(args.path).read_text()), args.version, args.sha)
+        elif args.command == "resolve-image":
+            digest = resolve_image_digest(args.image, args.tag, args.allow_missing)
+            if args.expect is not None and digest != args.expect:
+                raise ValueError(f"Image tag {args.tag} moved away from the verified digest")
+            if digest is not None:
+                print(digest)
+        else:
+            publish_image_tag(args.image, args.version, args.digest, args.latest)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Release error: {error}\n")
 
