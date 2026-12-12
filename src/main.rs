@@ -260,10 +260,11 @@ async fn main() -> Result<()> {
         (dispatcher, bot)
     };
 
+    let notification_delivery_stop = CancellationToken::new();
     let notification_delivery_handle = core::notification_delivery::spawn_worker(
         _bot.clone(),
         app_config.clone(),
-        cancel_token.clone(),
+        notification_delivery_stop.clone(),
     );
     let notification_handle = core::spawn_notification_processor(
         rx,
@@ -346,9 +347,6 @@ async fn main() -> Result<()> {
         mark_shutdown_status(&app_config, reason).await;
         let handles = vec![
             ("ha_event_listener", event_listener_handle),
-            ("notification_processor", notification_handle),
-            ("notification_delivery", notification_delivery_handle),
-            ("camera_recording_worker", recording_handle),
             ("camera_pre_roll_worker", camera_pre_roll_handle),
             ("action_schedule_worker", action_schedule_handle),
             ("camera_health_worker", camera_health_handle),
@@ -373,9 +371,21 @@ async fn main() -> Result<()> {
             };
             (result, receipts_finished)
         };
-        let ((dispatch_result, receipts_finished), background_finished, climate_result) = tokio::join!(
+        let (
+            (dispatch_result, receipts_finished),
+            background_finished,
+            notifications_finished,
+            climate_result,
+        ) = tokio::join!(
             drain_dispatch_and_receipts,
             wait_for_background_tasks(handles, abort_at),
+            wait_for_notification_workers(
+                notification_handle,
+                recording_handle,
+                notification_delivery_handle,
+                notification_delivery_stop,
+                abort_at,
+            ),
             app_config.climate_controls.shutdown(),
         );
         if show_shutdown_status && Instant::now() < abort_at {
@@ -476,6 +486,24 @@ async fn wait_for_background_tasks(
         }
     }
     completed
+}
+
+async fn wait_for_notification_workers(
+    processor: JoinHandle<()>,
+    recordings: JoinHandle<()>,
+    delivery: JoinHandle<()>,
+    delivery_stop: CancellationToken,
+    abort_at: Instant,
+) -> bool {
+    // Both producers may enqueue while draining their accepted work.
+    let (processor_finished, recordings_finished) = tokio::join!(
+        wait_for_background_task("notification_processor", processor, abort_at),
+        wait_for_background_task("camera_recording_worker", recordings, abort_at),
+    );
+    delivery_stop.cancel();
+    let delivery_finished =
+        wait_for_background_task("notification_delivery", delivery, abort_at).await;
+    processor_finished && recordings_finished && delivery_finished
 }
 
 async fn wait_for_background_task(

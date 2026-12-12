@@ -187,6 +187,109 @@ async fn shutdown_drains_accepted_text_command_before_database_close() -> Result
 }
 
 #[tokio::test]
+async fn shutdown_drains_notifications_after_dequeued_ha_events() -> Result<()> {
+    let config = test_support::config().await;
+    db::add_user(42, &config.db).await?;
+    db::rooms::sync_rooms_from_ha("hall", "Hall", &config.db).await?;
+    db::devices::sync_device("binary_sensor.door", "hall", "Door", "door", &config.db).await?;
+    db::subscriptions::toggle_hidden("binary_sensor.door", &config.db).await?;
+    db::subscriptions::toggle_subscription(42, "binary_sensor.door", &config.db).await?;
+    assert_eq!(
+        db::subscriptions::get_subscribers("binary_sensor.door", &config.db).await?,
+        vec![42]
+    );
+
+    let message = json!({"ok":true,"result":{"message_id":50,"date":1,"chat":{"id":42,"type":"private"},"text":"Sent"}});
+    let (bot, server) =
+        crate::bot::router::control_tests::mock_telegram_edits(vec![(200, message)]).await?;
+    let stop = CancellationToken::new();
+    let delivery_stop = CancellationToken::new();
+    let delivery = core::notification_delivery::spawn_worker(
+        bot.clone(),
+        config.clone(),
+        delivery_stop.clone(),
+    );
+    let (events, rx) = mpsc::channel(1);
+    let processor = core::spawn_notification_processor(rx, bot, config.clone(), stop.clone());
+    let processor_status = processor.abort_handle();
+    let db_connection = config.db.acquire().await?;
+    events
+        .send(crate::ha::NotifyEvent {
+            received_at: Utc::now(),
+            entity_id: "binary_sensor.door".into(),
+            old_state: "off".into(),
+            new_state: "on".into(),
+            friendly_name: "Door".into(),
+            device_class: Some("door".into()),
+        })
+        .await?;
+    // The test pool has one connection. Once the event leaves the channel it
+    // cannot finish looking up its recipients until that connection is released.
+    drop(timeout(Duration::from_secs(3), events.reserve()).await??);
+    stop.cancel();
+
+    let (finish_recordings, held_recordings) = tokio::sync::oneshot::channel();
+    let recordings = tokio::spawn(async move {
+        held_recordings.await.expect("Release the recording worker");
+    });
+    let drain = wait_for_notification_workers(
+        processor,
+        recordings,
+        delivery,
+        delivery_stop.clone(),
+        Instant::now() + Duration::from_secs(8),
+    );
+    tokio::pin!(drain);
+    assert!(futures_util::poll!(&mut drain).is_pending());
+    assert!(!delivery_stop.is_cancelled());
+    drop(db_connection);
+
+    let requests = timeout(Duration::from_secs(3), server).await???;
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0]["method"]
+        .as_str()
+        .unwrap()
+        .contains("SendMessage"));
+    timeout(Duration::from_secs(3), async {
+        while !processor_status.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert!(futures_util::poll!(&mut drain).is_pending());
+    assert!(!delivery_stop.is_cancelled());
+    finish_recordings
+        .send(())
+        .expect("Recording worker is waiting");
+    assert!(timeout(Duration::from_secs(3), drain).await?);
+    assert_eq!(config.runtime_status.read().await.notification_overflow, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn closed_notification_queue_is_a_delivery_failure() -> Result<()> {
+    let config = test_support::config().await;
+    db::add_user(42, &config.db).await?;
+    drop(core::notification_delivery::hold_delivery(&config, 1));
+    let error = core::notification_delivery::enqueue(
+        &config,
+        crate::models::NotificationData {
+            recipients: vec![42],
+            human_state: "test".into(),
+            critical: false,
+            scope: crate::models::NotificationScope::Camera(1),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("queue is closed"));
+    let status = config.runtime_status.read().await;
+    assert_eq!(status.notification_overflow, 0);
+    assert_eq!(status.notifications_failed, 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn shutdown_while_get_me_is_pending_does_not_start_dispatch() -> Result<()> {
     let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let bot = bot::init("123:test-token".into())
