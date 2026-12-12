@@ -5924,7 +5924,6 @@ mod tests {
             failed_at: None,
             last_warned_at: None,
             last_error: None,
-            refreshing: false,
         });
         let mut view = View::default();
         assert_eq!(

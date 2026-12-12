@@ -68,7 +68,6 @@ pub async fn resolve(config: Arc<AppConfig>, user_id: u64) -> Option<(i64, Vec<u
             last_warned_at: None,
             last_error: None,
             bytes: None,
-            refreshing: false,
         });
     }
 
@@ -79,10 +78,7 @@ pub async fn resolve(config: Arc<AppConfig>, user_id: u64) -> Option<(i64, Vec<u
     let backed_off = cache
         .failed_at
         .is_some_and(|at| now - at < Duration::seconds(UI_BACKGROUND_FAILURE_BACKOFF_S));
-    if !fresh && !backed_off && !cache.refreshing && state.in_flight.insert(camera_id) {
-        if let Some(cache) = state.cache.as_mut() {
-            cache.refreshing = true;
-        }
+    if !fresh && !backed_off && state.in_flight.insert(camera_id) {
         spawn_refresh(
             config.clone(),
             camera,
@@ -222,7 +218,6 @@ fn finish_refresh(
     else {
         return;
     };
-    cache.refreshing = false;
     state.http_retry_at = http_retry_at;
     match result {
         Ok(preview) => {
@@ -316,7 +311,6 @@ mod tests {
             last_warned_at: None,
             last_error: None,
             bytes: Some(vec![1, 2, 3]),
-            refreshing: false,
         };
         mark_refresh_failed(&mut cache, 1, "timeout", "refresh failed");
         let warned_at = cache.last_warned_at.unwrap();
@@ -357,7 +351,6 @@ mod tests {
             last_warned_at: None,
             last_error: None,
             bytes: Some(vec![2]),
-            refreshing: false,
         });
         assert!(!state.in_flight.insert(1));
         finish_refresh(

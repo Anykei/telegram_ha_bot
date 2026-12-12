@@ -2457,7 +2457,6 @@ async fn background_graph_snapshot_and_long_text_switch_back_to_camera_backgroun
         last_warned_at: None,
         last_error: None,
         bytes: Some(b"configured-camera-background".to_vec()),
-        refreshing: false,
     });
     crate::core::update_user_state_with_mode(
         &config,

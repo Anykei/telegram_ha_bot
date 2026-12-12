@@ -287,7 +287,6 @@ pub struct UiBackgroundCache {
     pub last_warned_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub bytes: Option<Vec<u8>>,
-    pub refreshing: bool,
 }
 
 #[derive(Debug, Clone)]
