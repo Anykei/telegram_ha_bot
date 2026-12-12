@@ -37,6 +37,16 @@ impl UserSession {
     }
 }
 
+pub struct DialogueAdmission {
+    pub(crate) generation: String,
+    pub(crate) form: Option<PublishedForm>,
+}
+
+pub(crate) struct PublishedForm {
+    pub(crate) message: i32,
+    pub(crate) context: String,
+}
+
 pub struct AppConfig {
     pub html_ui: crate::bot::html_ui::HtmlUi,
     pub ha_client: Arc<dyn HomeAssistantClient>,
@@ -79,7 +89,7 @@ pub struct AppConfig {
 
     pub sessions: DashMap<u64, UserSession>,
     pub admission_lifecycle: Mutex<()>,
-    pub dialogue_generations: DashMap<u64, String>,
+    pub dialogue_generations: DashMap<u64, DialogueAdmission>,
     pub active_dialogues: DashMap<u64, crate::bot::handlers::MyDialogue>,
     pub ui_locks: DashMap<u64, Arc<Mutex<()>>>,
     pub view_updates: DashMap<u64, Arc<tokio_util::sync::CancellationToken>>,
@@ -96,6 +106,23 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
+    pub(crate) fn published_form_is_current(&self, user: u64) -> bool {
+        let Some(admission) = self.dialogue_generations.get(&user) else {
+            return false;
+        };
+        admission.form.as_ref().is_some_and(|form| {
+            self.sessions.get(&user).is_some_and(|session| {
+                form.message == session.last_menu_id && form.context == session.current_context
+            })
+        })
+    }
+
+    pub(crate) fn clear_form_binding(&self, user: u64) -> bool {
+        self.dialogue_generations
+            .get_mut(&user)
+            .is_some_and(|mut admission| admission.form.take().is_some())
+    }
+
     /// Background refreshes must not supersede accepted navigation or each other.
     pub fn try_begin_view_update(
         &self,

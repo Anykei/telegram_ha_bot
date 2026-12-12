@@ -26,8 +26,8 @@ use crate::bot::router::{
 use crate::bot::State;
 use crate::core::commands::{CommandExecution, CommandSource};
 use crate::db;
-use crate::models::AppConfig;
 use crate::models::UiMessageMode;
+use crate::models::{AppConfig, DialogueAdmission, PublishedForm};
 
 pub type MyDialogue = Dialogue<State, InMemStorage<State>>;
 
@@ -38,6 +38,7 @@ const TELEGRAM_PHOTO_CAPTION_LIMIT_CHARS: usize = 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EditViewResult {
     Updated(UiMessageMode),
+    UnchangedAtTelegram(UiMessageMode),
     NotModified,
     MessageMissing,
     ModeChanged,
@@ -71,6 +72,12 @@ pub async fn handle_command(
     let user_id = msg.from.as_ref().context("User missing")?.id.0;
     let chat_id = msg.chat.id;
     config.cancel_view_update(user_id);
+    let cancelled_state = if matches!(cmd, Command::Cancel | Command::Classic | Command::Html) {
+        dialogue.get().await?.unwrap_or_default()
+    } else {
+        State::Idle
+    };
+    close_input_form(&config, user_id, &dialogue).await?;
 
     log::info!("Processing command {:?} for user {}", cmd, user_id);
 
@@ -86,17 +93,20 @@ pub async fn handle_command(
                 };
                 db::interface::set(user_id, mode, &config.db).await?;
                 config.html_ui.retry_delivery(user_id);
-                payload = mode_switch_payload(
-                    config
-                        .sessions
-                        .get(&user_id)
-                        .and_then(|s| Payload::from_string(&s.current_context).ok())
-                        .unwrap_or(Payload::Home),
-                );
-            } else {
-                dialogue.exit().await?;
+                payload = if matches!(cancelled_state, State::Idle) {
+                    mode_switch_payload(
+                        config
+                            .sessions
+                            .get(&user_id)
+                            .and_then(|s| Payload::from_string(&s.current_context).ok())
+                            .unwrap_or(Payload::Home),
+                    )
+                } else {
+                    input_back_payload(&cancelled_state, user_id, &config).await?
+                };
             }
             let mut view = router(payload, user_id, config.clone()).await?;
+            view.next_state = None;
             if unavailable {
                 view.alert = Some(
                     super::personal::words(
@@ -130,10 +140,8 @@ pub async fn handle_command(
             }
         }
         Command::Cancel => {
-            let state = dialogue.get().await?.unwrap_or_default();
-            let payload = cancel_input_payload(&state, user_id, &config).await?;
+            let payload = cancel_input_payload(&cancelled_state, user_id, &config).await?;
             db::command_choices::cancel_all(user_id, &config.db).await?;
-            dialogue.exit().await?;
             let mut view = router(payload, user_id, config.clone()).await?;
             view.next_state = None;
             let message_id = config
@@ -148,8 +156,6 @@ pub async fn handle_command(
         }
         Command::Start => {
             db::command_choices::cancel_all(user_id, &config.db).await?;
-            // Сбрасываем диалог и удаляем старое меню
-            dialogue.exit().await?;
             if let Some(session) = config.sessions.get(&user_id) {
                 let _ = bot
                     .delete_message(chat_id, MessageId(session.last_menu_id))
@@ -739,6 +745,12 @@ pub async fn handle_callback(
     ) {
         return super::html_ui::chart_export::send(&bot, &q, &config, &payload).await;
     }
+    config.cancel_view_update(user_id);
+    close_input_form(&config, user_id, &dialogue).await?;
+    config
+        .active_dialogues
+        .entry(user_id)
+        .or_insert_with(|| dialogue.clone());
     let is_chart = payload.is_chart_navigation();
     let lang = db::get_user_language(user_id, &config.db)
         .await?
@@ -776,7 +788,6 @@ pub async fn handle_callback(
     } else {
         None
     };
-    config.cancel_view_update(user_id);
     let is_background_view = is_chart
         || payload.is_device_view()
         || payload.is_navigation_view()
@@ -799,7 +810,6 @@ pub async fn handle_callback(
 
     if is_background_view {
         let write_origin = super::html_ui::device_write_origin(&config, user_id, &payload);
-        dialogue.exit().await?;
         let token = config.begin_view_update(user_id);
         let chat_id = msg.chat().id;
         let message_id = msg.id();
@@ -913,7 +923,6 @@ pub async fn handle_callback(
     ) || matches!(&payload, Payload::Control(crate::bot::router::ControlPayload::QuickAction { cmd, .. }) if crate::bot::router::action_requires_control(cmd));
     if accepted_write {
         let write_origin = super::html_ui::device_write_origin(&config, user_id, &payload);
-        dialogue.exit().await?;
         let token = config.begin_view_update(user_id);
         let chat = msg.chat().id;
         let message = msg.id();
@@ -994,8 +1003,14 @@ pub async fn handle_callback(
             if token.is_cancelled() {
                 return Ok(());
             }
-            apply_view(
-                &bot, &config, &dialogue, chat_id, message_id, user_id, view, &token,
+            update_view_cancellable(
+                &bot,
+                chat_id,
+                message_id,
+                user_id,
+                view,
+                config.clone(),
+                Some(&token),
             )
             .await
         }
@@ -2240,7 +2255,10 @@ async fn refresh_current_view_inner(
         || (current_mode == Some(UiMessageMode::Html)
             && (!config.html_ui.has_message(user_id, message_id.0)
                 || !super::html_ui::preferred(config, user_id).await));
-    if !replace_restored_view && config.html_ui.input_is_open(user_id, message_id.0) {
+    if !replace_restored_view
+        && (config.html_ui.input_is_open(user_id, message_id.0)
+            || config.published_form_is_current(user_id))
+    {
         return Ok(());
     }
     let decoded = match Payload::from_string(context) {
@@ -2285,6 +2303,9 @@ async fn refresh_current_view_inner(
         _ = token.cancelled() => return Ok(()),
         result = router(payload, user_id, config.clone()) => result?,
     };
+    if view.next_state.is_some() {
+        return Ok(());
+    }
     let Some(generation) = view_admission(&view, config, user_id, chat_id).await? else {
         return Ok(());
     };
@@ -2301,7 +2322,9 @@ async fn refresh_current_view_inner(
         return Ok(());
     }
     if ui_refresh_is_blocked(config, user_id)
-        || (!replace_restored_view && config.html_ui.input_is_open(user_id, message_id.0))
+        || (!replace_restored_view
+            && (config.html_ui.input_is_open(user_id, message_id.0)
+                || config.published_form_is_current(user_id)))
     {
         return Ok(());
     }
@@ -2357,7 +2380,7 @@ async fn refresh_current_view_inner(
             .await;
             Ok(())
         }
-        Ok(EditViewResult::NotModified) => Ok(()),
+        Ok(EditViewResult::NotModified | EditViewResult::UnchangedAtTelegram(_)) => Ok(()),
         Ok(EditViewResult::ModeChanged) => reanchor_view_cancellable(
             bot,
             chat_id,
@@ -2433,6 +2456,7 @@ pub(super) async fn reset_view_dialogue(
         .active_dialogues
         .get(&user_id)
         .map(|entry| entry.clone());
+    config.clear_form_binding(user_id);
     if let Some(dialogue) = dialogue {
         dialogue.reset().await?;
     }
@@ -2442,44 +2466,76 @@ pub(super) async fn reset_view_dialogue(
     Ok(())
 }
 
-/// Атомарно применяет изменения стейта и обновляет сообщение.
-#[allow(clippy::too_many_arguments)]
-async fn apply_view(
-    bot: &Bot,
+pub(super) async fn close_input_form(
     config: &Arc<AppConfig>,
-    dialogue: &MyDialogue,
-    chat_id: ChatId,
-    message_id: MessageId,
     user_id: u64,
-    view: View,
-    token: &tokio_util::sync::CancellationToken,
+    dialogue: &MyDialogue,
 ) -> Result<()> {
+    let _lifecycle = config.admission_lifecycle.lock().await;
+    if db::admission_generation(user_id, &config.db)
+        .await?
+        .is_some()
     {
-        let _lifecycle = config.admission_lifecycle.lock().await;
-        if token.is_cancelled()
-            || view_admission(&view, config, user_id, chat_id)
-                .await?
-                .is_none()
-        {
-            return Ok(());
-        }
-        if let Some(new_state) = view.next_state.clone() {
-            dialogue.update(new_state).await?;
-        } else {
+        config.clear_form_binding(user_id);
+        if dialogue.get().await?.is_some() {
             dialogue.exit().await?;
         }
     }
+    Ok(())
+}
 
-    update_view_cancellable(
-        bot,
-        chat_id,
-        message_id,
-        user_id,
-        view,
-        config.clone(),
-        Some(token),
-    )
-    .await
+/// Called only after Telegram confirms delivery and the session is committed.
+/// The delivery holds ui_lock through publication of the corresponding input.
+async fn publish_form(
+    config: &Arc<AppConfig>,
+    user_id: u64,
+    message_id: MessageId,
+    context: &str,
+    generation: &str,
+    state: Option<State>,
+    cancellation: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<()> {
+    let Some(dialogue) = config
+        .active_dialogues
+        .get(&user_id)
+        .map(|entry| entry.clone())
+    else {
+        return Ok(());
+    };
+    if state.is_none()
+        && !config
+            .dialogue_generations
+            .get(&user_id)
+            .is_some_and(|entry| entry.form.is_some())
+    {
+        return Ok(());
+    }
+    let _lifecycle = config.admission_lifecycle.lock().await;
+    if cancellation.is_some_and(|token| token.is_cancelled())
+        || !is_current_session(config, user_id, message_id, context)
+        || !db::user::admission_is_current(user_id, generation, &config.db).await?
+    {
+        return Ok(());
+    }
+    if cancellation.is_some_and(|token| token.is_cancelled()) {
+        return Ok(());
+    }
+    if let Some(state) = state {
+        dialogue.update(state).await?;
+        config.dialogue_generations.insert(
+            user_id,
+            DialogueAdmission {
+                generation: generation.to_owned(),
+                form: Some(PublishedForm {
+                    message: message_id.0,
+                    context: context.to_owned(),
+                }),
+            },
+        );
+    } else if config.clear_form_binding(user_id) && dialogue.get().await?.is_some() {
+        dialogue.exit().await?;
+    }
+    Ok(())
 }
 
 pub async fn update_view(
@@ -2574,8 +2630,8 @@ pub(crate) async fn update_view_cancellable(
             return Ok(());
         }
         match result {
-            Ok(EditViewResult::Updated(mode)) => {
-                crate::core::update_user_state_for_admission(
+            Ok(EditViewResult::Updated(mode) | EditViewResult::UnchangedAtTelegram(mode)) => {
+                let committed = crate::core::update_user_state_for_admission(
                     &config,
                     user_id,
                     message_id.0,
@@ -2584,6 +2640,18 @@ pub(crate) async fn update_view_cancellable(
                     &generation,
                 )
                 .await;
+                if committed {
+                    publish_form(
+                        &config,
+                        user_id,
+                        message_id,
+                        &payload_str,
+                        &generation,
+                        view.next_state,
+                        cancellation,
+                    )
+                    .await?;
+                }
                 return Ok(());
             }
             Ok(EditViewResult::NotModified) => return Ok(()),
@@ -2774,7 +2842,7 @@ async fn edit_existing_view(
         return match res {
             Ok(_) => Ok(EditViewResult::Updated(UiMessageMode::Text)),
             Err(RequestError::Api(teloxide::ApiError::MessageNotModified)) => {
-                Ok(EditViewResult::NotModified)
+                Ok(EditViewResult::UnchangedAtTelegram(UiMessageMode::Text))
             }
             Err(e) if is_missing_message_error(&e) => Ok(EditViewResult::MessageMissing),
             Err(e) => Err(e),
@@ -2808,7 +2876,7 @@ async fn edit_existing_view(
     match res {
         Ok(_) => Ok(EditViewResult::Updated(UiMessageMode::Photo)),
         Err(RequestError::Api(teloxide::ApiError::MessageNotModified)) => {
-            Ok(EditViewResult::NotModified)
+            Ok(EditViewResult::UnchangedAtTelegram(UiMessageMode::Photo))
         }
         Err(e) if is_missing_message_error(&e) => Ok(EditViewResult::MessageMissing),
         Err(e) => Err(e),
@@ -2932,6 +3000,7 @@ pub(super) async fn view_admission(
 }
 
 async fn clear_ghost_session(config: &Arc<AppConfig>, user_id: u64) {
+    config.clear_form_binding(user_id);
     config.sessions.remove(&user_id);
     config.html_ui.clear(user_id);
 
@@ -3039,7 +3108,7 @@ async fn send_new_view(
     send_new_view_cancellable(bot, chat_id, user_id, view, config, None).await
 }
 
-async fn send_new_view_cancellable(
+pub(super) async fn send_new_view_cancellable(
     bot: &Bot,
     chat_id: ChatId,
     user_id: u64,
@@ -3094,11 +3163,12 @@ pub(crate) async fn send_new_view_inner(
         .await
         {
             Ok(Some(message)) => {
+                let context = view.payload.to_string();
                 let committed = crate::core::update_user_state_for_admission(
                     &config,
                     user_id,
                     message.0,
-                    &view.payload.to_string(),
+                    &context,
                     UiMessageMode::Html,
                     &generation,
                 )
@@ -3106,6 +3176,17 @@ pub(crate) async fn send_new_view_inner(
                 if !committed {
                     config.html_ui.clear_view(user_id);
                     let _ = bot.delete_message(chat_id, message).await;
+                } else {
+                    publish_form(
+                        &config,
+                        user_id,
+                        message,
+                        &context,
+                        &generation,
+                        view.next_state,
+                        cancellation,
+                    )
+                    .await?;
                 }
                 return Ok(committed);
             }
@@ -3201,6 +3282,16 @@ pub(crate) async fn send_new_view_inner(
         return Ok(false);
     }
     config.html_ui.clear_view(user_id);
+    publish_form(
+        &config,
+        user_id,
+        message,
+        &payload_str,
+        &generation,
+        view.next_state,
+        cancellation,
+    )
+    .await?;
     Ok(true)
 }
 
@@ -3225,11 +3316,15 @@ pub(crate) async fn cancel_input_payload(
     user: u64,
     config: &AppConfig,
 ) -> Result<Payload> {
-    use crate::bot::router::{ControlPayload, SettingsPayload};
     if let State::WaitingForNameDraft { draft_id, .. } = state {
         sqlx::query("UPDATE ui_drafts SET status='cancelled',revision=revision+1 WHERE id=? AND owner_id=? AND kind='device_name' AND status='editing'")
             .bind(draft_id).bind(user as i64).execute(&config.db).await?;
     }
+    input_back_payload(state, user, config).await
+}
+
+async fn input_back_payload(state: &State, user: u64, config: &AppConfig) -> Result<Payload> {
+    use crate::bot::router::{ControlPayload, SettingsPayload};
     Ok(match state {
         State::EditUserAlias { user_id } => {
             Payload::Admin(AdminPayload::UserProfile { id: *user_id })
@@ -3379,11 +3474,9 @@ pub async fn handle_custom_interval(
         return finalize_dialogue(bot, dialogue, msg, config, Some(new_payload)).await;
     }
 
-    keep_dialogue_with_error(
+    report_input_error(
         &bot,
-        &dialogue,
         &msg,
-        State::WaitingForGraphInterval { device_id, room_id },
         "⚠️ Ошибка: введите целое число часов от 1 до 240.".to_string(),
     )
     .await
@@ -3835,11 +3928,9 @@ pub async fn handle_add_recording_rule_input(
             let cameras = crate::db::cameras::list_room_cameras(room_id, &config.db).await?;
             if !cameras.iter().any(|camera| camera.id == input.camera_id) {
                 if editing_wizard.is_some() {
-                    return keep_dialogue_with_error(
+                    return report_input_error(
                         &bot,
-                        &dialogue,
                         &msg,
-                        State::AddRecordingRule { room_id },
                         "Строка 2: камера не принадлежит выбранной комнате.".into(),
                     )
                     .await;
@@ -3957,14 +4048,7 @@ pub async fn handle_add_recording_rule_input(
         }
         Err(text) => {
             if editing_wizard.is_some() {
-                return keep_dialogue_with_error(
-                    &bot,
-                    &dialogue,
-                    &msg,
-                    State::AddRecordingRule { room_id },
-                    text,
-                )
-                .await;
+                return report_input_error(&bot, &msg, text).await;
             }
             let err_msg = bot.send_message(msg.chat.id, text).await?;
             crate::bot::utils::spawn_delayed_delete(bot.clone(), msg.chat.id, err_msg.id, 10);
@@ -3987,14 +4071,7 @@ pub async fn handle_add_recording_rule_group_input(
     let name = match parse_recording_rule_group_name(msg.text().unwrap_or("")) {
         Ok(name) => name,
         Err(text) => {
-            keep_dialogue_with_error(
-                &bot,
-                &dialogue,
-                &msg,
-                State::AddRecordingRuleGroup { room_id },
-                text,
-            )
-            .await?;
+            report_input_error(&bot, &msg, text).await?;
             return Ok(());
         }
     };
@@ -4048,14 +4125,7 @@ pub async fn handle_add_recording_rule_group_for_wizard_input(
     let name = match parse_recording_rule_group_name(msg.text().unwrap_or("")) {
         Ok(name) => name,
         Err(text) => {
-            keep_dialogue_with_error(
-                &bot,
-                &dialogue,
-                &msg,
-                State::AddRecordingRuleGroupForWizard,
-                text,
-            )
-            .await?;
+            report_input_error(&bot, &msg, text).await?;
             return Ok(());
         }
     };
@@ -4126,14 +4196,7 @@ pub async fn handle_add_recording_rule_group_for_edit_input(
     let name = match parse_recording_rule_group_name(msg.text().unwrap_or("")) {
         Ok(name) => name,
         Err(text) => {
-            keep_dialogue_with_error(
-                &bot,
-                &dialogue,
-                &msg,
-                State::AddRecordingRuleGroupForEdit { room_id, rule_id },
-                text,
-            )
-            .await?;
+            report_input_error(&bot, &msg, text).await?;
             return Ok(());
         }
     };
@@ -4202,14 +4265,7 @@ pub async fn handle_rename_recording_rule_group_input(
     let name = match parse_recording_rule_group_name(msg.text().unwrap_or("")) {
         Ok(name) => name,
         Err(text) => {
-            keep_dialogue_with_error(
-                &bot,
-                &dialogue,
-                &msg,
-                State::RenameRecordingRuleGroup { room_id, group_id },
-                text,
-            )
-            .await?;
+            report_input_error(&bot, &msg, text).await?;
             return Ok(());
         }
     };
@@ -4217,14 +4273,7 @@ pub async fn handle_rename_recording_rule_group_input(
     if let Err(error) =
         crate::db::camera_recording_rule_groups::rename_group(group_id, &name, &config.db).await
     {
-        keep_dialogue_with_error(
-            &bot,
-            &dialogue,
-            &msg,
-            State::RenameRecordingRuleGroup { room_id, group_id },
-            recording_rule_group_error_text(&error),
-        )
-        .await?;
+        report_input_error(&bot, &msg, recording_rule_group_error_text(&error)).await?;
         return Ok(());
     }
 
@@ -4266,7 +4315,7 @@ pub async fn handle_add_action_group_input(
     let name = match parse_action_group_name(msg.text().unwrap_or("")) {
         Ok(name) => name,
         Err(text) => {
-            keep_dialogue_with_error(&bot, &dialogue, &msg, State::AddActionGroup, text).await?;
+            report_input_error(&bot, &msg, text).await?;
             return Ok(());
         }
     };
@@ -4298,16 +4347,7 @@ pub async fn handle_add_action_group_input(
             )
             .await
         }
-        Err(error) => {
-            keep_dialogue_with_error(
-                &bot,
-                &dialogue,
-                &msg,
-                State::AddActionGroup,
-                action_group_error_text(&error),
-            )
-            .await
-        }
+        Err(error) => report_input_error(&bot, &msg, action_group_error_text(&error)).await,
     }
 }
 
@@ -4325,14 +4365,7 @@ pub async fn handle_rename_action_group_input(
     let name = match parse_action_group_name(msg.text().unwrap_or("")) {
         Ok(name) => name,
         Err(text) => {
-            keep_dialogue_with_error(
-                &bot,
-                &dialogue,
-                &msg,
-                State::RenameActionGroup { group_id },
-                text,
-            )
-            .await?;
+            report_input_error(&bot, &msg, text).await?;
             return Ok(());
         }
     };
@@ -4364,16 +4397,7 @@ pub async fn handle_rename_action_group_input(
             )
             .await
         }
-        Err(error) => {
-            keep_dialogue_with_error(
-                &bot,
-                &dialogue,
-                &msg,
-                State::RenameActionGroup { group_id },
-                action_group_error_text(&error),
-            )
-            .await
-        }
+        Err(error) => report_input_error(&bot, &msg, action_group_error_text(&error)).await,
     }
 }
 
@@ -4391,14 +4415,7 @@ pub async fn handle_ha_native_alias_input(
     let name = match parse_action_group_name(msg.text().unwrap_or("")) {
         Ok(name) => name,
         Err(text) => {
-            keep_dialogue_with_error(
-                &bot,
-                &dialogue,
-                &msg,
-                State::RenameHaNativeTarget { target_id },
-                text,
-            )
-            .await?;
+            report_input_error(&bot, &msg, text).await?;
             return Ok(());
         }
     };
@@ -4448,14 +4465,7 @@ pub async fn handle_add_action_schedule_time_input(
     let time_minute = match crate::db::action_groups::parse_time_minute(msg.text().unwrap_or("")) {
         Ok(value) => value,
         Err(error) => {
-            keep_dialogue_with_error(
-                &bot,
-                &dialogue,
-                &msg,
-                State::AddActionScheduleTime { target, command },
-                error.to_string(),
-            )
-            .await?;
+            report_input_error(&bot, &msg, error.to_string()).await?;
             return Ok(());
         }
     };
@@ -4502,17 +4512,7 @@ pub async fn handle_edit_action_schedule_time_input(
     let time_minute = match db::action_groups::parse_time_minute(msg.text().unwrap_or("")) {
         Ok(value) => value,
         Err(error) => {
-            keep_dialogue_with_error(
-                &bot,
-                &dialogue,
-                &msg,
-                State::EditActionScheduleTime {
-                    target,
-                    schedule_id,
-                },
-                error.to_string(),
-            )
-            .await?;
+            report_input_error(&bot, &msg, error.to_string()).await?;
             return Ok(());
         }
     };
@@ -4562,14 +4562,7 @@ pub async fn handle_recording_rule_wizard_source_value_input(
         match crate::bot::recording_rule_wizard::source_threshold_value(msg.text().unwrap_or("")) {
             Ok(value) => value,
             Err(text) => {
-                keep_dialogue_with_error(
-                    &bot,
-                    &dialogue,
-                    &msg,
-                    State::RecordingRuleWizardSourceValue { mode },
-                    text,
-                )
-                .await?;
+                report_input_error(&bot, &msg, text).await?;
                 return Ok(());
             }
         };
@@ -4633,14 +4626,7 @@ pub async fn handle_recording_rule_wizard_active_time_input(
         {
             Ok(active_time) => active_time,
             Err(text) => {
-                keep_dialogue_with_error(
-                    &bot,
-                    &dialogue,
-                    &msg,
-                    State::RecordingRuleWizardActiveTimeValue,
-                    text,
-                )
-                .await?;
+                report_input_error(&bot, &msg, text).await?;
                 return Ok(());
             }
         };
@@ -4734,14 +4720,7 @@ pub async fn handle_recording_rule_wizard_condition_value_input(
     ) {
         Ok(condition) => condition,
         Err(text) => {
-            keep_dialogue_with_error(
-                &bot,
-                &dialogue,
-                &msg,
-                State::RecordingRuleWizardConditionValue,
-                text,
-            )
-            .await?;
+            report_input_error(&bot, &msg, text).await?;
             return Ok(());
         }
     };
@@ -4810,18 +4789,7 @@ pub async fn handle_edit_recording_rule_number_input(
     let value = match parse_range(msg.text().unwrap_or("").trim(), field.title(), min, max) {
         Ok(value) => i64::from(value),
         Err(text) => {
-            keep_dialogue_with_error(
-                &bot,
-                &dialogue,
-                &msg,
-                State::EditRecordingRuleNumber {
-                    room_id,
-                    rule_id,
-                    field,
-                },
-                text,
-            )
-            .await?;
+            report_input_error(&bot, &msg, text).await?;
             return Ok(());
         }
     };
@@ -4887,14 +4855,7 @@ pub async fn handle_edit_recording_rule_active_time_input(
         {
             Ok(active_time) => active_time,
             Err(text) => {
-                keep_dialogue_with_error(
-                    &bot,
-                    &dialogue,
-                    &msg,
-                    State::EditRecordingRuleActiveTime { room_id, rule_id },
-                    text,
-                )
-                .await?;
+                report_input_error(&bot, &msg, text).await?;
                 return Ok(());
             }
         };
@@ -4997,19 +4958,7 @@ pub async fn handle_edit_recording_rule_condition_value_input(
     ) {
         Ok(condition) => condition,
         Err(text) => {
-            keep_dialogue_with_error(
-                &bot,
-                &dialogue,
-                &msg,
-                State::EditRecordingRuleConditionValue {
-                    room_id,
-                    rule_id,
-                    device_id,
-                    operator,
-                },
-                text,
-            )
-            .await?;
+            report_input_error(&bot, &msg, text).await?;
             return Ok(());
         }
     };
@@ -5511,14 +5460,7 @@ fn recording_rule_input_help() -> String {
     "Ошибка: заполните правило в формате:\nНазвание\nID камеры\nany/all\nentity_id;operator;from;to;value\nTail seconds\nMax segment seconds\nCooldown seconds\nRetention days".to_string()
 }
 
-async fn keep_dialogue_with_error(
-    bot: &Bot,
-    dialogue: &MyDialogue,
-    msg: &Message,
-    state: State,
-    text: String,
-) -> Result<()> {
-    dialogue.update(state).await?;
+async fn report_input_error(bot: &Bot, msg: &Message, text: String) -> Result<()> {
     let err_msg = bot.send_message(msg.chat.id, text).await?;
     crate::bot::utils::spawn_delayed_delete(bot.clone(), msg.chat.id, err_msg.id, 8);
     let _ = bot.delete_message(msg.chat.id, msg.id).await;
@@ -5555,8 +5497,7 @@ async fn finalize_dialogue(
         .0;
     let chat_id = incoming_msg.chat.id;
 
-    // 1. Сбрасываем состояние диалога в Telegram
-    dialog_manager.exit().await?;
+    close_input_form(&app_config, user_id, &dialog_manager).await?;
 
     // 2. Удаляем сообщение пользователя (Cleanup)
     let _ = bot.delete_message(chat_id, incoming_msg.id).await;

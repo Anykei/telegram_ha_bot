@@ -226,6 +226,7 @@ pub(crate) async fn cleanup_expired_sessions(config: &Arc<AppConfig>) {
             continue;
         }
         config.cancel_view_update(user_id);
+        config.clear_form_binding(user_id);
         config.sessions.remove(&user_id);
         config.html_ui.clear(user_id);
         config.html_ui.retry_delivery(user_id);

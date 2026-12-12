@@ -370,12 +370,22 @@ pub async fn update_user_state_with_mode(
 }
 
 /// Record an accepted Telegram update independently of UI delivery/persistence.
+#[cfg(test)]
 pub async fn record_user_activity_for_admission(
     config: &Arc<AppConfig>,
     user_id: u64,
     generation: &str,
 ) -> anyhow::Result<bool> {
     let _lifecycle = config.admission_lifecycle.lock().await;
+    record_user_activity_locked(config, user_id, generation).await
+}
+
+/// The caller holds admission_lifecycle while validating the previous session.
+pub(crate) async fn record_user_activity_locked(
+    config: &AppConfig,
+    user_id: u64,
+    generation: &str,
+) -> anyhow::Result<bool> {
     let now = Utc::now();
     if !db::record_user_activity(user_id, generation, now, &config.db).await? {
         return Ok(false);

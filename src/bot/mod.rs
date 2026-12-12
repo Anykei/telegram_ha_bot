@@ -7,6 +7,8 @@ pub(crate) mod html_ui;
 pub(crate) mod models;
 pub(crate) mod notification;
 pub(crate) mod personal;
+#[cfg(test)]
+mod published_form_tests;
 pub(crate) mod recording_rule_wizard;
 pub(crate) mod router;
 pub(crate) mod schedule_drafts;
@@ -19,7 +21,7 @@ pub(crate) mod view_access;
 
 pub(crate) use crate::bot::router::State;
 use crate::db;
-use crate::models::AppConfig;
+use crate::models::{AppConfig, DialogueAdmission};
 use std::sync::Arc;
 use std::time::Duration;
 use teloxide::net;
@@ -29,6 +31,13 @@ use teloxide::{
     prelude::*,
     types::Update,
 };
+
+#[derive(Clone)]
+struct AcceptedUpdate {
+    admission: db::user::Admission,
+    dialogue: handlers::MyDialogue,
+    state: State,
+}
 
 /// Инициализирует экземпляр бота.
 pub fn init(token: String) -> Bot {
@@ -79,6 +88,8 @@ pub fn schema() -> UpdateHandler<anyhow::Error> {
                     .remove_dialogue(ChatId(user_id as i64))
                     .await;
                 config.sessions.remove(&user_id);
+                config.dialogue_generations.remove(&user_id);
+                config.active_dialogues.remove(&user_id);
                 drop(_lifecycle);
                 if let UpdateKind::CallbackQuery(query) = &update.kind {
                     let _ = html_ui::reject(
@@ -93,15 +104,44 @@ pub fn schema() -> UpdateHandler<anyhow::Error> {
             let same = config
                 .dialogue_generations
                 .get(&user_id)
-                .is_some_and(|old| *old == generation);
+                .is_some_and(|old| old.generation == generation);
+            let expired = config.sessions.get(&user_id).is_some_and(|session| {
+                let age = chrono::Utc::now().signed_duration_since(session.last_seen_at);
+                age.num_hours().max(0) as u64 >= config.session_ttl_hours
+            });
+            let dialogue = Dialogue::new(storage.clone(), ChatId(user_id as i64));
+            let mut state = dialogue.get().await.ok()?;
+            if !same || expired || !config.published_form_is_current(user_id) {
+                let has_input = state
+                    .as_ref()
+                    .is_some_and(|state| !matches!(state, State::Idle));
+                if has_input || !same {
+                    let _ = storage
+                        .clone()
+                        .remove_dialogue(ChatId(user_id as i64))
+                        .await;
+                    state = None;
+                }
+                if expired {
+                    config.cancel_view_update(user_id);
+                }
+                let had_published_form = config.clear_form_binding(user_id);
+                // A value typed for a closed form cannot become a free-text command.
+                if (has_input || had_published_form)
+                    && matches!(&update.kind, UpdateKind::Message(msg)
+                        if msg.text().is_some_and(|text| !text.trim_start().starts_with('/')))
+                {
+                    return None;
+                }
+            }
             if !same {
-                let _ = storage
-                    .clone()
-                    .remove_dialogue(ChatId(user_id as i64))
-                    .await;
-                config
-                    .dialogue_generations
-                    .insert(user_id, generation.clone());
+                config.dialogue_generations.insert(
+                    user_id,
+                    DialogueAdmission {
+                        generation: generation.clone(),
+                        form: None,
+                    },
+                );
             }
             if let Err(error) = db::user_display::capture(
                 user_id,
@@ -114,13 +154,17 @@ pub fn schema() -> UpdateHandler<anyhow::Error> {
             {
                 log::warn!("Could not save Telegram display metadata: {}", error);
             }
-            config
-                .active_dialogues
-                .insert(user_id, Dialogue::new(storage, ChatId(user_id as i64)));
-            drop(_lifecycle);
-            match crate::core::record_user_activity_for_admission(&config, user_id, &generation)
-                .await
-            {
+            // Re-reading at the next routing step could accept text sent before
+            // an asynchronous form edit reached Telegram.
+            let state = match state {
+                Some(state) => state,
+                None => {
+                    dialogue.update(State::Idle).await.ok()?;
+                    State::Idle
+                }
+            };
+            config.active_dialogues.insert(user_id, dialogue.clone());
+            match crate::core::record_user_activity_locked(&config, user_id, &generation).await {
                 Ok(true) => {}
                 Ok(false) => return None,
                 Err(error) => {
@@ -128,9 +172,13 @@ pub fn schema() -> UpdateHandler<anyhow::Error> {
                     return None;
                 }
             }
-            Some(db::user::Admission {
-                user_id,
-                generation,
+            Some(AcceptedUpdate {
+                admission: db::user::Admission {
+                    user_id,
+                    generation,
+                },
+                dialogue,
+                state,
             })
         },
     );
@@ -368,8 +416,10 @@ pub fn schema() -> UpdateHandler<anyhow::Error> {
     dptree::entry()
         .chain(private_filter)
         .chain(auth_filter)
+        .chain(dptree::map(|accepted: AcceptedUpdate| accepted.admission))
         .chain(admission_scope())
-        .enter_dialogue::<Update, InMemStorage<State>, State>()
+        .chain(dptree::map(|accepted: AcceptedUpdate| accepted.dialogue))
+        .chain(dptree::map(|accepted: AcceptedUpdate| accepted.state))
         .branch(command_handler)
         .branch(callback_handler)
         .branch(voice_handler)
