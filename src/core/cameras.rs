@@ -566,29 +566,55 @@ pub async fn capture_clip_to_file(
 pub(crate) struct TemporaryMedia(Arc<TemporaryMediaDirectory>);
 
 #[derive(Debug)]
-struct TemporaryMediaDirectory(PathBuf);
+struct TemporaryMediaDirectory {
+    path: PathBuf,
+    #[cfg(unix)]
+    _owner_lock: std::fs::File,
+}
+
+const TEMP_MEDIA_PREFIX: &str = "telegram-ha-media-v2-";
 static TEMP_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
-static LIVE_TEMP_DIRECTORIES: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+
+#[cfg(unix)]
+const TEMP_MEDIA_OWNER: &str = ".owner";
+#[cfg(unix)]
+const TEMP_MEDIA_MARKER: &[u8] = b"telegram-ha-bot temporary media v2\n";
 
 impl TemporaryMedia {
     pub(crate) fn new() -> Result<Self> {
-        let root = std::env::temp_dir().join("telegram-ha-owned-media");
-        std::fs::create_dir_all(&root)?;
+        Self::new_in(&std::env::temp_dir().canonicalize()?)
+    }
+
+    fn new_in(root: &Path) -> Result<Self> {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
         for _ in 0..100 {
             let path = root.join(format!(
-                "job-{}-{}-{}",
+                "{}{}-{}-{}",
+                TEMP_MEDIA_PREFIX,
                 std::process::id(),
                 chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default(),
                 TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
             ));
-            match std::fs::create_dir(&path) {
+            match builder.create(&path) {
                 Ok(()) => {
-                    LIVE_TEMP_DIRECTORIES
-                        .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(path.clone());
-                    return Ok(Self(Arc::new(TemporaryMediaDirectory(path))));
+                    #[cfg(unix)]
+                    let owner_lock = match lock_new_media_owner(root, &path) {
+                        Ok(owner_lock) => owner_lock,
+                        Err(error) => {
+                            let _ = std::fs::remove_dir(&path);
+                            return Err(error);
+                        }
+                    };
+                    return Ok(Self(Arc::new(TemporaryMediaDirectory {
+                        path,
+                        #[cfg(unix)]
+                        _owner_lock: owner_lock,
+                    })));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error.into()),
@@ -596,50 +622,146 @@ impl TemporaryMedia {
         }
         Err(anyhow!("Cannot reserve unique media directory"))
     }
+
     pub(crate) fn path(&self) -> PathBuf {
-        self.0 .0.join("video.mp4")
+        self.0.path.join("video.mp4")
     }
 }
 
 impl Drop for TemporaryMediaDirectory {
     fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+        // The owner file remains locked until the directory has been removed.
+        if let Err(error) = std::fs::remove_dir_all(&self.path) {
             if error.kind() != std::io::ErrorKind::NotFound {
                 log::warn!("Temporary media cleanup failed: {}", error);
             }
         }
-        if let Some(live) = LIVE_TEMP_DIRECTORIES.get() {
-            live.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&self.0);
+    }
+}
+
+#[cfg(unix)]
+fn lock_new_media_owner(root: &Path, path: &Path) -> Result<std::fs::File> {
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let mut lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path.join(TEMP_MEDIA_OWNER))?;
+    let owner = lock.metadata()?.uid();
+    let root = std::fs::symlink_metadata(root)?;
+    anyhow::ensure!(
+        root.is_dir() && (root.uid() == 0 || root.uid() == owner),
+        "Temporary media directory must have a trusted owner"
+    );
+    anyhow::ensure!(
+        root.mode() & 0o022 == 0 || root.mode() & 0o1000 != 0,
+        "Shared temporary media directory must have the sticky bit"
+    );
+    let directory = std::fs::symlink_metadata(path)?;
+    anyhow::ensure!(
+        directory.is_dir() && directory.uid() == owner && directory.mode() & 0o077 == 0,
+        "Temporary media job must be private and owned by the service"
+    );
+    // Incomplete initialization never counts as ownership, even after a crash.
+    lock.lock()?;
+    lock.write_all(TEMP_MEDIA_MARKER)?;
+    Ok(lock)
+}
+
+pub(crate) fn cleanup_abandoned_media() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        // A newly created directory identifies the effective filesystem owner
+        // independently of the ownership of a pre-existing temporary path.
+        let Ok(current) = TemporaryMedia::new() else {
+            return;
+        };
+        let Ok(metadata) = std::fs::symlink_metadata(&current.0.path) else {
+            return;
+        };
+        if let Some(root) = current.0.path.parent() {
+            cleanup_abandoned_media_in(root, metadata.uid(), Duration::from_secs(1800));
         }
     }
 }
 
-pub(crate) fn cleanup_abandoned_media() {
-    let root = std::env::temp_dir().join("telegram-ha-owned-media");
+#[cfg(unix)]
+fn cleanup_abandoned_media_in(root: &Path, owner: u32, minimum_age: Duration) {
+    use std::os::unix::fs::MetadataExt;
+
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
-    for entry in entries.flatten().take(256) {
+    for entry in entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(TEMP_MEDIA_PREFIX)
+        })
+        .take(256)
+    {
         let path = entry.path();
-        let live = LIVE_TEMP_DIRECTORIES.get().is_some_and(|live| {
-            live.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&path)
-        });
-        if live || !entry.file_name().to_string_lossy().starts_with("job-") {
+        let Ok(directory) = std::fs::symlink_metadata(&path) else {
             continue;
-        }
-        let old = entry
-            .metadata()
+        };
+        let old = directory
+            .modified()
             .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|m| m.elapsed().ok())
-            .is_some_and(|age| age > Duration::from_secs(1800));
-        if old {
-            let _ = std::fs::remove_dir_all(path);
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= minimum_age);
+        if directory.is_dir() && directory.uid() == owner && directory.mode() & 0o077 == 0 && old {
+            remove_abandoned_media(&path, &directory, owner);
         }
+    }
+}
+
+#[cfg(unix)]
+fn remove_abandoned_media(path: &Path, directory: &std::fs::Metadata, owner: u32) {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+
+    let marker_path = path.join(TEMP_MEDIA_OWNER);
+    let Ok(marker) = std::fs::symlink_metadata(&marker_path) else {
+        return;
+    };
+    if !marker.is_file()
+        || marker.uid() != owner
+        || marker.mode() & 0o077 != 0
+        || marker.nlink() != 1
+        || marker.len() != TEMP_MEDIA_MARKER.len() as u64
+    {
+        return;
+    }
+    let Ok(mut lock) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&marker_path)
+    else {
+        return;
+    };
+    if lock.try_lock().is_err() {
+        return;
+    }
+    let mut contents = [0; TEMP_MEDIA_MARKER.len()];
+    let same_file = |expected: &std::fs::Metadata, actual: &std::fs::Metadata| {
+        expected.dev() == actual.dev() && expected.ino() == actual.ino()
+    };
+    if lock
+        .metadata()
+        .is_ok_and(|actual| same_file(&marker, &actual))
+        && lock.read_exact(&mut contents).is_ok()
+        && contents == TEMP_MEDIA_MARKER
+        && std::fs::symlink_metadata(&marker_path).is_ok_and(|actual| same_file(&marker, &actual))
+        && std::fs::symlink_metadata(path).is_ok_and(|actual| same_file(directory, &actual))
+    {
+        let _ = std::fs::remove_dir_all(path);
     }
 }
 
@@ -1991,6 +2113,78 @@ mod tests {
         assert!(is_snapshot_source_error(
             &validate_snapshot(large).unwrap_err()
         ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temporary_media_sweep_requires_unlocked_owned_directory() -> Result<()> {
+        use std::io::Read;
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        use std::process::{Command, Stdio};
+
+        const TEST_ROOT: &str = "TELEGRAM_HA_TEST_TEMP_MEDIA_ROOT";
+        if let Some(root) = std::env::var_os(TEST_ROOT) {
+            let root = PathBuf::from(root);
+            let owner = TemporaryMedia::new_in(&root)?;
+            std::fs::write(owner.path(), b"video")?;
+            std::fs::write(
+                root.join("child-ready-started"),
+                owner.0.path.file_name().unwrap().as_encoded_bytes(),
+            )?;
+            std::fs::rename(root.join("child-ready-started"), root.join("child-ready"))?;
+            // Exiting the subprocess without dropping the owner simulates a
+            // crash. The OS releases the file lock while the job remains.
+            let _ = std::io::stdin().read(&mut [0]);
+            std::process::exit(0);
+        }
+
+        let test_root = TemporaryMedia::new()?;
+        let root = &test_root.0.path;
+        let uid = std::fs::symlink_metadata(root)?.uid();
+        let unmarked = root.join(format!("{}unmarked", TEMP_MEDIA_PREFIX));
+        std::fs::DirBuilder::new().mode(0o700).create(&unmarked)?;
+        std::fs::write(unmarked.join(TEMP_MEDIA_OWNER), b"")?;
+        let symlink = root.join(format!("{}symlink", TEMP_MEDIA_PREFIX));
+        std::os::unix::fs::symlink(&unmarked, &symlink)?;
+
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "umask 022; exec \"$@\"", "temporary media test"])
+            .arg(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "core::cameras::tests::temporary_media_sweep_requires_unlocked_owned_directory",
+            ])
+            .env(TEST_ROOT, root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let ready = root.join("child-ready");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let job = root.join(std::fs::read_to_string(&ready)?);
+        assert_eq!(std::fs::metadata(&job)?.permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            std::fs::metadata(job.join(TEMP_MEDIA_OWNER))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        cleanup_abandoned_media_in(root, uid, Duration::ZERO);
+        assert!(job.join("video.mp4").exists());
+        drop(child.stdin.take());
+        assert!(child.wait()?.success());
+
+        cleanup_abandoned_media_in(root, uid, Duration::from_secs(1800));
+        assert!(job.exists());
+        cleanup_abandoned_media_in(root, uid, Duration::ZERO);
+        assert!(!job.exists());
+        assert!(unmarked.is_dir());
+        assert!(std::fs::symlink_metadata(&symlink)?.is_symlink());
         Ok(())
     }
 
