@@ -4,6 +4,26 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 
+// Keep the expression aligned with idx_global_log_expiration. The final DATETIME
+// comparison evaluates values such as 'now' at query time and ignores invalid values.
+macro_rules! expiration_predicate {
+    () => {
+        "CASE WHEN CAST(created_at AS TEXT) GLOB '[-+0-9]*' THEN DATETIME(created_at) \
+         WHEN created_at IS NOT NULL THEN '' END < DATETIME(?1) \
+         AND DATETIME(created_at) < DATETIME(?1)"
+    };
+}
+
+const HAS_EXPIRED_EVENTS: &str = concat!(
+    "SELECT EXISTS(SELECT 1 FROM device_event_log WHERE ",
+    expiration_predicate!(),
+    ")"
+);
+const DELETE_EXPIRED_EVENTS: &str = concat!(
+    "DELETE FROM device_event_log WHERE ",
+    expiration_predicate!()
+);
+
 pub struct EventLogger;
 
 impl EventLogger {
@@ -84,11 +104,9 @@ impl EventLogger {
         // read-only and keep the same timestamp comparison for legacy rows.
         let expired: bool = crate::db::log_slow_operation(
             "device_event_log.purge.check",
-            sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM device_event_log WHERE DATETIME(created_at) < DATETIME(?))",
-            )
-            .bind(horizon)
-            .fetch_one(pool),
+            sqlx::query_scalar(HAS_EXPIRED_EVENTS)
+                .bind(horizon)
+                .fetch_one(pool),
         )
         .await?;
         if !expired {
@@ -99,7 +117,7 @@ impl EventLogger {
             crate::db::log_slow_operation("device_event_log.purge.acquire", pool.acquire()).await?;
         let result = crate::db::log_slow_operation(
             "device_event_log.purge.delete_and_commit",
-            sqlx::query("DELETE FROM device_event_log WHERE DATETIME(created_at) < DATETIME(?)")
+            sqlx::query(DELETE_EXPIRED_EVENTS)
                 .bind(horizon)
                 .execute(&mut *connection),
         )
@@ -114,6 +132,81 @@ mod tests {
     use super::*;
     use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn upgrade_indexes_expiration_without_changing_the_cutoff() -> Result<()> {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        let migrator = sqlx::migrate!("./migrations");
+        migrator.run_to(20261212130000, &pool).await?;
+        sqlx::query(
+            "INSERT INTO device_event_log (entity_id, state, created_at) VALUES
+                ('legacy', 'on', '2025-11-02 03:04:04.991'),
+                ('east', 'on', '2025-11-02T08:34:04.991+05:30'),
+                ('west', 'on', '2025-11-01T20:04:04.991-07:00'),
+                ('julian', 'on', JULIANDAY('2025-11-02 03:04:00')),
+                ('boundary', 'on', '2025-11-02T03:04:05.001Z'),
+                ('same-second', 'on', '2025-11-02T03:04:05.999+00:00'),
+                ('now', 'on', 'NoW'),
+                ('subsec', 'on', X'73756273656300747261696C'),
+                ('subsecond', 'on', 'SubSecond'),
+                ('invalid', 'on', 'not-a-date'),
+                ('missing', 'on', NULL)",
+        )
+        .execute(&pool)
+        .await?;
+        migrator.run(&pool).await?;
+
+        let cutoff = "2025-11-02T03:04:05.001+00:00";
+        for statement in [HAS_EXPIRED_EVENTS, DELETE_EXPIRED_EVENTS] {
+            let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN {statement}"
+            )))
+            .bind(cutoff)
+            .fetch_all(&pool)
+            .await?;
+            assert!(
+                plan.iter().any(|(_, _, _, detail)| {
+                    detail.contains("SEARCH")
+                        && detail.contains("idx_global_log_expiration")
+                        && detail.contains("<expr><?")
+                }),
+                "{plan:?}"
+            );
+        }
+
+        // A future cutoff distinguishes dynamic values from NULL or invalid
+        // values, even though neither expires at the normal retention cutoff.
+        for cutoff in [cutoff, "9999-01-01 00:00:00"] {
+            let mut tx = pool.begin().await?;
+            let expected: Vec<String> = sqlx::query_scalar(
+                "SELECT entity_id FROM device_event_log
+                 WHERE DATETIME(created_at) < DATETIME(?1)
+                 ORDER BY entity_id",
+            )
+            .bind(cutoff)
+            .fetch_all(&mut *tx)
+            .await?;
+            assert!(
+                sqlx::query_scalar::<_, bool>(HAS_EXPIRED_EVENTS)
+                    .bind(cutoff)
+                    .fetch_one(&mut *tx)
+                    .await?
+            );
+            let mut deleted: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "{DELETE_EXPIRED_EVENTS} RETURNING entity_id"
+            )))
+            .bind(cutoff)
+            .fetch_all(&mut *tx)
+            .await?;
+            deleted.sort_unstable();
+            assert_eq!(deleted, expected);
+            tx.rollback().await?;
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn alert_uses_latest_instant_across_timestamp_formats() -> Result<()> {
