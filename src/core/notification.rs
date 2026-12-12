@@ -815,6 +815,131 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_ha_refresh_waits_for_navigation_ack_and_failed_replacement(
+    ) -> anyhow::Result<()> {
+        use crate::bot::handlers::{handle_callback, MyDialogue};
+        use crate::bot::router::control_tests::mock_telegram_responses;
+        use crate::bot::State;
+        use serde_json::json;
+        use teloxide::dispatching::dialogue::InMemStorage;
+        use tokio::sync::Notify;
+
+        let config = crate::test_support::config().await;
+        for user in [42, 43] {
+            db::add_user(user, &config.db).await?;
+            let mut session = session_for(Payload::Home);
+            session.last_menu_id = user as i32;
+            config.sessions.insert(user, session);
+        }
+        let entity = "sensor.hall";
+        db::rooms::sync_rooms_from_ha("hall", "Hall", &config.db).await?;
+        db::devices::sync_device(entity, "hall", "Hall temperature", "sensor", &config.db).await?;
+        db::subscriptions::toggle_hidden(entity, &config.db).await?;
+        db::subscriptions::toggle_subscription(42, entity, &config.db).await?;
+        let nav_started = Arc::new(Notify::new());
+        let nav_release = Arc::new(Notify::new());
+        let rejected = (
+            400,
+            json!({"ok":false,"error_code":400,"description":"Bad Request: can't parse entities"}),
+        );
+        let card = |user| {
+            (
+                200,
+                json!({"ok":true,"result":{"message_id":user,"date":1,
+            "chat":{"id":user,"type":"private"},"photo":[{"file_id":"image","file_unique_id":"image","width":1,"height":1}]}}),
+            )
+        };
+        let (bot, navigation_requests) = mock_telegram_responses(
+            vec![
+                (200, json!({"ok":true,"result":true})),
+                rejected.clone(),
+                rejected,
+                card(42),
+            ],
+            Some((nav_started.clone(), nav_release.clone())),
+        )
+        .await?;
+        let q = serde_json::from_value(
+            json!({"id":"nav-help","from":{"id":42,"is_bot":false,"first_name":"Owner"},
+            "chat_instance":"private","data":Payload::Help.to_string(),
+            "message":{"message_id":42,"date":1,"chat":{"id":42,"type":"private"},"text":"Home"}}),
+        )?;
+        let dialogue = MyDialogue::new(InMemStorage::<State>::new(), ChatId(42));
+        let nav = tokio::spawn(handle_callback(bot, q, config.clone(), dialogue));
+        tokio::time::timeout(Duration::from_secs(3), nav_started.notified()).await?;
+
+        let (events, rx) = mpsc::channel(1);
+        let stop = CancellationToken::new();
+        let inputs = tokio::spawn({
+            let config = config.clone();
+            let stop = stop.clone();
+            async move {
+                process_inputs(rx, &config, &config.notification_delivery.refreshes, stop).await;
+            }
+        });
+        events
+            .send(NotifyEvent {
+                received_at: Utc::now(),
+                entity_id: entity.into(),
+                old_state: "OLDVALUE".into(),
+                new_state: "ACKHELDVALUE".into(),
+                friendly_name: "Hall temperature".into(),
+                device_class: None,
+            })
+            .await?;
+        let refreshes = &config.notification_delivery.refreshes;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while refreshes.len() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert!(enqueue_current_refresh(&config, 43).await?);
+
+        let other_started = Arc::new(Notify::new());
+        let other_release = Arc::new(Notify::new());
+        let (bot, refresh_requests) = mock_telegram_responses(
+            vec![card(43), card(42)],
+            Some((other_started.clone(), other_release.clone())),
+        )
+        .await?;
+        let worker = tokio::spawn({
+            let config = config.clone();
+            async move { process_refreshes(bot, &config).await }
+        });
+        tokio::time::timeout(Duration::from_secs(3), other_started.notified()).await?;
+        assert_eq!(
+            refreshes.len(),
+            1,
+            "navigation must retain the Home refresh while ACK is in flight"
+        );
+        other_release.notify_one();
+        nav_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), nav).await???;
+        let nav_calls =
+            tokio::time::timeout(Duration::from_secs(3), navigation_requests).await???;
+        assert!(nav_calls[0]["method"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("answercallbackquery"));
+        let refresh_calls =
+            tokio::time::timeout(Duration::from_secs(3), refresh_requests).await???;
+        let target = refresh_calls[1]["multipart"].as_str().unwrap();
+        assert!(target.contains("name=\"chat_id\"\r\n\r\n42\r\n"));
+        assert!(target.contains("name=\"message_id\"\r\n\r\n42\r\n"));
+        assert!(target.contains("ACKHELDVALUE"));
+        assert_eq!(
+            config.sessions.get(&42).unwrap().current_context,
+            Payload::Home.to_string()
+        );
+        stop.cancel();
+        tokio::time::timeout(Duration::from_secs(3), inputs).await??;
+        tokio::time::timeout(Duration::from_secs(3), worker).await??;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn home_event_waits_for_navigation_without_blocking_another_user() -> anyhow::Result<()> {
         use crate::bot::router::control_tests::mock_telegram_responses;
         use serde_json::json;

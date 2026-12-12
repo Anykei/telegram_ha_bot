@@ -499,7 +499,7 @@ async fn deliver_view_request(
 pub(super) struct AcceptedWidgetCallback {
     pub payload: Payload,
     pub slots: handlers::CallbackSlots,
-    pub transition: Option<crate::models::FormTransition>,
+    pub update: Option<handlers::TrackedViewUpdate>,
     pub temperature: Option<handlers::QueuedCallbackTemperature>,
 }
 
@@ -540,17 +540,19 @@ async fn answer_widget_busy(
 async fn accept_widget_refresh(
     bot: &Bot,
     query: &CallbackQuery,
+    config: &Arc<AppConfig>,
     snapshot: &WidgetSession,
 ) -> Result<Option<AcceptedWidgetCallback>> {
     let Some(slots) = handlers::CallbackSlots::reserve_view() else {
         answer_widget_busy(bot, query, snapshot, "control.busy").await?;
         return Ok(None);
     };
+    let update = handlers::TrackedViewUpdate::new(config, query.from.id.0, None);
     answer(bot, query, "").await?;
     Ok(Some(AcceptedWidgetCallback {
         payload: snapshot.view.payload.for_refresh(),
         slots,
-        transition: None,
+        update: Some(update),
         temperature: None,
     }))
 }
@@ -626,7 +628,7 @@ pub(super) async fn resolve_for_callback(
     let refresh_input =
         parts[2] == "read" && snapshot.view.next_state.is_some() && !snapshot.claimed;
     if parts[2] == "read" && !refresh_input {
-        let accepted = accept_widget_refresh(bot, query, &snapshot).await?;
+        let accepted = accept_widget_refresh(bot, query, config, &snapshot).await?;
         if accepted.is_some() {
             config
                 .html_ui
@@ -679,7 +681,7 @@ pub(super) async fn resolve_for_callback(
             .media
             .blocks(user, &snapshot.generation, &target)
     }) {
-        return accept_widget_refresh(bot, query, &snapshot).await;
+        return accept_widget_refresh(bot, query, config, &snapshot).await;
     }
     if let Payload::Control(super::router::ControlPayload::QuickAction { device, cmd, .. }) = action
     {
@@ -690,7 +692,7 @@ pub(super) async fn resolve_for_callback(
                 .blocks(user, *device, &snapshot.generation)
         {
             // A refreshed revision must not turn a still-pending command into a new write.
-            return accept_widget_refresh(bot, query, &snapshot).await;
+            return accept_widget_refresh(bot, query, config, &snapshot).await;
         }
     }
     let Some(slots) = handlers::CallbackSlots::reserve(action) else {
@@ -734,11 +736,14 @@ pub(super) async fn resolve_for_callback(
             }
         }
     }
-    let transition = config.begin_form_transition(
-        user,
-        Some(message.id().0),
-        handlers::payload_opens_text_form(action),
-    );
+    let update = (!handlers::callback_exports_chart(action)).then(|| {
+        let transition = config.begin_form_transition(
+            user,
+            Some(message.id().0),
+            handlers::payload_opens_text_form(action),
+        );
+        handlers::TrackedViewUpdate::new(config, user, transition)
+    });
     // Acknowledge before handing off to handlers that may wait for HA. A failed
     // ACK keeps the claim consumed; recovery must read state, never retry a write.
     if let Err(error) = answer(bot, query, "").await {
@@ -751,7 +756,7 @@ pub(super) async fn resolve_for_callback(
     Ok(Some(AcceptedWidgetCallback {
         payload: action.clone(),
         slots,
-        transition,
+        update,
         temperature,
     }))
 }

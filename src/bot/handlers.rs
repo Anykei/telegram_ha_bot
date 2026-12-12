@@ -301,7 +301,7 @@ pub(crate) fn looks_like_text_command(text: &str) -> bool {
         || crate::bot::text_commands::parse_device_text_command(&normalized).is_some()
 }
 
-struct TrackedViewUpdate {
+pub(super) struct TrackedViewUpdate {
     config: Arc<AppConfig>,
     user_id: u64,
     token: Arc<tokio_util::sync::CancellationToken>,
@@ -309,7 +309,7 @@ struct TrackedViewUpdate {
 }
 
 impl TrackedViewUpdate {
-    fn new(
+    pub(super) fn new(
         config: &Arc<AppConfig>,
         user_id: u64,
         form_transition: Option<crate::models::FormTransition>,
@@ -1099,6 +1099,16 @@ impl QueuedCallbackTemperature {
     }
 }
 
+pub(super) fn callback_exports_chart(payload: &Payload) -> bool {
+    matches!(
+        payload,
+        Payload::Control(ControlPayload::QuickAction {
+            cmd: DeviceCmd::ExportChart,
+            ..
+        })
+    )
+}
+
 /// Основной диспетчер нажатий на кнопки.
 pub async fn handle_callback(
     bot: Bot,
@@ -1108,14 +1118,14 @@ pub async fn handle_callback(
 ) -> Result<()> {
     let user_id = q.from.id.0;
     let widget = super::html_ui::is_widget(&q);
-    let (payload, slots, widget_transition, widget_temperature) = if widget {
+    let (payload, slots, widget_update, widget_temperature) = if widget {
         let Some(accepted) = super::html_ui::resolve_for_callback(&bot, &q, &config).await? else {
             return Ok(());
         };
         (
             accepted.payload,
             accepted.slots,
-            accepted.transition,
+            accepted.update,
             accepted.temperature,
         )
     } else {
@@ -1145,13 +1155,7 @@ pub async fn handle_callback(
     };
     let msg = q.message.as_ref().context("Message missing")?;
     let CallbackSlots { view: slot, media } = slots;
-    if matches!(
-        &payload,
-        Payload::Control(ControlPayload::QuickAction {
-            cmd: DeviceCmd::ExportChart,
-            ..
-        })
-    ) {
+    if callback_exports_chart(&payload) {
         let _slot = slot;
         return super::html_ui::chart_export::send(&bot, &q, &config, &payload).await;
     }
@@ -1184,12 +1188,33 @@ pub async fn handle_callback(
             }
         }
     }
-    let form_transition = if widget {
-        widget_transition
+    let temperature_request = if widget {
+        widget_temperature
     } else {
-        config.begin_form_transition(user_id, Some(msg.id().0), payload_opens_text_form(&payload))
+        match enqueue_callback_temperature(&config, user_id, &payload).await {
+            Ok(temperature) => temperature,
+            Err(_) => {
+                let lang = db::get_user_language(user_id, &config.db)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(config.default_language);
+                let _ =
+                    super::html_ui::reject(&bot, &q, crate::i18n::t(lang, "climate.busy")).await;
+                return Ok(());
+            }
+        }
     };
-    config.cancel_view_update(user_id);
+    // Replace the previous token atomically. An accepted callback owns the
+    // foreground while its acknowledgement and rendering are in flight.
+    let update = widget_update.unwrap_or_else(|| {
+        let form_transition = config.begin_form_transition(
+            user_id,
+            Some(msg.id().0),
+            payload_opens_text_form(&payload),
+        );
+        TrackedViewUpdate::new(&config, user_id, form_transition)
+    });
     config
         .active_dialogues
         .entry(user_id)
@@ -1200,18 +1225,6 @@ pub async fn handle_callback(
         .ok()
         .flatten()
         .unwrap_or(config.default_language);
-    let temperature_request = if widget {
-        widget_temperature
-    } else {
-        match enqueue_callback_temperature(&config, user_id, &payload).await {
-            Ok(temperature) => temperature,
-            Err(_) => {
-                let _ =
-                    super::html_ui::reject(&bot, &q, crate::i18n::t(lang, "climate.busy")).await;
-                return Ok(());
-            }
-        }
-    };
     let is_background_view = is_chart
         || payload.is_device_view()
         || payload.is_navigation_view()
@@ -1234,7 +1247,6 @@ pub async fn handle_callback(
 
     if is_background_view {
         let write_origin = super::html_ui::device_write_origin(&config, user_id, &payload);
-        let update = TrackedViewUpdate::new(&config, user_id, form_transition);
         let chat_id = msg.chat().id;
         let message_id = msg.id();
         start_callback_work(Some(slot), async move {
@@ -1293,7 +1305,6 @@ pub async fn handle_callback(
     }
 
     if let Payload::Command(command_payload) = payload {
-        let update = TrackedViewUpdate::new(&config, user_id, form_transition);
         let chat_id = msg.chat().id;
         let message_id = msg.id();
         start_callback_work(Some(slot), async move {
@@ -1330,7 +1341,6 @@ pub async fn handle_callback(
     ) || matches!(&payload, Payload::Control(crate::bot::router::ControlPayload::QuickAction { cmd, .. }) if crate::bot::router::action_requires_control(cmd));
     if accepted_write {
         let write_origin = super::html_ui::device_write_origin(&config, user_id, &payload);
-        let update = TrackedViewUpdate::new(&config, user_id, form_transition);
         let chat = msg.chat().id;
         let message = msg.id();
         start_callback_work(Some(slot), async move {
@@ -1403,7 +1413,6 @@ pub async fn handle_callback(
         media,
     )
     .await?;
-    let update = TrackedViewUpdate::new(&config, user_id, form_transition);
     let chat_id = msg.chat().id;
     let message_id = msg.id();
     start_callback_work(Some(slot), async move {
