@@ -900,6 +900,69 @@ async fn full_voice_errors_after_dispatch_never_fall_back_to_local_write() -> an
 }
 
 #[tokio::test]
+async fn full_voice_rechecks_policy_and_admission_before_post() -> anyhow::Result<()> {
+    use std::time::Duration;
+
+    for revocation in ["voice", "readonly", "admission"] {
+        let (mut config, ha) = setup().await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let cfg = Arc::get_mut(&mut config).unwrap();
+        cfg.ha_url = format!("http://{}", listener.local_addr()?);
+        cfg.voice_command_engine = crate::options::VoiceCommandEngine::HaConversationFull;
+
+        let choice = db::command_choices::create(42, "{}", &config.db).await?;
+        let dispatch = config.runtime_status.write().await;
+        let task = tokio::spawn({
+            let config = config.clone();
+            async move {
+                commands::execute_voice_text(42, false, "выключи люстру", &config).await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if db::command_choices::get(choice, 42, &config.db)
+                    .await?
+                    .is_some_and(|choice| choice.status == "cancelled")
+                {
+                    return anyhow::Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await??;
+        match revocation {
+            "voice" => assert!(!db::access::toggle_user_voice_access(42, &config.db).await?),
+            "readonly" => {
+                sqlx::query("INSERT INTO user_profiles(user_id, voice_command_engine) VALUES (42, 'ha_conversation_readonly') ON CONFLICT(user_id) DO UPDATE SET voice_command_engine = excluded.voice_command_engine")
+                    .execute(&config.db)
+                    .await?;
+            }
+            "admission" => {
+                db::delete_user(42, &config.db).await?;
+                db::add_user(42, &config.db).await?;
+            }
+            _ => unreachable!(),
+        }
+        drop(dispatch);
+
+        let result = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::select! {
+                accepted = listener.accept() => panic!("Conversation POST reached HA after {revocation} changed: {accepted:?}"),
+                result = task => result?,
+            }
+        })
+        .await??;
+        assert!(
+            matches!(result, CommandExecution::Done { message, .. }
+            if message.contains("Команда не отправлена")),
+            "{revocation}"
+        );
+        assert!(ha.calls.lock().unwrap().is_empty(), "{revocation}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn full_voice_connect_failure_keeps_local_fallback() -> anyhow::Result<()> {
     let (mut config, ha) = setup().await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

@@ -116,6 +116,31 @@ pub async fn get_user_voice_command_engine(
         .unwrap_or(default_engine))
 }
 
+pub(crate) async fn can_delegate_voice_conversation(
+    user_id: u64,
+    is_admin: bool,
+    admission: &str,
+    default_engine: VoiceCommandEngine,
+    pool: &SqlitePool,
+) -> Result<bool> {
+    let profile: Option<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT COALESCE(p.can_use_voice, 1), p.voice_command_engine
+         FROM users u LEFT JOIN user_profiles p ON p.user_id = u.id
+         WHERE u.id = ? AND u.admission_generation = ?",
+    )
+    .bind(user_id as i64)
+    .bind(admission)
+    .fetch_optional(pool)
+    .await?;
+    Ok(profile.is_some_and(|(voice, engine)| {
+        let engine = engine
+            .as_deref()
+            .map(VoiceCommandEngine::from_db)
+            .unwrap_or(default_engine);
+        (is_admin || voice != 0) && engine == VoiceCommandEngine::HaConversationFull
+    }))
+}
+
 pub async fn cycle_user_voice_command_engine(
     user_id: u64,
     default_engine: VoiceCommandEngine,

@@ -287,10 +287,26 @@ pub async fn execute_voice_text(
                 .await;
             }
 
-            match execute_ha_conversation(user_id, text, &admission, config).await {
+            let language = db::get_user_language(user_id, &config.db)
+                .await?
+                .unwrap_or(config.default_language);
+            if !can_dispatch_conversation(user_id, is_admin, &admission, config).await? {
+                return Ok(conversation_not_sent(language, admission));
+            }
+            match execute_ha_conversation(user_id, text, &admission, language, config).await {
                 Ok(execution) => Ok(execution),
                 Err(ha_error) if crate::core::action_results::definitely_not_sent(&ha_error) => {
-                    execute_text(user_id, is_admin, CommandSource::Voice, text, config).await
+                    if !can_dispatch_conversation(user_id, is_admin, &admission, config).await? {
+                        return Ok(conversation_not_sent(language, admission));
+                    }
+                    db::user::with_admission(
+                        db::user::Admission {
+                            user_id,
+                            generation: admission,
+                        },
+                        execute_text(user_id, is_admin, CommandSource::Voice, text, config),
+                    )
+                    .await
                 }
                 Err(_) => Ok(CommandExecution::Done {
                     message: unknown_message(user_id, config).await?,
@@ -1271,36 +1287,51 @@ fn command_token_stem(token: &str) -> String {
     token.to_string()
 }
 
-async fn execute_ha_conversation(
+async fn can_dispatch_conversation(
     user_id: u64,
-    text: &str,
+    is_admin: bool,
     admission: &str,
-    config: &Arc<AppConfig>,
-) -> Result<CommandExecution> {
-    let language = db::get_user_language(user_id, &config.db)
-        .await?
-        .unwrap_or(config.default_language);
+    config: &AppConfig,
+) -> Result<bool> {
     if config
         .runtime_status
         .read()
         .await
         .shutdown_requested_at
         .is_some()
-        || db::user::admission_generation(user_id, &config.db)
-            .await?
-            .is_none()
     {
-        return Ok(CommandExecution::Done {
-            message: if language == crate::i18n::Language::En {
-                "Command was not sent: application is stopping or access was revoked."
-            } else {
-                "Команда не отправлена: приложение останавливается или доступ отозван."
-            }
-            .into(),
-            displayed_resources: Vec::new(),
-            admission_generation: admission.to_owned(),
-        });
+        return Ok(false);
     }
+    db::access::can_delegate_voice_conversation(
+        user_id,
+        is_admin,
+        admission,
+        config.voice_command_engine,
+        &config.db,
+    )
+    .await
+}
+
+fn conversation_not_sent(language: crate::i18n::Language, admission: String) -> CommandExecution {
+    CommandExecution::Done {
+        message: if language == crate::i18n::Language::En {
+            "Command was not sent: the voice settings or access changed, or the application is stopping."
+        } else {
+            "Команда не отправлена: изменились настройки голоса или доступ, либо приложение останавливается."
+        }
+        .into(),
+        displayed_resources: Vec::new(),
+        admission_generation: admission,
+    }
+}
+
+async fn execute_ha_conversation(
+    user_id: u64,
+    text: &str,
+    admission: &str,
+    language: crate::i18n::Language,
+    config: &AppConfig,
+) -> Result<CommandExecution> {
     let answer = crate::ha::conversation::process(
         &config.ha_url,
         &config.ha_token,
