@@ -21,7 +21,6 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 const SUBSCRIBE_ID: u64 = 1;
-const SNAPSHOT_ID: u64 = 2;
 
 type HaSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -83,8 +82,32 @@ enum ConnectionPhase {
     AwaitingAuth,
     Authenticating,
     Subscribing,
-    Synchronizing,
-    Ready,
+    Subscribed,
+}
+
+enum SnapshotRequest {
+    RetryAt(Instant),
+    Awaiting { id: u64, deadline: Instant },
+}
+
+impl SnapshotRequest {
+    fn deadline(&self) -> Instant {
+        match self {
+            Self::RetryAt(at) => *at,
+            Self::Awaiting { deadline, .. } => *deadline,
+        }
+    }
+
+    fn retry_after(backoff: &mut Duration) -> Self {
+        let retry = Self::RetryAt(Instant::now() + *backoff);
+        *backoff = MAX_BACKOFF.min(backoff.saturating_mul(2));
+        retry
+    }
+}
+
+struct ConnectionTiming {
+    request_timeout: Duration,
+    ping_interval: Duration,
 }
 
 pub(crate) fn spawn_event_listener(
@@ -128,7 +151,18 @@ async fn start_event_listener(
         };
         let result = match connection {
             Ok(Ok((mut socket, _))) => {
-                run_connection(&mut socket, &ha_token, &cancel, &tx, &states).await
+                run_connection(
+                    &mut socket,
+                    &ha_token,
+                    &cancel,
+                    &tx,
+                    &states,
+                    ConnectionTiming {
+                        request_timeout: REQUEST_TIMEOUT,
+                        ping_interval: PING_INTERVAL,
+                    },
+                )
+                .await
             }
             Ok(Err(error)) => Err(error.into()),
             Err(error) => {
@@ -157,36 +191,49 @@ async fn run_connection(
     cancel: &CancellationToken,
     tx: &mpsc::Sender<NotifyEvent>,
     states: &CurrentStates,
+    timing: ConnectionTiming,
 ) -> Result<()> {
     let mut phase = ConnectionPhase::AwaitingAuth;
-    let mut deadline = Instant::now() + REQUEST_TIMEOUT;
-    let mut request_id = SNAPSHOT_ID;
-    let mut awaiting_pong = false;
+    let mut deadline = Instant::now() + timing.request_timeout;
+    let mut request_id = SUBSCRIBE_ID;
+    let mut awaiting_pong = None;
+    let mut snapshot = None::<SnapshotRequest>;
+    let mut snapshot_backoff = INITIAL_BACKOFF;
     // Only the latest update per entity is needed to merge with the initial snapshot.
     // Real events continue to enter the ordered notification channel independently.
     let mut changes_during_sync = HashMap::<String, StateDelta>::new();
 
     loop {
+        let snapshot_deadline = snapshot.as_ref().map(SnapshotRequest::deadline);
         let message = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(()),
             _ = sleep_until(deadline) => {
-                if phase == ConnectionPhase::Synchronizing {
-                    // Snapshots supplement live events. Keep a working subscription
-                    // and accept new real changes even if the snapshot was unavailable.
-                    warn!("HA states snapshot timed out");
-                    changes_during_sync = HashMap::new();
-                    phase = ConnectionPhase::Ready;
-                    deadline = Instant::now() + PING_INTERVAL;
-                    continue;
-                }
-                if phase != ConnectionPhase::Ready || awaiting_pong {
+                if phase != ConnectionPhase::Subscribed || awaiting_pong.is_some() {
                     bail!("HA WebSocket response timed out");
                 }
                 request_id += 1;
-                awaiting_pong = true;
-                deadline = Instant::now() + REQUEST_TIMEOUT;
+                awaiting_pong = Some(request_id);
+                deadline = Instant::now() + timing.request_timeout;
                 send_json(socket, json!({"id": request_id, "type": "ping"}), deadline, cancel).await?;
+                continue;
+            }
+            _ = sleep_until(snapshot_deadline.unwrap_or(deadline)), if snapshot_deadline.is_some() => {
+                if matches!(snapshot, Some(SnapshotRequest::Awaiting { .. })) {
+                    warn!("HA states snapshot timed out");
+                    snapshot = Some(SnapshotRequest::retry_after(&mut snapshot_backoff));
+                } else {
+                    request_id += 1;
+                    let deadline = Instant::now() + timing.request_timeout;
+                    send_json(
+                        socket,
+                        json!({"id": request_id, "type": "get_states"}),
+                        deadline,
+                        cancel,
+                    )
+                    .await?;
+                    snapshot = Some(SnapshotRequest::Awaiting { id: request_id, deadline });
+                }
                 continue;
             }
             message = socket.next() => message.context("HA closed the WebSocket")??,
@@ -209,7 +256,7 @@ async fn run_connection(
         match (kind, &phase) {
             (Some("auth_required"), ConnectionPhase::AwaitingAuth) => {
                 phase = ConnectionPhase::Authenticating;
-                deadline = Instant::now() + REQUEST_TIMEOUT;
+                deadline = Instant::now() + timing.request_timeout;
                 send_json(
                     socket,
                     json!({"type": "auth", "access_token": ha_token}),
@@ -221,7 +268,7 @@ async fn run_connection(
             (Some("auth_invalid"), _) => bail!("HA WebSocket authentication rejected"),
             (Some("auth_ok"), ConnectionPhase::Authenticating) => {
                 phase = ConnectionPhase::Subscribing;
-                deadline = Instant::now() + REQUEST_TIMEOUT;
+                deadline = Instant::now() + timing.request_timeout;
                 send_json(
                     socket,
                     json!({"id": SUBSCRIBE_ID, "type": "subscribe_events", "event_type": "state_changed"}),
@@ -233,21 +280,25 @@ async fn run_connection(
                 if value["success"].as_bool() != Some(true) {
                     bail!("HA rejected the state_changed subscription");
                 }
-                phase = ConnectionPhase::Synchronizing;
-                deadline = Instant::now() + REQUEST_TIMEOUT;
-                send_json(
-                    socket,
-                    json!({"id": SNAPSHOT_ID, "type": "get_states"}),
-                    deadline,
-                    cancel,
-                )
-                .await?;
+                phase = ConnectionPhase::Subscribed;
+                let now = Instant::now();
+                deadline = now + timing.ping_interval;
+                snapshot = Some(SnapshotRequest::RetryAt(now));
             }
-            (Some("result"), ConnectionPhase::Synchronizing) if id == Some(SNAPSHOT_ID) => {
-                let pending = std::mem::take(&mut changes_during_sync);
+            (Some("result"), ConnectionPhase::Subscribed) => {
+                let Some(SnapshotRequest::Awaiting {
+                    id: active_id,
+                    deadline,
+                }) = snapshot
+                else {
+                    continue;
+                };
+                if id != Some(active_id) || Instant::now() >= deadline {
+                    continue;
+                }
                 match read_snapshot(&value) {
                     Ok(mut by_entity) => {
-                        for (id, change) in pending {
+                        for (id, change) in std::mem::take(&mut changes_during_sync) {
                             change.apply(&mut by_entity, &id);
                         }
                         *states.view.write().await = StateView {
@@ -255,23 +306,23 @@ async fn run_connection(
                             last_snapshot_at: Some(received_at),
                             by_entity,
                         };
+                        snapshot = None;
                         info!("HA WebSocket subscription confirmed and states synchronized");
                     }
-                    Err(error) => warn!("HA states snapshot unavailable: {error:#}"),
+                    Err(error) => {
+                        warn!("HA states snapshot unavailable: {error:#}");
+                        snapshot = Some(SnapshotRequest::retry_after(&mut snapshot_backoff));
+                    }
                 }
-                phase = ConnectionPhase::Ready;
-                deadline = Instant::now() + PING_INTERVAL;
             }
-            (Some("event"), ConnectionPhase::Synchronizing | ConnectionPhase::Ready)
-                if id == Some(SUBSCRIBE_ID) =>
-            {
+            (Some("event"), ConnectionPhase::Subscribed) if id == Some(SUBSCRIBE_ID) => {
                 let Some((event, change)) = read_state_change(&value["event"], received_at) else {
                     continue;
                 };
-                change.apply(&mut states.view.write().await.by_entity, &event.entity_id);
-                if phase == ConnectionPhase::Synchronizing {
-                    let previous = changes_during_sync.get(&event.entity_id);
-                    if !change.is_older_than(previous.and_then(|delta| delta.updated_at)) {
+                let previous = changes_during_sync.get(&event.entity_id);
+                if !change.is_older_than(previous.and_then(|delta| delta.updated_at)) {
+                    change.apply(&mut states.view.write().await.by_entity, &event.entity_id);
+                    if snapshot.is_some() {
                         changes_during_sync.insert(event.entity_id.clone(), change);
                     }
                 }
@@ -281,11 +332,17 @@ async fn run_connection(
                 }
                 // Subscriber backpressure is local. Reconnecting on a deadline
                 // spent inside this queue would discard unread real events.
-                deadline += forwarding_at.elapsed();
+                let forwarded_in = forwarding_at.elapsed();
+                deadline += forwarded_in;
+                if let Some(SnapshotRequest::Awaiting { deadline, .. }) = &mut snapshot {
+                    *deadline += forwarded_in;
+                }
             }
-            (Some("pong"), ConnectionPhase::Ready) if awaiting_pong && id == Some(request_id) => {
-                awaiting_pong = false;
-                deadline = Instant::now() + PING_INTERVAL;
+            (Some("pong"), ConnectionPhase::Subscribed)
+                if awaiting_pong.is_some() && id == awaiting_pong =>
+            {
+                awaiting_pong = None;
+                deadline = Instant::now() + timing.ping_interval;
             }
             _ => {}
         }
@@ -417,6 +474,7 @@ mod tests {
     use super::*;
     use tokio::net::TcpListener;
 
+    const SNAPSHOT_ID: u64 = SUBSCRIBE_ID + 1;
     type TestSocket = WebSocketStream<TcpStream>;
 
     async fn send(socket: &mut TestSocket, value: Value) -> Result<()> {
@@ -544,6 +602,107 @@ mod tests {
         .await??;
         cancel.cancel();
         worker.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn timed_out_snapshot_recovers_on_a_live_subscription() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("ws://{}/api/websocket", listener.local_addr()?);
+        let cancel = CancellationToken::new();
+        let _cancel_on_return = cancel.clone().drop_guard();
+        let states = Arc::new(CurrentStates::default());
+        let (tx, mut rx) = mpsc::channel(10);
+        let request_timeout = Duration::from_secs(1);
+        let worker = tokio::spawn({
+            let cancel = cancel.clone();
+            let states = states.clone();
+            async move {
+                let (mut socket, _) = connect_async(url).await?;
+                run_connection(
+                    &mut socket,
+                    "test-token",
+                    &cancel,
+                    &tx,
+                    &states,
+                    ConnectionTiming {
+                        request_timeout,
+                        ping_interval: Duration::from_millis(100),
+                    },
+                )
+                .await
+            }
+        });
+
+        timeout(Duration::from_secs(8), async {
+            let mut socket = subscribe(&listener).await?;
+            allow_subscription(&mut socket).await?;
+            let first_expiry = Instant::now() + request_timeout;
+            send(&mut socket, json!({
+                "type": "event", "id": SUBSCRIBE_ID, "event": {
+                    "event_type": "state_changed",
+                    "data": {"entity_id": "light.hall",
+                        "new_state": {"state": "on", "last_updated": "2026-12-10T02:05:01+00:00"}}
+                }
+            })).await?;
+            assert_eq!(rx.recv().await.context("Missing light event")?.new_state, "on");
+            let mut saw_ping_in_backoff = false;
+            let mut last_id = SNAPSHOT_ID;
+            let mut retried = false;
+            loop {
+                let request = receive(&mut socket).await?;
+                let id = request["id"].as_u64().context("Missing request ID")?;
+                assert!(id > last_id);
+                last_id = id;
+                match request["type"].as_str() {
+                    Some("ping") => {
+                        saw_ping_in_backoff |= !retried && Instant::now() >= first_expiry;
+                        send(&mut socket, json!({"id": id, "type": "pong"})).await?;
+                    }
+                    Some("get_states") if !retried => {
+                        retried = true;
+                        send_snapshot(&mut socket, json!([{"entity_id": "light.late", "state": "off"}]))
+                            .await?;
+                        send(&mut socket, json!({
+                            "type": "result", "id": id, "success": true, "result": {}
+                        })).await?;
+                        send(&mut socket, json!({
+                            "type": "event", "id": SUBSCRIBE_ID, "event": {
+                                "event_type": "state_changed", "time_fired": "2026-12-10T02:05:01+00:00",
+                                "data": {"entity_id": "sensor.removed", "new_state": null}
+                            }
+                        })).await?;
+                        assert_eq!(rx.recv().await.context("Missing removal event")?.entity_id, "sensor.removed");
+                        assert!(!states.read().await.fresh);
+                    }
+                    Some("get_states") => {
+                        send(&mut socket, json!({
+                            "type": "result", "id": id, "success": true, "result": [
+                                {"entity_id": "light.hall", "state": "off", "last_updated": "2026-12-10T02:05:01+00:00"},
+                                {"entity_id": "sensor.removed", "state": "ok", "last_updated": "2026-12-10T02:05:00+00:00"},
+                                {"entity_id": "binary_sensor.door", "state": "on"}
+                            ]
+                        })).await?;
+                        break;
+                    }
+                    _ => bail!("Unexpected HA request {request}"),
+                }
+            }
+            assert!(saw_ping_in_backoff);
+            wait_until_fresh(&states, true).await;
+            {
+                let view = states.read().await;
+                assert_eq!(view.by_entity["light.hall"].state, "on");
+                assert_eq!(view.by_entity["binary_sensor.door"].state, "on");
+                assert!(!view.by_entity.contains_key("sensor.removed"));
+                assert!(!view.by_entity.contains_key("light.late"));
+            }
+            assert_eq!(rx.try_recv().unwrap_err(), mpsc::error::TryRecvError::Empty);
+            cancel.cancel();
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        worker.await??;
         Ok(())
     }
 
