@@ -317,6 +317,15 @@ impl TrackedViewUpdate {
             form_transition,
         }
     }
+
+    fn try_background(config: &Arc<AppConfig>, user_id: u64) -> Option<Self> {
+        Some(Self {
+            config: config.clone(),
+            user_id,
+            token: config.try_begin_view_update(user_id)?,
+            form_transition: None,
+        })
+    }
 }
 
 impl Drop for TrackedViewUpdate {
@@ -2385,16 +2394,41 @@ pub async fn refresh_current_view(
     message_id: MessageId,
     context: &str,
 ) -> Result<()> {
-    let Some(token) = config.try_begin_view_update(user_id) else {
-        return Ok(());
+    refresh_queued_view(bot, config, user_id, chat_id, message_id, context)
+        .await
+        .map(|_| ())
+}
+
+pub(crate) enum RefreshDisposition {
+    Complete,
+    Deferred,
+}
+
+pub(crate) async fn refresh_queued_view(
+    bot: &Bot,
+    config: &Arc<AppConfig>,
+    user_id: u64,
+    chat_id: ChatId,
+    message_id: MessageId,
+    context: &str,
+) -> Result<RefreshDisposition> {
+    let Some(update) = TrackedViewUpdate::try_background(config, user_id) else {
+        return Ok(RefreshDisposition::Deferred);
     };
-    let result =
-        refresh_current_view_inner(bot, config, user_id, chat_id, message_id, context, &token)
-            .await;
-    let retry = !token.is_cancelled()
+    let result = refresh_current_view_inner(
+        bot,
+        config,
+        user_id,
+        chat_id,
+        message_id,
+        context,
+        &update.token,
+    )
+    .await;
+    let retry = !update.token.is_cancelled()
         && is_current_session(config, user_id, message_id, context)
         && ui_refresh_is_blocked(config, user_id);
-    config.finish_view_update(user_id, &token);
+    drop(update);
     if retry {
         crate::core::enqueue_view_refresh(config, user_id, message_id, context).await?;
     }
@@ -2409,17 +2443,17 @@ async fn refresh_current_view_inner(
     message_id: MessageId,
     context: &str,
     token: &tokio_util::sync::CancellationToken,
-) -> Result<()> {
+) -> Result<RefreshDisposition> {
     if !is_current_session(config, user_id, message_id, context) {
         log::debug!(
             "Skip stale refresh before render for user {} context {}",
             user_id,
             context
         );
-        return Ok(());
+        return Ok(RefreshDisposition::Complete);
     }
     if ui_refresh_is_blocked(config, user_id) {
-        return Ok(());
+        return Ok(RefreshDisposition::Complete);
     }
 
     let current_mode = config.sessions.get(&user_id).map(|s| s.ui_message_mode);
@@ -2431,7 +2465,7 @@ async fn refresh_current_view_inner(
         && (config.html_ui.input_is_open(user_id, message_id.0)
             || config.published_form_is_current(user_id))
     {
-        return Ok(());
+        return Ok(RefreshDisposition::Complete);
     }
     let decoded = match Payload::from_string(context) {
         Ok(payload) => payload,
@@ -2445,7 +2479,7 @@ async fn refresh_current_view_inner(
                 | Payload::AdminSettings(crate::bot::router::SettingsPayload::EditName { .. })
         )
     {
-        return Ok(());
+        return Ok(RefreshDisposition::Complete);
     }
     let payload = if replace_restored_view {
         let payload = mode_switch_payload(decoded);
@@ -2462,43 +2496,50 @@ async fn refresh_current_view_inner(
     // competes with navigation for Telegram's edit quota.
     if !replace_restored_view {
         if payload.is_chart_navigation() {
-            return Ok(());
+            return Ok(RefreshDisposition::Complete);
         }
         if let Payload::TextPage { screen, .. } = &payload {
             if !super::text_pages::is_home_page(*screen, user_id, config).await? {
-                return Ok(());
+                return Ok(RefreshDisposition::Complete);
             }
         }
     }
     let mut view = tokio::select! {
         biased;
-        _ = token.cancelled() => return Ok(()),
+        _ = token.cancelled() => return Ok(RefreshDisposition::Deferred),
         result = router(payload, user_id, config.clone()) => result?,
     };
     if view.next_state.is_some() {
-        return Ok(());
+        return Ok(RefreshDisposition::Complete);
     }
     let Some(generation) = view_admission(&view, config, user_id, chat_id).await? else {
-        return Ok(());
+        return Ok(RefreshDisposition::Complete);
     };
     view.admission_generation = Some(generation.clone());
     let ui_lock = config.ui_lock_for(user_id);
-    let _guard = ui_lock.lock().await;
+    let _guard = tokio::select! {
+        biased;
+        _ = token.cancelled() => return Ok(RefreshDisposition::Deferred),
+        guard = ui_lock.lock() => guard,
+    };
 
-    if token.is_cancelled() || !is_current_session(config, user_id, message_id, context) {
+    if token.is_cancelled() {
+        return Ok(RefreshDisposition::Deferred);
+    }
+    if !is_current_session(config, user_id, message_id, context) {
         log::debug!(
             "Skip stale refresh before edit for user {} context {}",
             user_id,
             context
         );
-        return Ok(());
+        return Ok(RefreshDisposition::Complete);
     }
     if ui_refresh_is_blocked(config, user_id)
         || (!replace_restored_view
             && (config.html_ui.input_is_open(user_id, message_id.0)
                 || config.published_form_is_current(user_id)))
     {
-        return Ok(());
+        return Ok(RefreshDisposition::Complete);
     }
 
     if replace_restored_view {
@@ -2514,10 +2555,16 @@ async fn refresh_current_view_inner(
         .await;
         match result {
             Ok(true) => reset_view_dialogue(config, user_id, &generation, token).await?,
+            Ok(false) if token.is_cancelled() => return Ok(RefreshDisposition::Deferred),
             Ok(false) => {}
-            Err(error) => return handle_live_refresh_error(config, user_id, Err(error)),
+            Err(error) => {
+                handle_live_refresh_error(config, user_id, Err(error))?;
+                if token.is_cancelled() {
+                    return Ok(RefreshDisposition::Deferred);
+                }
+            }
         }
-        return Ok(());
+        return Ok(RefreshDisposition::Complete);
     }
 
     let mut edited = Cow::Borrowed(&view);
@@ -2540,7 +2587,7 @@ async fn refresh_current_view_inner(
         {
             block_user_ui_refresh(config, user_id, retry_after.chrono_duration());
         }
-        return Ok(());
+        return Ok(RefreshDisposition::Deferred);
     }
     let result = match result {
         Ok(EditViewResult::Updated(mode)) => {
@@ -2615,7 +2662,13 @@ async fn refresh_current_view_inner(
             .map(|_| ())
         }
     };
-    handle_live_refresh_error(config, user_id, result)
+    handle_live_refresh_error(config, user_id, result).map(|_| {
+        if token.is_cancelled() {
+            RefreshDisposition::Deferred
+        } else {
+            RefreshDisposition::Complete
+        }
+    })
 }
 
 fn handle_live_refresh_error(

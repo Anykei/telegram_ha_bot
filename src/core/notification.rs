@@ -13,6 +13,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{interval, sleep, Duration, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
+use crate::bot::handlers::{refresh_queued_view, RefreshDisposition};
 use crate::bot::router::{AdminPayload, ControlPayload, Payload};
 use crate::bot::utils::md;
 use crate::db;
@@ -21,6 +22,8 @@ use crate::models::{AppConfig, NotificationData, NotificationScope, UserSession}
 
 const UI_REFRESH_CAPACITY: usize = 256;
 const UI_REFRESH_WORKERS: usize = 4;
+
+struct RefreshQueueFull;
 
 struct RefreshTarget {
     message_id: MessageId,
@@ -68,6 +71,27 @@ impl LatestRefreshes {
             target.ready_at = None;
             true
         });
+        self.ready.notify_one();
+    }
+
+    fn defer(&self, user_id: u64, target: RefreshTarget) -> Result<(), RefreshQueueFull> {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A producer can publish a newer anchor while this refresh is running.
+        if self.closed.load(Ordering::Acquire) || pending.contains_key(&user_id) {
+            return Ok(());
+        }
+        if pending.len() >= UI_REFRESH_CAPACITY {
+            return Err(RefreshQueueFull);
+        }
+        pending.insert(user_id, target);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    pub(crate) fn notify_view_update_finished(&self) {
         self.ready.notify_one();
     }
 
@@ -203,7 +227,7 @@ pub fn spawn_notification_processor(
                 process_inputs(rx, &config, refreshes, cancel_token).await;
                 heartbeat_cancel.cancel();
             },
-            process_refreshes(bot, &config, refreshes),
+            process_refreshes(bot, &config),
             refresh_heartbeat(&config, &heartbeat_cancel),
         );
     })
@@ -271,13 +295,14 @@ async fn process_inputs(
     refreshes.close();
 }
 
-async fn process_refreshes(bot: Bot, config: &Arc<AppConfig>, refreshes: &LatestRefreshes) {
+async fn process_refreshes(bot: Bot, config: &Arc<AppConfig>) {
+    let refreshes = &config.notification_delivery.refreshes;
     let mut jobs = JoinSet::new();
     let mut active = HashMap::new();
     loop {
         while jobs.len() < UI_REFRESH_WORKERS {
-            let Some((user_id, target)) =
-                refreshes.take(|user_id| !active.values().any(|running| *running == user_id))
+            let Some((user_id, mut target)) =
+                refreshes.take(|user_id| can_start_refresh(config, refreshes, &active, user_id))
             else {
                 break;
             };
@@ -290,29 +315,40 @@ async fn process_refreshes(bot: Bot, config: &Arc<AppConfig>, refreshes: &Latest
                 };
                 db::user::with_admission(admission, async move {
                     // Pending work cannot restore a screen superseded by navigation.
-                    let current = config.sessions.get(&user_id).is_some_and(|s| {
+                    if !config.sessions.get(&user_id).is_some_and(|s| {
                         s.last_menu_id == target.message_id.0 && s.current_context == target.context
-                    });
-                    if current
-                        && db::admission_is_current(user_id, &target.generation, &config.db)
+                    }) || !db::admission_is_current(user_id, &target.generation, &config.db)
                             .await
                             .unwrap_or(false)
                     {
-                        if let Err(error) = crate::bot::handlers::refresh_current_view(
-                            &bot,
-                            &config,
-                            user_id,
-                            ChatId(user_id as i64),
-                            target.message_id,
-                            &target.context,
-                        )
-                        .await
-                        {
-                            warn!(
-                                "operation=ui_refresh owner={} result=failed reason={}",
-                                user_id, error
-                            );
+                        return;
+                    }
+                    match refresh_queued_view(
+                        &bot,
+                        &config,
+                        user_id,
+                        ChatId(user_id as i64),
+                        target.message_id,
+                        &target.context,
+                    )
+                    .await
+                    {
+                        Ok(RefreshDisposition::Complete) => {}
+                        Ok(RefreshDisposition::Deferred) => {
+                            let Some(blocked_until) = config.sessions.get(&user_id).and_then(|s| {
+                                (s.last_menu_id == target.message_id.0
+                                    && s.current_context == target.context)
+                                    .then_some(s.ui_refresh_blocked_until)
+                            }) else {
+                                return;
+                            };
+                            target.ready_at = target.ready_at.max(blocked_until);
+                            if config.notification_delivery.refreshes.defer(user_id, target).is_err() {
+                                config.runtime_status.write().await.ui_refresh_overflow += 1;
+                                warn!("operation=ui_refresh owner={user_id} stage=defer result=overflow");
+                            }
                         }
+                        Err(error) => warn!("operation=ui_refresh owner={user_id} result=failed reason={error}"),
                     }
                 })
                 .await;
@@ -324,7 +360,8 @@ async fn process_refreshes(bot: Bot, config: &Arc<AppConfig>, refreshes: &Latest
             break;
         }
         let deadline = if jobs.len() < UI_REFRESH_WORKERS {
-            refreshes.next_deadline(|user_id| !active.values().any(|running| *running == user_id))
+            refreshes
+                .next_deadline(|user_id| can_start_refresh(config, refreshes, &active, user_id))
         } else {
             None
         };
@@ -346,6 +383,16 @@ async fn process_refreshes(bot: Bot, config: &Arc<AppConfig>, refreshes: &Latest
             }
         }
     }
+}
+
+fn can_start_refresh(
+    config: &AppConfig,
+    refreshes: &LatestRefreshes,
+    active: &HashMap<tokio::task::Id, u64>,
+    user_id: u64,
+) -> bool {
+    !active.values().any(|running| *running == user_id)
+        && (refreshes.closed.load(Ordering::Acquire) || !config.view_updates.contains_key(&user_id))
 }
 
 async fn process_and_dispatch(
@@ -556,6 +603,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn home_event_waits_for_navigation_without_blocking_another_user() -> anyhow::Result<()> {
+        use crate::bot::router::control_tests::mock_telegram_responses;
+        use serde_json::json;
+
+        let config = crate::test_support::config().await;
+        for user in [42, 43] {
+            db::add_user(user, &config.db).await?;
+            let mut session = session_for(Payload::Home);
+            session.last_menu_id = user as i32;
+            config.sessions.insert(user, session);
+        }
+        let entity = "sensor.hall";
+        db::rooms::sync_rooms_from_ha("hall", "Hall", &config.db).await?;
+        db::devices::sync_device(entity, "hall", "Hall temperature", "sensor", &config.db).await?;
+        db::subscriptions::toggle_hidden(entity, &config.db).await?;
+        db::subscriptions::toggle_subscription(42, entity, &config.db).await?;
+        let navigation = config.begin_view_update(42);
+        let (events, rx) = mpsc::channel(1);
+        let stop = CancellationToken::new();
+        let inputs = tokio::spawn({
+            let config = config.clone();
+            let stop = stop.clone();
+            async move {
+                process_inputs(rx, &config, &config.notification_delivery.refreshes, stop).await;
+            }
+        });
+        events
+            .send(NotifyEvent {
+                received_at: Utc::now(),
+                entity_id: entity.into(),
+                old_state: "OLDSENSORVALUE".into(),
+                new_state: "LATESTSENSORVALUE".into(),
+                friendly_name: "Hall temperature".into(),
+                device_class: None,
+            })
+            .await?;
+        let refreshes = &config.notification_delivery.refreshes;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while refreshes.len() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert!(enqueue_current_refresh(&config, 43).await?);
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (bot, server) = mock_telegram_responses(
+            [43, 42]
+                .map(|user| {
+                    (
+                        200,
+                        json!({"ok":true,"result":{"message_id":user,"date":1,
+                    "chat":{"id":user,"type":"private"},
+                    "photo":[{"file_id":"image","file_unique_id":"image","width":1,"height":1}]}}),
+                    )
+                })
+                .to_vec(),
+            Some((started.clone(), release.clone())),
+        )
+        .await?;
+        let worker = tokio::spawn({
+            let config = config.clone();
+            async move { process_refreshes(bot, &config).await }
+        });
+        tokio::time::timeout(Duration::from_secs(3), started.notified()).await?;
+        assert_eq!(
+            refreshes.len(),
+            1,
+            "The occupied Home needs one deferred refresh"
+        );
+        assert!(Arc::ptr_eq(
+            &config.view_updates.get(&42).unwrap(),
+            &navigation
+        ));
+        assert!(!navigation.is_cancelled());
+
+        release.notify_one();
+        config.finish_view_update(42, &navigation);
+        let requests = tokio::time::timeout(Duration::from_secs(3), server).await???;
+        for (request, (user, has_event)) in requests.iter().zip([(43, false), (42, true)]) {
+            let body = request["multipart"].as_str().unwrap();
+            assert!(body.contains(&format!("name=\"chat_id\"\r\n\r\n{user}\r\n")));
+            assert!(body.contains(&format!("name=\"message_id\"\r\n\r\n{user}\r\n")));
+            assert_eq!(body.contains("LATESTSENSORVALUE"), has_event);
+        }
+        stop.cancel();
+        tokio::time::timeout(Duration::from_secs(3), inputs).await??;
+        tokio::time::timeout(Duration::from_secs(3), worker).await??;
+        assert_eq!(refreshes.len(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn blocked_telegram_does_not_delay_thousand_event_transitions() {
         let config = crate::test_support::config().await;
         db::add_user(42, &config.db).await.unwrap();
@@ -642,12 +783,25 @@ mod tests {
                 ready_at: None,
             }
         ));
+        assert!(refreshes
+            .defer(
+                0,
+                RefreshTarget {
+                    message_id: MessageId(1),
+                    context: "interrupted".into(),
+                    generation: "superseded".into(),
+                    ready_at: None,
+                },
+            )
+            .is_ok());
         assert_eq!(refreshes.len(), UI_REFRESH_CAPACITY);
         let (other, _) = refreshes.take(|user_id| user_id != 0).unwrap();
         assert_eq!(other, 1);
         let (user_id, target) = refreshes.take(|_| true).unwrap();
         assert_eq!(user_id, 0);
+        assert_eq!(target.message_id, MessageId(2));
         assert_eq!(target.context, "latest");
+        assert_eq!(target.generation, "test");
     }
 
     #[tokio::test]
@@ -785,7 +939,7 @@ mod tests {
 
         let worker = tokio::spawn({
             let config = config.clone();
-            async move { process_refreshes(bot, &config, &config.notification_delivery.refreshes).await }
+            async move { process_refreshes(bot, &config).await }
         });
         let requests = tokio::time::timeout(Duration::from_secs(5), server).await???;
         refreshes.close();

@@ -189,6 +189,9 @@ impl AppConfig {
     pub fn cancel_view_update(&self, user_id: u64) {
         if let Some((_, token)) = self.view_updates.remove(&user_id) {
             token.cancel();
+            self.notification_delivery
+                .refreshes
+                .notify_view_update_finished();
         }
     }
 
@@ -197,8 +200,15 @@ impl AppConfig {
         user_id: u64,
         token: &Arc<tokio_util::sync::CancellationToken>,
     ) {
-        self.view_updates
-            .remove_if(&user_id, |_, current| Arc::ptr_eq(current, token));
+        if self
+            .view_updates
+            .remove_if(&user_id, |_, current| Arc::ptr_eq(current, token))
+            .is_some()
+        {
+            self.notification_delivery
+                .refreshes
+                .notify_view_update_finished();
+        }
     }
 
     pub fn ui_lock_for(&self, user_id: u64) -> Arc<Mutex<()>> {
