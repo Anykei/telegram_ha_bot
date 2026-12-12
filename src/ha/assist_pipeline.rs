@@ -6,6 +6,8 @@ use std::time::Duration;
 use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
 use tungstenite::{Bytes, Utf8Bytes};
 
+use super::{sanitized_websocket_connect_error, websocket_url};
+
 const CHUNK_SIZE: usize = 16 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -49,22 +51,17 @@ async fn transcribe_pcm_once(
     timeout_s: u64,
     pcm: &[u8],
 ) -> Result<String> {
-    let ws_url = ha_url
-        .replace("http", "ws")
-        .trim_end_matches('/')
-        .to_string()
-        + "/api/websocket";
-
-    let (ws_stream, _) = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(&ws_url))
-        .await
-        .with_context(|| {
-            format!(
-                "Timeout подключения к HA Assist WebSocket после {}с: {}",
-                CONNECT_TIMEOUT.as_secs(),
-                ws_url
-            )
-        })?
-        .with_context(|| format!("Не удалось подключиться к HA Assist WebSocket: {}", ws_url))?;
+    let (ws_stream, _) =
+        tokio::time::timeout(CONNECT_TIMEOUT, connect_async(websocket_url(ha_url)?))
+            .await
+            .with_context(|| {
+                format!(
+                    "Timeout подключения к HA Assist WebSocket после {}с",
+                    CONNECT_TIMEOUT.as_secs()
+                )
+            })?
+            .map_err(sanitized_websocket_connect_error)
+            .context("Не удалось подключиться к HA Assist WebSocket")?;
     let (mut write, mut read) = ws_stream.split();
 
     authenticate(&mut write, &mut read, ha_token).await?;
@@ -429,6 +426,93 @@ fn is_retryable_assist_error(error: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::TcpListener;
+    use tungstenite::handshake::server::{Request, Response};
+
+    #[tokio::test]
+    async fn transcribe_pcm_preserves_the_proxy_path_in_the_websocket_request() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let ha_url = format!(
+            "http://user:password@{}/edge/http%2Fcore/?secret=query#fragment",
+            listener.local_addr()?
+        );
+        let server = async {
+            let (stream, _) = listener.accept().await?;
+            let mut socket = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |request: &Request, response: Response| {
+                    assert_eq!(request.uri().path(), "/edge/http%2Fcore/api/websocket");
+                    assert!(request.uri().query().is_none());
+                    assert!(!request.headers().contains_key("authorization"));
+                    Ok(response)
+                },
+            )
+            .await?;
+            socket
+                .send(Message::Text(
+                    json!({"type": "auth_required"}).to_string().into(),
+                ))
+                .await?;
+            assert_eq!(
+                next_json(&mut socket).await?,
+                json!({
+                    "type": "auth",
+                    "access_token": "fixture-token"
+                })
+            );
+            socket
+                .send(Message::Text(json!({"type": "auth_ok"}).to_string().into()))
+                .await?;
+            let run = next_json(&mut socket).await?;
+            assert_eq!(run["type"], "assist_pipeline/run");
+            assert_eq!(run["start_stage"], "stt");
+            assert_eq!(run["end_stage"], "stt");
+            for event in [
+                json!({"type": "run-start", "data": {"runner_data": {"stt_binary_handler_id": 7}}}),
+                json!({"type": "stt-start"}),
+            ] {
+                socket
+                    .send(Message::Text(
+                        json!({"type": "event", "event": event}).to_string().into(),
+                    ))
+                    .await?;
+            }
+            for bytes in [&[7, 1, 2][..], &[7][..]] {
+                assert_eq!(
+                    socket.next().await.context("Missing PCM frame")??,
+                    Message::Binary(Bytes::copy_from_slice(bytes))
+                );
+            }
+            socket
+                .send(Message::Text(
+                    json!({
+                        "type": "event", "event": {
+                            "type": "stt-end", "data": {"stt_output": {"text": "test speech"}}
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (text, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                transcribe_pcm_once(
+                    &ha_url,
+                    "fixture-token",
+                    Some("pipeline"),
+                    16000,
+                    5,
+                    &[1, 2]
+                ),
+                server
+            )
+        })
+        .await??;
+        assert_eq!(text, "test speech");
+        Ok(())
+    }
 
     #[test]
     fn compact_json_preserves_short_values_and_truncates_at_utf8_boundaries() {

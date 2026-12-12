@@ -54,10 +54,11 @@ impl EnvPaths {
         info!("📄 Options: {:?}", self.options);
         info!("🗄 Database: {:?}", self.database);
         info!("🛠 Migration: {:?}", self.migrations);
-        info!("🔗 HA URL: {}", self.ha_url);
+        let ha_mock = self.ha_url == "mock://home-assistant";
+        info!("🔗 HA mode: {}", if ha_mock { "mock" } else { "live" });
 
         ensure!(
-            self.ha_url == "mock://home-assistant" || !self.ha_token.is_empty(),
+            ha_mock || !self.ha_token.is_empty(),
             "Critical Error: HA_TOKEN not set!"
         );
 

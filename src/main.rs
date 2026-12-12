@@ -88,10 +88,10 @@ async fn main() -> Result<()> {
     .validate()
     .context("Error checking env variables.")?;
     info!(
-        "Startup config: db={}, migrations={}, ha_url={}, default_language={:?}, voice_enabled={}, html_widgets_enabled={}, recording_storage={}, recording_parallel_jobs={}",
+        "Startup config: db={}, migrations={}, ha_mock={}, default_language={:?}, voice_enabled={}, html_widgets_enabled={}, recording_storage={}, recording_parallel_jobs={}",
         paths.db_url(),
         paths.migrations.display(),
-        paths.ha_url,
+        options.ha_mock_enabled,
         options.default_language,
         options.voice_enabled,
         options.html_widgets_enabled,

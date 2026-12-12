@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use tungstenite::Message;
 
 use super::models::NotifyEvent;
+use super::{sanitized_websocket_connect_error, websocket_url};
 
 const INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -130,13 +131,12 @@ async fn start_event_listener(
     tx: mpsc::Sender<NotifyEvent>,
     states: Arc<CurrentStates>,
 ) {
-    let ha_url = ha_url.trim_end_matches('/');
-    let ws_url = if let Some(address) = ha_url.strip_prefix("https://") {
-        format!("wss://{address}/api/websocket")
-    } else if let Some(address) = ha_url.strip_prefix("http://") {
-        format!("ws://{address}/api/websocket")
-    } else {
-        format!("{ha_url}/api/websocket")
+    let ws_url = match websocket_url(&ha_url) {
+        Ok(url) => url,
+        Err(error) => {
+            warn!("Cannot start HA WebSocket listener: {error:#}");
+            return;
+        }
     };
     let mut backoff = INITIAL_BACKOFF;
     loop {
@@ -164,7 +164,7 @@ async fn start_event_listener(
                 )
                 .await
             }
-            Ok(Err(error)) => Err(error.into()),
+            Ok(Err(error)) => Err(sanitized_websocket_connect_error(error)),
             Err(error) => {
                 Err(anyhow::Error::new(error).context("HA WebSocket connection timed out"))
             }
