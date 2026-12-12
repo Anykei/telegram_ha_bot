@@ -2060,15 +2060,22 @@ pub(crate) fn tmp_output_path(output_path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use image::ImageEncoder;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     async fn snapshot_response(response: &'static [u8]) -> Result<reqwest::Response> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}/snapshot", listener.local_addr()?);
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await?;
-            socket.read(&mut [0; 1024]).await?;
-            socket.write_all(response).await
+            let (socket, _) = listener.accept().await?;
+            let mut socket = BufReader::new(socket);
+            let mut header = String::new();
+            loop {
+                if socket.read_line(&mut header).await? == 0 || header == "\r\n" {
+                    break;
+                }
+                header.clear();
+            }
+            socket.get_mut().write_all(response).await
         });
         let response = reqwest::Client::builder()
             .no_proxy()

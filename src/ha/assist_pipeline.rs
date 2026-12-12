@@ -482,6 +482,7 @@ mod tests {
     use tungstenite::handshake::server::{Request, Response};
 
     #[tokio::test]
+    #[allow(clippy::result_large_err)] // tungstenite fixes the handshake callback error type.
     async fn transcribe_pcm_preserves_the_proxy_path_in_the_websocket_request() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let ha_url = format!(
