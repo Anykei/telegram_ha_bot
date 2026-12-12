@@ -104,6 +104,77 @@ async fn request(rx: &mut mpsc::UnboundedReceiver<Value>) -> Result<Value> {
         .context("API stopped")
 }
 
+#[tokio::test]
+async fn voice_replay_is_stopped_before_get_file() -> Result<()> {
+    use crate::bot::{published_form_tests, telegram_message_tests};
+
+    let path = telegram_message_tests::temporary_database();
+    let url = format!("sqlite://{}", path.display());
+    let config = telegram_message_tests::runtime(&url).await?;
+    let update = json!({
+        "update_id": 45,
+        "message": {
+            "message_id": 10, "date": 1,
+            "from": {"id": 1, "is_bot": false, "first_name": "Owner"},
+            "chat": {"id": 1, "type": "private"},
+            "voice": {"file_id": "voice", "file_unique_id": "unique", "file_size": 5, "duration": 1, "mime_type": "audio/ogg"}
+        }
+    });
+    let message: Message = serde_json::from_value(update["message"].clone())?;
+    assert!(message.voice().is_some(), "{message:?}");
+    assert!(config.voice_enabled);
+    // Both getFile and sendMessage can parse this reply. The large file size
+    // ends the accepted voice attempt before any file download or recognition.
+    let mut reply = message_reply(config.root_user);
+    reply["result"]["file_id"] = json!("voice");
+    reply["result"]["file_unique_id"] = json!("unique");
+    reply["result"]["file_size"] = json!(50_000_000);
+    let (bot, mut requests, server) = api(
+        config.root_user,
+        vec![Reply::json(reply.clone()), Reply::json(reply)],
+    )
+    .await?;
+    assert!(
+        published_form_tests::dispatch(&config, &bot, &InMemStorage::new(), update.clone())
+            .await
+            .context("First voice dispatch")?
+    );
+    let mut methods = Vec::new();
+    tokio::time::timeout(StdDuration::from_secs(5), async {
+        while let Some(request) = requests.recv().await {
+            let method = request["method"].as_str().unwrap_or("");
+            methods.push(method.to_owned());
+            if method.to_ascii_lowercase().contains("/getfile") {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .with_context(|| {
+        format!("Waiting for getFile from the first voice attempt; observed {methods:?}")
+    })?
+    .then_some(())
+    .with_context(|| format!("First voice test transport stopped; observed {methods:?}"))?;
+    tokio::time::timeout(StdDuration::from_secs(5), async {
+        while config.view_updates.contains_key(&config.root_user) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .context("Waiting for the accepted voice command to finish")?;
+    server.abort();
+    config.db.close().await;
+
+    let config = telegram_message_tests::runtime(&url).await?;
+    telegram_message_tests::reject_replay(&config, &InMemStorage::new(), update)
+        .await
+        .context("Replayed voice dispatch after reopen")?;
+    config.db.close().await;
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
 async fn readonly_execution(config: &mut Arc<AppConfig>, user: u64) -> Result<CommandExecution> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let cfg = Arc::get_mut(config).unwrap();

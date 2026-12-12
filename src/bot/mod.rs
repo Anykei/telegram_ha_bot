@@ -16,6 +16,8 @@ pub(crate) mod router;
 pub(crate) mod schedule_drafts;
 pub(crate) mod screen_structure;
 mod screens;
+#[cfg(test)]
+mod telegram_message_tests;
 pub(crate) mod text_commands;
 pub(crate) mod text_pages;
 pub(crate) mod utils;
@@ -103,6 +105,34 @@ pub fn schema() -> UpdateHandler<anyhow::Error> {
                 }
                 return None;
             };
+            match &update.kind {
+                UpdateKind::Message(msg) if msg.text().is_some() || msg.voice().is_some() => {
+                    if msg.id.0 <= 0 {
+                        return None;
+                    }
+                    match db::telegram_message_claims::claim(
+                        msg.chat.id.0,
+                        msg.id.0,
+                        &generation,
+                        &config.db,
+                    )
+                    .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => return None,
+                        Err(error) => {
+                            log::error!("Could not claim Telegram message: {}", error);
+                            drop(_lifecycle);
+                            let _ = bot.send_message(
+                                msg.chat.id,
+                                "Не удалось обработать сообщение / Could not process the message",
+                            ).await;
+                            return None;
+                        }
+                    }
+                }
+                _ => {}
+            }
             let same = config
                 .dialogue_generations
                 .get(&user_id)

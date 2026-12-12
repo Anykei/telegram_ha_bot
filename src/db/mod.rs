@@ -22,6 +22,7 @@ pub(crate) mod schedule_drafts;
 pub(crate) mod settings;
 pub(crate) mod state_alias_contexts;
 pub(crate) mod subscriptions;
+pub(crate) mod telegram_message_claims;
 pub(crate) mod ui_confirmations;
 pub(crate) mod ui_drafts;
 pub(crate) mod ui_text_pages;
