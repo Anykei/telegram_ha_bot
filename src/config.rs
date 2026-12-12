@@ -1,7 +1,7 @@
 use anyhow::{ensure, Result};
-use log::{info, warn};
+use log::info;
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct EnvPaths {
     pub options: PathBuf,
@@ -61,9 +61,7 @@ impl EnvPaths {
             "Critical Error: HA_TOKEN not set!"
         );
 
-        if !self.migrations.exists() {
-            warn!("⚠️ Folder migration not found {:?}", self.migrations);
-        }
+        validate_migrations_directory(&self.migrations)?;
 
         Ok(self)
     }
@@ -71,6 +69,15 @@ impl EnvPaths {
     pub fn db_url(&self) -> String {
         format!("sqlite://{}", self.database.to_string_lossy())
     }
+}
+
+pub(crate) fn validate_migrations_directory(path: &Path) -> Result<()> {
+    ensure!(
+        path.is_dir(),
+        "MIGRATIONS_PATH must point to an existing directory: {}",
+        path.display()
+    );
+    Ok(())
 }
 
 #[cfg(test)]

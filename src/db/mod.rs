@@ -43,6 +43,19 @@ pub use user::*;
 const SLOW_SQLITE_OPERATION_WARNING: Duration = Duration::from_secs(2);
 
 pub async fn init(db_url: &str, migration_path: &str) -> Result<SqlitePool> {
+    let migrations_dir = Path::new(migration_path);
+    crate::config::validate_migrations_directory(migrations_dir)?;
+    let migrator = Migrator::new(migrations_dir)
+        .await
+        .with_context(|| format!("Cannot load migrations from {}", migrations_dir.display()))?;
+    anyhow::ensure!(
+        migrator
+            .iter()
+            .any(|migration| migration.migration_type.is_up_migration()),
+        "MIGRATIONS_PATH has no migrations to apply: {}",
+        migrations_dir.display()
+    );
+
     prepare_db_dir(db_url).context("Error preparing db dir")?;
 
     let opts = SqliteConnectOptions::from_str(db_url)
@@ -56,20 +69,11 @@ pub async fn init(db_url: &str, migration_path: &str) -> Result<SqlitePool> {
         .await
         .context("Error connecting to database")?;
 
-    let migrations_dir = Path::new(migration_path);
-    if migrations_dir.exists() {
-        let migrator = Migrator::new(migrations_dir)
-            .await
-            .with_context(|| format!("Error init migration: {:?}", migrations_dir))?;
-
-        migrator
-            .run(&pool)
-            .await
-            .context("Error running migrations")?;
-        info!("Migrations applied.");
-    } else {
-        log::warn!("Migration folder missing {:?}. check env.", migrations_dir);
-    }
+    migrator
+        .run(&pool)
+        .await
+        .context("Error running migrations")?;
+    info!("Migrations applied.");
 
     Ok(pool)
 }
@@ -234,6 +238,45 @@ pub async fn get_state_aliases(pool: &SqlitePool) -> StateMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn invalid_migration_source_leaves_new_and_existing_databases_untouched() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "ha-migration-source-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir(&root)?;
+        let missing = root.join("missing");
+        let file = root.join("migration-file.sql");
+        std::fs::write(&file, "SELECT 1;")?;
+        let empty = root.join("empty");
+        std::fs::create_dir(&empty)?;
+        let unreadable = root.join("invalid-encoding");
+        std::fs::create_dir(&unreadable)?;
+        std::fs::write(unreadable.join("1_invalid.sql"), [0xff])?;
+        let new_db_dir = root.join("new");
+        let db_path = new_db_dir.join("bot.sqlite3");
+        let url = format!("sqlite://{}", db_path.display());
+
+        for source in [&missing, &file, &empty, &unreadable] {
+            let error = init(&url, source.to_str().unwrap()).await.unwrap_err();
+            assert!(error.to_string().contains(source.to_str().unwrap()));
+            assert!(!new_db_dir.exists());
+        }
+
+        let pool = init(&url, "migrations").await?;
+        add_user(42, &pool).await?;
+        pool.close().await;
+        let before = std::fs::read(&db_path)?;
+        assert!(init(&url, missing.to_str().unwrap()).await.is_err());
+        assert_eq!(std::fs::read(&db_path)?, before);
+        let reopened = init(&url, "migrations").await?;
+        assert!(user_exists(42, &reopened).await);
+        reopened.close().await;
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn error_messages_keep_valid_utf8_within_byte_limit() {
