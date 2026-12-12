@@ -29,7 +29,43 @@ struct RefreshTarget {
     message_id: MessageId,
     context: String,
     generation: String,
-    ready_at: Option<DateTime<Utc>>,
+    timing: RefreshTiming,
+    telegram_ready_at: Option<DateTime<Utc>>,
+}
+
+impl RefreshTarget {
+    fn ready_at(&self) -> Option<DateTime<Utc>> {
+        let event_ready_at = match self.timing {
+            RefreshTiming::HaEventAt(at) => Some(at),
+            _ => None,
+        };
+        event_ready_at.max(self.telegram_ready_at)
+    }
+
+    fn same_view(&self, other: &Self) -> bool {
+        self.message_id == other.message_id
+            && self.context == other.context
+            && self.generation == other.generation
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RefreshTiming {
+    Immediate,
+    HaEvent,
+    HaEventAt(DateTime<Utc>),
+}
+
+impl RefreshTiming {
+    fn coalesce(self, previous: Self) -> Self {
+        match (self, previous) {
+            (Self::Immediate, _) | (_, Self::Immediate) => Self::Immediate,
+            (Self::HaEvent, timing) | (timing, Self::HaEvent) => timing,
+            (Self::HaEventAt(next), Self::HaEventAt(previous)) => {
+                Self::HaEventAt(next.min(previous))
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -40,7 +76,7 @@ pub(crate) struct LatestRefreshes {
 }
 
 impl LatestRefreshes {
-    fn insert(&self, user_id: u64, target: RefreshTarget) -> bool {
+    fn insert(&self, user_id: u64, mut target: RefreshTarget) -> bool {
         let mut pending = self
             .pending
             .lock()
@@ -49,6 +85,15 @@ impl LatestRefreshes {
             || (pending.len() >= UI_REFRESH_CAPACITY && !pending.contains_key(&user_id))
         {
             return false;
+        }
+        if let Some(previous) = pending
+            .get(&user_id)
+            .filter(|previous| target.same_view(previous))
+        {
+            // Let both changes share the earliest attempt already waiting for this view.
+            // Every attempt must still respect Telegram's rate limit.
+            target.timing = target.timing.coalesce(previous.timing);
+            target.telegram_ready_at = target.telegram_ready_at.max(previous.telegram_ready_at);
         }
         pending.insert(user_id, target);
         self.ready.notify_one();
@@ -65,10 +110,11 @@ impl LatestRefreshes {
         self.closed.store(true, Ordering::Release);
         let now = Utc::now();
         pending.retain(|_, target| {
-            if target.ready_at.is_some_and(|at| at > now) {
+            if target.ready_at().is_some_and(|at| at > now) {
                 return false;
             }
-            target.ready_at = None;
+            target.timing = RefreshTiming::Immediate;
+            target.telegram_ready_at = None;
             true
         });
         self.ready.notify_one();
@@ -104,7 +150,7 @@ impl LatestRefreshes {
         let user_id = pending
             .iter()
             .find(|(user_id, target)| {
-                can_run(**user_id) && target.ready_at.is_none_or(|at| at <= now)
+                can_run(**user_id) && target.ready_at().is_none_or(|at| at <= now)
             })
             .map(|(&user_id, _)| user_id)?;
         pending.remove_entry(&user_id)
@@ -118,7 +164,7 @@ impl LatestRefreshes {
         pending
             .iter()
             .filter(|(user_id, _)| can_run(**user_id))
-            .filter_map(|(_, target)| target.ready_at)
+            .filter_map(|(_, target)| target.ready_at())
             .min()
     }
 
@@ -142,6 +188,7 @@ pub(crate) async fn enqueue_current_refresh(
         user_id,
         &config.notification_delivery.refreshes,
         None,
+        RefreshTiming::Immediate,
     )
     .await
 }
@@ -157,6 +204,7 @@ pub(crate) async fn enqueue_view_refresh(
         user_id,
         &config.notification_delivery.refreshes,
         Some((message_id, context)),
+        RefreshTiming::Immediate,
     )
     .await
 }
@@ -166,6 +214,7 @@ async fn enqueue_refresh(
     user_id: u64,
     refreshes: &LatestRefreshes,
     expected: Option<(MessageId, &str)>,
+    timing: RefreshTiming,
 ) -> anyhow::Result<bool> {
     if refreshes.closed.load(Ordering::Acquire) {
         return Ok(false);
@@ -186,18 +235,21 @@ async fn enqueue_refresh(
                 message_id: MessageId(session.last_menu_id),
                 context: session.current_context.clone(),
                 generation,
-                ready_at: session.ui_refresh_blocked_until.filter(|at| *at > now),
+                timing: match timing {
+                    RefreshTiming::HaEvent => event_ready_at(
+                        session.last_ui_refresh_at,
+                        now,
+                        config.event_refresh_min_interval_s,
+                    )
+                    .map_or(timing, RefreshTiming::HaEventAt),
+                    _ => timing,
+                },
+                telegram_ready_at: session.ui_refresh_blocked_until.filter(|at| *at > now),
             })
         }) else {
             return Ok(false);
         };
-        let accepted = refreshes.insert(user_id, target);
-        if accepted {
-            if let Some(mut session) = config.sessions.get_mut(&user_id) {
-                session.last_ui_refresh_at = Some(now);
-            }
-        }
-        accepted
+        refreshes.insert(user_id, target)
     };
     let mut status = config.runtime_status.write().await;
     status.ui_refresh_queued = refreshes.len();
@@ -315,24 +367,41 @@ async fn process_refreshes(bot: Bot, config: &Arc<AppConfig>) {
                 };
                 db::user::with_admission(admission, async move {
                     // Pending work cannot restore a screen superseded by navigation.
-                    if !config.sessions.get(&user_id).is_some_and(|s| {
-                        s.last_menu_id == target.message_id.0 && s.current_context == target.context
-                    }) || !db::admission_is_current(user_id, &target.generation, &config.db)
+                    if !db::admission_is_current(user_id, &target.generation, &config.db)
                             .await
                             .unwrap_or(false)
                     {
                         return;
                     }
-                    match refresh_queued_view(
-                        &bot,
-                        &config,
-                        user_id,
-                        ChatId(user_id as i64),
-                        target.message_id,
-                        &target.context,
-                    )
-                    .await
-                    {
+                    let Some(last_refresh) = config.sessions.get(&user_id).and_then(|s| {
+                        (s.last_menu_id == target.message_id.0 && s.current_context == target.context)
+                            .then_some(s.last_ui_refresh_at)
+                    }) else {
+                        return;
+                    };
+                    let new_event_deadline = match target.timing {
+                        RefreshTiming::HaEvent => event_ready_at(
+                            last_refresh,
+                            Utc::now(),
+                            config.event_refresh_min_interval_s,
+                        ),
+                        _ => None,
+                    };
+                    let result = if let Some(at) = new_event_deadline {
+                        // A preceding render may begin after this event was queued.
+                        target.timing = RefreshTiming::HaEventAt(at);
+                        Ok(RefreshDisposition::Deferred)
+                    } else {
+                        refresh_queued_view(
+                            &bot,
+                            &config,
+                            user_id,
+                            ChatId(user_id as i64),
+                            target.message_id,
+                            &target.context,
+                        ).await
+                    };
+                    match result {
                         Ok(RefreshDisposition::Complete) => {}
                         Ok(RefreshDisposition::Deferred) => {
                             let Some(blocked_until) = config.sessions.get(&user_id).and_then(|s| {
@@ -342,7 +411,7 @@ async fn process_refreshes(bot: Bot, config: &Arc<AppConfig>) {
                             }) else {
                                 return;
                             };
-                            target.ready_at = target.ready_at.max(blocked_until);
+                            target.telegram_ready_at = target.telegram_ready_at.max(blocked_until);
                             if config.notification_delivery.refreshes.defer(user_id, target).is_err() {
                                 config.runtime_status.write().await.ui_refresh_overflow += 1;
                                 warn!("operation=ui_refresh owner={user_id} stage=defer result=overflow");
@@ -437,7 +506,6 @@ async fn process_and_dispatch(
     let recipients_set: std::collections::HashSet<u64> =
         recipients.iter().map(|&id| id as u64).collect();
 
-    let now = Utc::now();
     let mut refresh_targets = Vec::new();
 
     for entry in config.sessions.iter() {
@@ -448,10 +516,7 @@ async fn process_and_dispatch(
 
         let is_subscriber = recipients_set.contains(&user_id);
 
-        if (is_watching || is_subscriber)
-            && is_live_refresh_allowed(session)
-            && can_refresh_after_event(session, now, config.event_refresh_min_interval_s)
-        {
+        if (is_watching || is_subscriber) && is_live_refresh_allowed(session) {
             refresh_targets.push((
                 user_id,
                 MessageId(session.last_menu_id),
@@ -461,7 +526,14 @@ async fn process_and_dispatch(
     }
 
     for (user_id, message_id, context) in refresh_targets {
-        enqueue_refresh(&config, user_id, refreshes, Some((message_id, &context))).await?;
+        enqueue_refresh(
+            &config,
+            user_id,
+            refreshes,
+            Some((message_id, &context)),
+            RefreshTiming::HaEvent,
+        )
+        .await?;
     }
 
     // let recipients = db::subscriptions::get_subscribers(&config.db, &event.entity_id).await?;
@@ -549,13 +621,20 @@ fn is_live_refresh_allowed(session: &UserSession) -> bool {
     )
 }
 
-fn can_refresh_after_event(session: &UserSession, now: DateTime<Utc>, min_interval_s: u64) -> bool {
-    session
-        .last_ui_refresh_at
-        .map(|last_refresh| {
-            now.signed_duration_since(last_refresh).num_seconds() >= min_interval_s as i64
-        })
-        .unwrap_or(true)
+fn event_ready_at(
+    last_refresh: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    min_interval_s: u64,
+) -> Option<DateTime<Utc>> {
+    let last_refresh = last_refresh?;
+    let interval = i64::try_from(min_interval_s)
+        .ok()
+        .and_then(chrono::TimeDelta::try_seconds)
+        .unwrap_or(chrono::TimeDelta::MAX);
+    let at = last_refresh
+        .checked_add_signed(interval)
+        .unwrap_or(DateTime::<Utc>::MAX_UTC);
+    (at > now).then_some(at)
 }
 
 #[cfg(test)]
@@ -599,6 +678,129 @@ mod tests {
         assert_eq!(refreshes.len(), 1);
         assert_eq!(config.runtime_status.read().await.notifications_queued, 0);
         assert_eq!(config.runtime_status.read().await.notification_overflow, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn home_refresh_keeps_the_last_event_in_its_cooldown() -> anyhow::Result<()> {
+        use crate::bot::router::control_tests::mock_telegram_edits;
+        use serde_json::json;
+
+        let mut config = crate::test_support::config().await;
+        Arc::get_mut(&mut config)
+            .unwrap()
+            .event_refresh_min_interval_s = 2;
+        db::add_user(42, &config.db).await?;
+        let entity = "sensor.hall";
+        db::rooms::sync_rooms_from_ha("hall", "Hall", &config.db).await?;
+        db::devices::sync_device(entity, "hall", "Hall temperature", "sensor", &config.db).await?;
+        db::subscriptions::toggle_hidden(entity, &config.db).await?;
+        db::subscriptions::toggle_subscription(42, entity, &config.db).await?;
+        let _held = super::super::notification_delivery::hold_delivery(&config, 4);
+
+        let (bot, mut server) = mock_telegram_edits(vec![(
+            200,
+            json!({"ok":true,"result":{"message_id":1,"date":1,"chat":{"id":42,"type":"private"}}}),
+        )])
+        .await?;
+        let mut session = session_for(Payload::Home);
+        let last_attempt = Utc::now();
+        let deadline = last_attempt + chrono::Duration::seconds(2);
+        session.last_ui_refresh_at = Some(last_attempt);
+        config.sessions.insert(42, session);
+        let refreshes = &config.notification_delivery.refreshes;
+        let worker = tokio::spawn({
+            let config = config.clone();
+            async move { process_refreshes(bot, &config).await }
+        });
+        for (old_state, new_state) in [
+            ("BEFORE", "INTERMEDIATEA"),
+            ("INTERMEDIATEA", "INTERMEDIATEB"),
+            ("INTERMEDIATEB", "LATESTSENSORVALUE"),
+        ] {
+            process_and_dispatch(
+                config.clone(),
+                NotifyEvent {
+                    received_at: Utc::now(),
+                    entity_id: entity.into(),
+                    old_state: old_state.into(),
+                    new_state: new_state.into(),
+                    friendly_name: "Hall temperature".into(),
+                    device_class: None,
+                },
+                refreshes,
+            )
+            .await?;
+            assert_eq!(refreshes.len(), 1);
+            assert_eq!(refreshes.next_deadline(|_| true), Some(deadline));
+        }
+        let early_window = (deadline - Utc::now())
+            .to_std()
+            .unwrap_or_default()
+            .saturating_sub(Duration::from_millis(100));
+        assert!(
+            tokio::time::timeout(early_window, &mut server)
+                .await
+                .is_err(),
+            "The bot must honor the cooldown"
+        );
+
+        let requests = tokio::time::timeout(Duration::from_secs(5), server).await???;
+        assert!(Utc::now() >= deadline);
+        let body = requests[0]["multipart"].as_str().unwrap();
+        assert!(body.contains("LATESTSENSORVALUE"));
+        assert!(!body.contains("INTERMEDIATE"));
+        refreshes.close();
+        tokio::time::timeout(Duration::from_secs(3), worker).await??;
+        assert_eq!(refreshes.len(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn home_event_rechecks_a_refresh_that_started_after_enqueue() -> anyhow::Result<()> {
+        use crate::bot::router::control_tests::mock_telegram_edits;
+
+        let mut config = crate::test_support::config().await;
+        Arc::get_mut(&mut config)
+            .unwrap()
+            .event_refresh_min_interval_s = 3600;
+        db::add_user(42, &config.db).await?;
+        config.sessions.insert(42, session_for(Payload::Home));
+        let refreshes = &config.notification_delivery.refreshes;
+        let context = Payload::Home.to_string();
+        assert!(
+            enqueue_refresh(
+                &config,
+                42,
+                refreshes,
+                Some((MessageId(1), &context)),
+                RefreshTiming::HaEvent,
+            )
+            .await?
+        );
+        assert_eq!(refreshes.len(), 1);
+        assert_eq!(refreshes.next_deadline(|_| true), None);
+
+        // The preceding render reaches its attempt marker after this event queued.
+        let attempted_at = Utc::now();
+        config.sessions.get_mut(&42).unwrap().last_ui_refresh_at = Some(attempted_at);
+        let deadline = attempted_at + chrono::Duration::hours(1);
+        let (bot, server) = mock_telegram_edits(vec![]).await?;
+        let worker = tokio::spawn({
+            let config = config.clone();
+            async move { process_refreshes(bot, &config).await }
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while refreshes.next_deadline(|_| true) != Some(deadline) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert!(refreshes.take(|_| true).is_none());
+        refreshes.close();
+        tokio::time::timeout(Duration::from_secs(3), worker).await??;
+        assert!(server.await??.is_empty());
+        assert_eq!(refreshes.len(), 0);
         Ok(())
     }
 
@@ -761,7 +963,8 @@ mod tests {
                     message_id: MessageId(1),
                     context: "old".into(),
                     generation: "test".into(),
-                    ready_at: None,
+                    timing: RefreshTiming::Immediate,
+                    telegram_ready_at: None,
                 }
             ));
         }
@@ -771,7 +974,8 @@ mod tests {
                 message_id: MessageId(1),
                 context: "overflow".into(),
                 generation: "test".into(),
-                ready_at: None,
+                timing: RefreshTiming::Immediate,
+                telegram_ready_at: None,
             }
         ));
         assert!(refreshes.insert(
@@ -780,7 +984,8 @@ mod tests {
                 message_id: MessageId(2),
                 context: "latest".into(),
                 generation: "test".into(),
-                ready_at: None,
+                timing: RefreshTiming::Immediate,
+                telegram_ready_at: None,
             }
         ));
         assert!(refreshes
@@ -790,7 +995,8 @@ mod tests {
                     message_id: MessageId(1),
                     context: "interrupted".into(),
                     generation: "superseded".into(),
-                    ready_at: None,
+                    timing: RefreshTiming::Immediate,
+                    telegram_ready_at: None,
                 },
             )
             .is_ok());
@@ -802,6 +1008,28 @@ mod tests {
         assert_eq!(target.message_id, MessageId(2));
         assert_eq!(target.context, "latest");
         assert_eq!(target.generation, "test");
+    }
+
+    #[test]
+    fn merged_event_and_heartbeat_keep_the_longest_telegram_hold() {
+        let refreshes = LatestRefreshes::default();
+        let now = Utc::now();
+        let early = now + chrono::Duration::seconds(1);
+        let later = now + chrono::Duration::seconds(2);
+        let telegram = now + chrono::Duration::seconds(10);
+        let target = |timing, telegram_ready_at| RefreshTarget {
+            message_id: MessageId(1),
+            context: "home".into(),
+            generation: "current".into(),
+            timing,
+            telegram_ready_at,
+        };
+        assert!(refreshes.insert(42, target(RefreshTiming::HaEventAt(early), Some(telegram))));
+        assert!(refreshes.insert(42, target(RefreshTiming::HaEventAt(later), None)));
+        assert!(refreshes.insert(42, target(RefreshTiming::Immediate, None)));
+        let pending = refreshes.pending.lock().unwrap();
+        assert!(matches!(pending[&42].timing, RefreshTiming::Immediate));
+        assert_eq!(pending[&42].ready_at(), Some(telegram));
     }
 
     #[tokio::test]
@@ -1027,18 +1255,23 @@ mod tests {
     }
 
     #[test]
-    fn event_refresh_cooldown_allows_session_without_timestamp() {
-        let session = session_for(Payload::Control(ControlPayload::RoomDetail { room: 42 }));
-
-        assert!(can_refresh_after_event(&session, Utc::now(), 5));
+    fn event_refresh_without_previous_attempt_is_ready() {
+        assert_eq!(event_ready_at(None, Utc::now(), 5), None);
     }
 
     #[test]
-    fn event_refresh_cooldown_blocks_recent_refresh() {
-        let mut session = session_for(Payload::Control(ControlPayload::RoomDetail { room: 42 }));
-        session.last_ui_refresh_at = Some(Utc::now());
-
-        assert!(!can_refresh_after_event(&session, Utc::now(), 5));
+    fn event_refresh_cooldown_waits_for_the_fixed_deadline() {
+        let now = Utc::now();
+        let last = now - chrono::Duration::seconds(1);
+        assert_eq!(
+            event_ready_at(Some(last), now, 5),
+            Some(last + chrono::Duration::seconds(5))
+        );
+        assert_eq!(event_ready_at(Some(last), now, 1), None);
+        assert_eq!(
+            event_ready_at(Some(last), now, u64::MAX),
+            Some(DateTime::<Utc>::MAX_UTC)
+        );
     }
 
     #[test]

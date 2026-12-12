@@ -2522,6 +2522,18 @@ async fn refresh_current_view_inner(
             }
         }
     }
+    {
+        let Some(mut session) = config.sessions.get_mut(&user_id) else {
+            return Ok(RefreshDisposition::Complete);
+        };
+        if session.last_menu_id != message_id.0 || session.current_context != context {
+            return Ok(RefreshDisposition::Complete);
+        }
+        if token.is_cancelled() {
+            return Ok(RefreshDisposition::Deferred);
+        }
+        session.last_ui_refresh_at = Some(chrono::Utc::now());
+    }
     let mut view = tokio::select! {
         biased;
         _ = token.cancelled() => return Ok(RefreshDisposition::Deferred),
