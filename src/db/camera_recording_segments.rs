@@ -393,6 +393,17 @@ pub async fn begin_writer(segment_id: i64, kind: &str, pool: &SqlitePool) -> Res
     id.ok_or_else(|| anyhow::anyhow!("Recording owner no longer permits writing"))
 }
 
+#[derive(Debug)]
+pub(crate) struct DerivativeWriterBusy;
+
+impl std::fmt::Display for DerivativeWriterBusy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Recording derivative is already being generated")
+    }
+}
+
+impl std::error::Error for DerivativeWriterBusy {}
+
 /// Authorize the exact published source and register outputs at the same write
 /// boundary as the lease. A head swap cannot turn an old path into a new writer.
 pub async fn begin_derivative_writer(
@@ -424,14 +435,15 @@ pub async fn begin_derivative_writer(
             "Recording derivative path belongs to a removed or different owner"
         );
     }
-    let writer: i64 = sqlx::query_scalar(
-        "INSERT INTO recording_writers(session_id,segment_id,kind) VALUES(?,?,?) RETURNING id",
+    let writer: Option<i64> = sqlx::query_scalar(
+        "INSERT INTO recording_writers(session_id,segment_id,kind) VALUES(?,?,?) ON CONFLICT(segment_id,kind) DO NOTHING RETURNING id",
     )
     .bind(session_id)
     .bind(segment_id)
     .bind(kind)
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
+    let writer = writer.ok_or(DerivativeWriterBusy)?;
     tx.commit().await?;
     Ok(writer)
 }

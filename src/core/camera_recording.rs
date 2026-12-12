@@ -1112,13 +1112,15 @@ pub(crate) async fn recording_file_info(
 
 pub(crate) async fn recording_preview(config: &AppConfig, file_path: &str) -> Result<Vec<u8>> {
     let preview_path = recording_preview_path(config, file_path);
-    if let Ok(bytes) = tokio::fs::read(&preview_path).await {
-        if !bytes.is_empty() {
-            return Ok(bytes);
-        }
-    }
-
-    let writer = WriterLease::begin_derivative(file_path, "preview", &config.db).await?;
+    let writer =
+        match get_derivative_or_writer(config, file_path, "preview", &preview_path, |bytes| {
+            !bytes.is_empty()
+        })
+        .await?
+        {
+            CachedDerivative::Bytes(bytes) => return Ok(bytes),
+            CachedDerivative::Writer(writer) => writer,
+        };
     let result = FILE_WRITER
         .scope(writer.clone(), async {
             let (video_path, _) = recording_file_info(config, file_path).await?;
@@ -1150,6 +1152,56 @@ pub(crate) async fn recording_preview(config: &AppConfig, file_path: &str) -> Re
         .await;
     writer.finish().await?;
     result
+}
+
+enum CachedDerivative {
+    Bytes(Vec<u8>),
+    Writer(WriterLease),
+}
+
+async fn get_derivative_or_writer(
+    config: &AppConfig,
+    file_path: &str,
+    kind: &str,
+    cache_path: &Path,
+    is_usable: impl Fn(&[u8]) -> bool,
+) -> Result<CachedDerivative> {
+    let read_cache = async || {
+        tokio::fs::read(cache_path)
+            .await
+            .ok()
+            .filter(|bytes| is_usable(bytes))
+    };
+    if let Some(bytes) = read_cache().await {
+        return Ok(CachedDerivative::Bytes(bytes));
+    }
+
+    match WriterLease::begin_derivative(file_path, kind, &config.db).await {
+        Ok(writer) => {
+            // A previous writer may have published and released between our
+            // cache miss and the database granting this lease.
+            if let Some(bytes) = read_cache().await {
+                writer.finish().await?;
+                return Ok(CachedDerivative::Bytes(bytes));
+            }
+            Ok(CachedDerivative::Writer(writer))
+        }
+        Err(error) if error.is::<db::camera_recording_segments::DerivativeWriterBusy>() => {
+            // Publication renames a complete file atomically. An active
+            // producer can satisfy this request without another writer.
+            tokio::time::timeout(StdDuration::from_secs(2), async {
+                loop {
+                    if let Some(bytes) = read_cache().await {
+                        return CachedDerivative::Bytes(bytes);
+                    }
+                    tokio::time::sleep(StdDuration::from_millis(50)).await;
+                }
+            })
+            .await
+            .map_err(|_| error)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 async fn publish_derivative_file(path: PathBuf, bytes: Vec<u8>) -> Result<()> {
@@ -1191,7 +1243,18 @@ pub(crate) async fn recording_thumbnail(config: &AppConfig, file_path: &str) -> 
     }
 
     let preview = recording_preview(config, file_path).await?;
-    let writer = WriterLease::begin_derivative(file_path, "thumbnail", &config.db).await?;
+    let writer = match get_derivative_or_writer(
+        config,
+        file_path,
+        "thumbnail",
+        &thumbnail_path,
+        is_usable_telegram_thumbnail,
+    )
+    .await?
+    {
+        CachedDerivative::Bytes(bytes) => return Ok(bytes),
+        CachedDerivative::Writer(writer) => writer,
+    };
     let result = FILE_WRITER
         .scope(writer.clone(), async {
             let thumbnail = crate::core::cameras::run_local_media_job(move || {
@@ -2790,6 +2853,49 @@ mod ownership_tests {
         assert!(!Path::new(&config.camera_recording_storage_root)
             .join("segment.mp4")
             .exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn contending_preview_reuses_the_active_writers_publication() -> Result<()> {
+        let (config, _owner, _session, _segment) = fixture(true).await?;
+        let source = "segment.mp4";
+        let preview_path = recording_preview_path(&config, source);
+        let writer = WriterLease::begin_derivative(source, "preview", &config.db).await?;
+        let preview = recording_preview(&config, source);
+        tokio::pin!(preview);
+        tokio::select! {
+            outcome = &mut preview => panic!("Contender returned before publication: {outcome:?}"),
+            _ = tokio::time::sleep(StdDuration::from_millis(100)) => {}
+        }
+
+        let temporary = preview_path.with_extension("tmp.jpg");
+        tokio::fs::write(&temporary, b"winner preview").await?;
+        tokio::fs::rename(temporary, preview_path).await?;
+        assert_eq!(preview.await?, b"winner preview");
+        writer.finish().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn preview_rechecks_cache_after_acquiring_the_writer_lease() -> Result<()> {
+        let (config, _owner, _session, _segment) = fixture(true).await?;
+        let source = "segment.mp4";
+        let connection = config.db.acquire().await?;
+        let preview = recording_preview(&config, source);
+        tokio::pin!(preview);
+        tokio::select! {
+            outcome = &mut preview => panic!("Preview returned before acquiring lease: {outcome:?}"),
+            _ = tokio::time::sleep(StdDuration::from_millis(100)) => {}
+        }
+
+        tokio::fs::write(
+            recording_preview_path(&config, source),
+            b"published preview",
+        )
+        .await?;
+        drop(connection);
+        assert_eq!(preview.await?, b"published preview");
         Ok(())
     }
 
