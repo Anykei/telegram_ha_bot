@@ -1,5 +1,7 @@
 use super::*;
-use crate::core::devices::{CriticalConsent, CriticalConsentRequired, DeviceAction};
+use crate::core::devices::{
+    CriticalConsent, CriticalConsentRequired, DeviceAction, DeviceDispatchAuthorization,
+};
 
 async fn wait_for_ha_read(ha: &FakeHa) -> anyhow::Result<()> {
     tokio::time::timeout(
@@ -144,7 +146,10 @@ async fn critical_consent_is_limited_to_its_device_entity_and_action() -> anyhow
             3,
             DeviceAction::TurnOff,
             None,
-            Some(&scope),
+            DeviceDispatchAuthorization {
+                consent: Some(&scope),
+                ..Default::default()
+            },
         )
         .await
         .unwrap_err();

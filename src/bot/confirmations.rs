@@ -5,6 +5,7 @@ use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 use super::models::View;
 use super::router::{AdminPayload, ControlPayload, DeviceCmd, Payload, RenderContext};
 use crate::core::action_results::{ActionResult, Outcome, TargetKind, TargetResult};
+use crate::core::devices::DeviceDispatchAuthorization;
 use crate::db::{self, action_groups::ActionGroupCommand, ui_confirmations as pending};
 use crate::i18n::t;
 
@@ -671,7 +672,10 @@ async fn perform(
                     device,
                     cmd.into(),
                     None,
-                    Some(&consent),
+                    DeviceDispatchAuthorization {
+                        consent: Some(&consent),
+                        ..Default::default()
+                    },
                 )
                 .await?
                 {

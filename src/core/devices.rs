@@ -108,6 +108,27 @@ impl std::fmt::Display for CriticalConsentRequired {
 
 impl std::error::Error for CriticalConsentRequired {}
 
+#[derive(Default)]
+pub(crate) struct DeviceDispatchAuthorization<'a> {
+    pub consent: Option<&'a CriticalConsent>,
+    pub requires_voice: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct VoiceAccessRevoked;
+
+impl VoiceAccessRevoked {
+    pub const REASON: &str = "Voice access revoked / Голосовой доступ отозван";
+}
+
+impl std::fmt::Display for VoiceAccessRevoked {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(Self::REASON)
+    }
+}
+
+impl std::error::Error for VoiceAccessRevoked {}
+
 pub(crate) async fn validate_critical_consent(
     pool: &sqlx::SqlitePool,
     device_id: i64,
@@ -358,7 +379,7 @@ pub async fn handle_device_interaction(
         device_id,
         action,
         expected_target,
-        None,
+        DeviceDispatchAuthorization::default(),
     )
     .await
 }
@@ -370,8 +391,23 @@ pub(crate) async fn handle_device_interaction_with_consent(
     device_id: i64,
     action: DeviceAction,
     expected_target: Option<&DeviceTargetSnapshot>,
-    consent: Option<&CriticalConsent>,
+    authorization: DeviceDispatchAuthorization<'_>,
 ) -> Result<InteractionResult> {
+    let validate_voice_access = async || -> Result<()> {
+        anyhow::ensure!(
+            !authorization.requires_voice
+                || crate::db::access::can_use_voice(
+                    user_id,
+                    user_id == config.root_user,
+                    &config.db
+                )
+                .await?,
+            VoiceAccessRevoked
+        );
+        Ok(())
+    };
+    validate_voice_access().await?;
+
     let dev_db = crate::db::devices::get_device_by_id(device_id, &config.db)
         .await?
         .context("Device not found in database")?;
@@ -426,9 +462,17 @@ pub(crate) async fn handle_device_interaction_with_consent(
         );
     }
     if needs_control {
-        validate_critical_consent(&config.db, device_id, &ha_state.entity_id, &action, consent)
-            .await?;
+        validate_critical_consent(
+            &config.db,
+            device_id,
+            &ha_state.entity_id,
+            &action,
+            authorization.consent,
+        )
+        .await?;
     }
+    // Voice rights can be revoked while the HA state read is in flight.
+    validate_voice_access().await?;
     let pending = crate::bot::html_ui::pending::begin(
         config,
         user_id,

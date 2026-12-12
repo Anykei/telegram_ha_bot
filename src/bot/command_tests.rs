@@ -8,6 +8,9 @@ mod critical_claim;
 #[path = "group_dispatch_tests.rs"]
 mod group_dispatch;
 
+#[path = "voice_confirmation_tests.rs"]
+mod voice_confirmation;
+
 async fn second_light(config: &Arc<AppConfig>, ha: &FakeHa) -> anyhow::Result<()> {
     db::devices::sync_device("light.second", "bedroom", "Свет", "light", &config.db).await?;
     db::subscriptions::toggle_hidden("light.second", &config.db).await?;

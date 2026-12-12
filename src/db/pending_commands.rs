@@ -1,27 +1,20 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::SqlitePool;
+use sqlx::{Row, SqlitePool};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
 #[serde(rename_all = "snake_case")]
+#[sqlx(rename_all = "snake_case")]
 pub enum PendingCommandSource {
     Text,
     Voice,
 }
 
-impl PendingCommandSource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Text => "text",
-            Self::Voice => "voice",
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct PendingCommand {
     pub id: i64,
+    pub source: PendingCommandSource,
     pub intent_json: String,
     pub expires_at: DateTime<Utc>,
     pub status: String,
@@ -46,7 +39,7 @@ pub async fn create(
         "#,
     )
     .bind(user_id as i64)
-    .bind(source.as_str())
+    .bind(source)
     .bind(command_text)
     .bind(intent_json)
     .bind(reason)
@@ -62,9 +55,9 @@ pub async fn get_pending(
     user_id: u64,
     pool: &SqlitePool,
 ) -> Result<Option<PendingCommand>> {
-    let row = sqlx::query_as::<_, (i64, String, String, String, Option<String>, Option<String>)>(
+    let row = sqlx::query(
         r#"
-        SELECT id, intent_json, expires_at, status, result_text, result_json
+        SELECT id, source, intent_json, expires_at, status, result_text, result_json
         FROM pending_commands
         WHERE id = ? AND user_id = ?
         "#,
@@ -74,19 +67,20 @@ pub async fn get_pending(
     .fetch_optional(pool)
     .await?;
 
-    let Some((id, intent_json, expires_at, status, result_text, result_json)) = row else {
+    let Some(row) = row else {
         return Ok(None);
     };
 
-    let expires_at = DateTime::parse_from_rfc3339(&expires_at)?.with_timezone(&Utc);
+    let expires_at = DateTime::parse_from_rfc3339(row.try_get("expires_at")?)?.with_timezone(&Utc);
 
     Ok(Some(PendingCommand {
-        id,
-        intent_json,
+        id: row.try_get("id")?,
+        source: row.try_get("source")?,
+        intent_json: row.try_get("intent_json")?,
         expires_at,
-        status,
-        result_text,
-        result_json,
+        status: row.try_get("status")?,
+        result_text: row.try_get("result_text")?,
+        result_json: row.try_get("result_json")?,
     }))
 }
 

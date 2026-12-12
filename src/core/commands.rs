@@ -1,9 +1,11 @@
 use crate::core::action_results::{ActionResult, Outcome, TargetKind, TargetResult};
 pub use crate::core::devices::DeviceTargetSnapshot as LightCommandTarget;
 use crate::core::devices::{
-    CriticalConsent, CriticalConsentRequired, DeviceAction, DeviceTargetChanged, InteractionResult,
+    CriticalConsent, CriticalConsentRequired, DeviceAction, DeviceDispatchAuthorization,
+    DeviceTargetChanged, InteractionResult, VoiceAccessRevoked,
 };
 use crate::db;
+use crate::db::pending_commands::PendingCommandSource;
 use crate::models::AppConfig;
 use crate::options::VoiceCommandEngine;
 use anyhow::{Context, Result};
@@ -19,10 +21,10 @@ pub enum CommandSource {
 }
 
 impl CommandSource {
-    fn pending_source(self) -> db::pending_commands::PendingCommandSource {
+    fn pending_source(self) -> PendingCommandSource {
         match self {
-            Self::Text => db::pending_commands::PendingCommandSource::Text,
-            Self::Voice => db::pending_commands::PendingCommandSource::Voice,
+            Self::Text => PendingCommandSource::Text,
+            Self::Voice => PendingCommandSource::Voice,
         }
     }
 }
@@ -322,7 +324,16 @@ pub async fn confirm_pending(
                 .cloned()
                 .unwrap_or_else(|| serde_json::json!([]));
             let consents: Vec<CriticalConsent> = serde_json::from_value(scopes)?;
-            execute_device_intent(user_id, is_admin, &intent, &admission, &consents, config).await
+            execute_device_intent(
+                user_id,
+                is_admin,
+                &intent,
+                pending.source,
+                &admission,
+                &consents,
+                config,
+            )
+            .await
         }
         Err(error) => Err(error.into()),
     };
@@ -641,12 +652,13 @@ async fn execute_intent(
         return Ok(CommandExecution::NeedsConfirmation { pending_id });
     }
 
-    execute_intent_without_confirmation(user_id, is_admin, parsed, config).await
+    execute_intent_without_confirmation(user_id, is_admin, source, parsed, config).await
 }
 
 async fn execute_intent_without_confirmation(
     user_id: u64,
     is_admin: bool,
+    source: CommandSource,
     parsed: ParsedCommand,
     config: &Arc<AppConfig>,
 ) -> Result<CommandExecution> {
@@ -658,8 +670,16 @@ async fn execute_intent_without_confirmation(
             let admission = db::user::admission_generation(user_id, &config.db)
                 .await?
                 .context("Access revoked / Доступ отозван")?;
-            let result =
-                execute_device_intent(user_id, is_admin, &intent, &admission, &[], config).await?;
+            let result = execute_device_intent(
+                user_id,
+                is_admin,
+                &intent,
+                source.pending_source(),
+                &admission,
+                &[],
+                config,
+            )
+            .await?;
             let lang = db::get_user_language(user_id, &config.db)
                 .await?
                 .unwrap_or(config.default_language);
@@ -1585,6 +1605,7 @@ async fn execute_device_intent(
     user: u64,
     admin: bool,
     intent: &CommandIntent,
+    source: PendingCommandSource,
     admission: &str,
     consents: &[CriticalConsent],
     config: &Arc<AppConfig>,
@@ -1673,7 +1694,10 @@ async fn execute_device_intent(
                 id,
                 action.to_device_action(),
                 expected_target,
-                consent,
+                DeviceDispatchAuthorization {
+                    consent,
+                    requires_voice: source == PendingCommandSource::Voice,
+                },
             )
             .await
             {
@@ -1710,6 +1734,8 @@ async fn execute_device_intent(
                         "Target changed / Цель изменилась"
                     } else if error.is::<CriticalConsentRequired>() {
                         "Critical device requires a new confirmation / Критичное устройство требует нового подтверждения"
+                    } else if error.is::<VoiceAccessRevoked>() {
+                        VoiceAccessRevoked::REASON
                     } else {
                         "Device state unavailable / Состояние недоступно"
                     }),
