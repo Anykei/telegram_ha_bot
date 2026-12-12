@@ -46,7 +46,7 @@ async fn press(
     update_id: u32,
     callback_id: &str,
     accepted: bool,
-) -> Result<()> {
+) -> Result<Vec<serde_json::Value>> {
     let update = json!({"update_id":update_id,"callback_query":{
         "id":callback_id,"from":{"id":1,"is_bot":false,"first_name":"Owner"},
         "chat_instance":"private","data":action.to_string(),
@@ -72,7 +72,7 @@ async fn press(
     }
     let requests = tokio::time::timeout(Duration::from_secs(5), server).await???;
     assert_eq!(requests.len(), 1 + usize::from(accepted));
-    Ok(())
+    Ok(requests)
 }
 
 async fn target(config: &AppConfig) -> Result<f32> {
@@ -113,6 +113,58 @@ async fn redelivered_temperature_step_never_reaches_ha_twice_even_after_reopen()
     assert_eq!(target(&reopened).await?, 23.0);
     reopened.climate_controls.shutdown().await?;
     reopened.db.close().await;
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn full_admission_tracker_rejects_before_claim_and_keeps_accepted_climate_receipt(
+) -> Result<()> {
+    let path = super::telegram_message_tests::temporary_database();
+    let url = format!("sqlite://{}", path.display());
+    let (config, action) = runtime(&url).await?;
+    let storage = InMemStorage::new();
+    db::user::with_test_admission_capacity(1, async {
+        let occupied = db::user::reserve_admission_task().unwrap();
+        let user = config.root_user;
+        let active_view = config.begin_view_update(user);
+        let rejected = press(&config, &storage, &action, 21, "saturated", false).await?;
+        assert_eq!(
+            rejected[0]["text"],
+            crate::i18n::t(config.default_language, "control.busy")
+        );
+        assert!(Arc::ptr_eq(
+            &config.view_updates.get(&user).unwrap(),
+            &active_view
+        ));
+        assert!(!active_view.is_cancelled());
+        assert_eq!(target(&config).await?, 22.0);
+        let claimed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM telegram_callback_claims WHERE callback_id='saturated')",
+        )
+        .fetch_one(&config.db)
+        .await?;
+        assert!(!claimed);
+
+        drop(occupied);
+        tokio::time::timeout(Duration::from_secs(5), db::user::wait_admission_tasks()).await?;
+        let accepted = press(&config, &storage, &action, 21, "saturated", true).await?;
+        assert_eq!(
+            accepted[0]["text"],
+            crate::i18n::t(config.default_language, "climate.queued")
+        );
+        assert!(accepted[1]["multipart"]
+            .as_str()
+            .unwrap_or("")
+            .contains(crate::i18n::t(config.default_language, "climate.requested")));
+        assert_eq!(target(&config).await?, 22.5);
+        assert!(active_view.is_cancelled());
+        tokio::time::timeout(Duration::from_secs(5), db::user::wait_admission_tasks()).await?;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await?;
+    config.climate_controls.shutdown().await?;
+    config.db.close().await;
     std::fs::remove_file(path)?;
     Ok(())
 }

@@ -80,6 +80,8 @@ pub fn t(lang: Language, key: &str) -> &str {
         (Language::En, "control.unavailable") => "Unavailable",
         (Language::Ru, "control.accepted") => "Нажатие принято. Проверяю команду…",
         (Language::En, "control.accepted") => "Press received. Checking the command…",
+        (Language::Ru, "control.busy") => "Очередь запросов заполнена. Повторите позже.",
+        (Language::En, "control.busy") => "The request queue is full. Please try again later.",
         (Language::Ru, "control.sent") => "Команда отправлена. Ожидаем состояние.",
         (Language::En, "control.sent") => "Command sent. Waiting for state.",
         (Language::Ru, "control.ha_unavailable") => "Home Assistant не ответил. Состояния устройств недоступны. Нажмите «Обновить».",

@@ -297,36 +297,71 @@ pub(crate) fn looks_like_text_command(text: &str) -> bool {
         || crate::bot::text_commands::parse_device_text_command(&normalized).is_some()
 }
 
+struct TrackedViewUpdate {
+    config: Arc<AppConfig>,
+    user_id: u64,
+    token: Arc<tokio_util::sync::CancellationToken>,
+    form_transition: Option<crate::models::FormTransition>,
+}
+
+impl TrackedViewUpdate {
+    fn new(
+        config: &Arc<AppConfig>,
+        user_id: u64,
+        form_transition: Option<crate::models::FormTransition>,
+    ) -> Self {
+        Self {
+            config: config.clone(),
+            user_id,
+            token: config.begin_view_update(user_id),
+            form_transition,
+        }
+    }
+}
+
+impl Drop for TrackedViewUpdate {
+    fn drop(&mut self) {
+        drop(self.form_transition.take());
+        self.config.finish_view_update(self.user_id, &self.token);
+    }
+}
+
 pub async fn handle_voice_message(bot: Bot, msg: Message, config: Arc<AppConfig>) -> Result<()> {
     let Some(user) = msg.from.as_ref() else {
         return Ok(());
     };
     let user_id = user.id.0;
     let chat_id = msg.chat.id;
-
-    spawn_voice_command(bot.clone(), msg.clone(), user_id, chat_id, config);
-    let _ = bot.delete_message(chat_id, msg.id).await;
-    Ok(())
-}
-
-fn spawn_voice_command(
-    bot: Bot,
-    msg: Message,
-    user_id: u64,
-    chat_id: ChatId,
-    config: Arc<AppConfig>,
-) {
-    let token = config.begin_view_update(user_id);
-    crate::db::user::spawn_with_admission(async move {
-        let result =
-            handle_voice_message_inner(&bot, &msg, user_id, chat_id, config.clone(), &token).await;
+    let Some(slot) = db::user::reserve_admission_task() else {
+        bot.send_message(
+            chat_id,
+            crate::i18n::t(config.default_language, "control.busy"),
+        )
+        .await?;
+        return Ok(());
+    };
+    let message = msg.id;
+    let reply_bot = bot.clone();
+    let update = TrackedViewUpdate::new(&config, user_id, None);
+    if slot.start(async move {
+        let result = handle_voice_message_inner(
+            &reply_bot,
+            &msg,
+            user_id,
+            chat_id,
+            config.clone(),
+            &update.token,
+        )
+        .await;
         if let Err(error) = result {
-            if !token.is_cancelled() {
-                handle_voice_command_error(&bot, chat_id, user_id, error, &config).await;
+            if !update.token.is_cancelled() {
+                handle_voice_command_error(&reply_bot, chat_id, user_id, error, &config).await;
             }
         }
-        config.finish_view_update(user_id, &token);
-    });
+    }) {
+        let _ = bot.delete_message(chat_id, message).await;
+    }
+    Ok(())
 }
 
 async fn handle_voice_command_error(
@@ -771,6 +806,28 @@ pub async fn handle_callback(
     ) {
         return super::html_ui::chart_export::send(&bot, &q, &config, &payload).await;
     }
+    let media_delivery = VideoTarget::from_payload(&payload).is_some()
+        || matches!(
+            &payload,
+            Payload::Camera(CameraPayload::Snapshot { .. })
+                | Payload::Admin(AdminPayload::RoomCameraSnapshot { .. })
+        );
+    // Native camera delivery can need a media worker as well as a view worker.
+    let slot = if !super::html_ui::is_widget(&q) && !media_delivery {
+        let Some(slot) = db::user::reserve_admission_task() else {
+            drop(form_transition);
+            let _ = super::html_ui::reject(
+                &bot,
+                &q,
+                crate::i18n::t(config.default_language, "control.busy"),
+            )
+            .await;
+            return Ok(());
+        };
+        Some(slot)
+    } else {
+        None
+    };
     if !super::html_ui::is_widget(&q)
         && matches!(&payload, Payload::Control(ControlPayload::QuickAction { cmd, .. })
             if crate::bot::router::action_requires_control(cmd))
@@ -864,10 +921,11 @@ pub async fn handle_callback(
 
     if is_background_view {
         let write_origin = super::html_ui::device_write_origin(&config, user_id, &payload);
-        let token = config.begin_view_update(user_id);
+        let update = TrackedViewUpdate::new(&config, user_id, form_transition);
         let chat_id = msg.chat().id;
         let message_id = msg.id();
-        crate::db::user::spawn_with_admission(async move {
+        start_callback_work(slot, async move {
+            let token = update.token.clone();
             let result = async {
                 // Accepted temperature commands execute once in device order.
                 // Cancellation only prevents their old screen from replacing
@@ -917,8 +975,7 @@ pub async fn handle_callback(
                 .await
             }
             .await;
-            drop(form_transition);
-            config.finish_view_update(user_id, &token);
+            drop(update);
             if let Err(error) = result {
                 log::warn!("Device view update failed for user {}: {}", user_id, error);
                 if !token.is_cancelled() {
@@ -937,15 +994,16 @@ pub async fn handle_callback(
                         .await;
                 }
             }
-        });
+        })?;
         return Ok(());
     }
 
     if let Payload::Command(command_payload) = payload {
-        let token = config.begin_view_update(user_id);
+        let update = TrackedViewUpdate::new(&config, user_id, form_transition);
         let chat_id = msg.chat().id;
         let message_id = msg.id();
-        crate::db::user::spawn_with_admission(async move {
+        start_callback_work(slot, async move {
+            let token = update.token.clone();
             let result = handle_command_callback(
                 &bot,
                 chat_id,
@@ -959,9 +1017,8 @@ pub async fn handle_callback(
             if result.is_err() && !token.is_cancelled() {
                 let _ = send_command_help(&bot, chat_id, user_id, &config, Some("Command unavailable. Check states / Команда недоступна. Проверьте состояния.")).await;
             }
-            drop(form_transition);
-            config.finish_view_update(user_id, &token);
-        });
+            drop(update);
+        })?;
         return Ok(());
     }
 
@@ -979,10 +1036,11 @@ pub async fn handle_callback(
     ) || matches!(&payload, Payload::Control(crate::bot::router::ControlPayload::QuickAction { cmd, .. }) if crate::bot::router::action_requires_control(cmd));
     if accepted_write {
         let write_origin = super::html_ui::device_write_origin(&config, user_id, &payload);
-        let token = config.begin_view_update(user_id);
+        let update = TrackedViewUpdate::new(&config, user_id, form_transition);
         let chat = msg.chat().id;
         let message = msg.id();
-        crate::db::user::spawn_with_admission(async move {
+        start_callback_work(slot, async move {
+            let token = update.token.clone();
             let result = async {
                 let payload = super::confirmations::prepare_legacy_callback(
                     payload,
@@ -1037,9 +1095,8 @@ pub async fn handle_callback(
                     }
                 }
             }
-            drop(form_transition);
-            config.finish_view_update(user_id, &token);
-        });
+            drop(update);
+        })?;
         return Ok(());
     }
     let (payload, video_rendered) = handle_camera_media_action(
@@ -1051,10 +1108,11 @@ pub async fn handle_callback(
         super::html_ui::is_widget(&q),
     )
     .await?;
-    let token = config.begin_view_update(user_id);
+    let update = TrackedViewUpdate::new(&config, user_id, form_transition);
     let chat_id = msg.chat().id;
     let message_id = msg.id();
-    crate::db::user::spawn_with_admission(async move {
+    start_callback_work(slot, async move {
+        let token = update.token.clone();
         let result = async {
             let view = router(payload, user_id, config.clone()).await?;
             if token.is_cancelled() {
@@ -1072,8 +1130,7 @@ pub async fn handle_callback(
             .await
         }
         .await;
-        drop(form_transition);
-        config.finish_view_update(user_id, &token);
+        drop(update);
         if let Some(rendered) = video_rendered {
             let _ = rendered.send(());
         }
@@ -1085,7 +1142,19 @@ pub async fn handle_callback(
                     .await;
             }
         }
-    });
+    })?;
+    Ok(())
+}
+
+fn start_callback_work(
+    slot: Option<db::user::AdmissionTaskSlot>,
+    work: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<()> {
+    if let Some(slot) = slot {
+        anyhow::ensure!(slot.start(work), "Callback worker stopped before dispatch");
+    } else {
+        db::user::spawn_with_admission(work);
+    }
     Ok(())
 }
 

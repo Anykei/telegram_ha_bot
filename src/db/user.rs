@@ -317,10 +317,20 @@ struct AdmissionTaskState {
     tasks: std::collections::HashMap<u64, tokio::task::AbortHandle>,
 }
 
-#[derive(Default)]
 struct AdmissionTasks {
     state: std::sync::Mutex<AdmissionTaskState>,
     changed: tokio::sync::Notify,
+    capacity: usize,
+}
+
+impl Default for AdmissionTasks {
+    fn default() -> Self {
+        Self {
+            state: Default::default(),
+            changed: Default::default(),
+            capacity: MAX_ADMISSION_TASKS,
+        }
+    }
 }
 
 struct AdmissionTaskGuard {
@@ -341,19 +351,35 @@ impl AdmissionTasks {
         F: std::future::Future + Send + 'static,
         F::Output: Send + 'static,
     {
+        match self.try_spawn(future) {
+            Ok(task) => task,
+            Err(future) => {
+                // Keep the generic JoinHandle API without ever polling rejected work.
+                let task = tokio::spawn(async move {
+                    std::future::pending::<()>().await;
+                    future.await
+                });
+                task.abort();
+                task
+            }
+        }
+    }
+
+    fn try_spawn<F>(
+        self: &std::sync::Arc<Self>,
+        future: F,
+    ) -> std::result::Result<tokio::task::JoinHandle<F::Output>, F>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
         let mut state = self.state.lock().unwrap();
-        if state.stopping || state.tasks.len() >= MAX_ADMISSION_TASKS {
+        if state.stopping || state.tasks.len() >= self.capacity {
             log::warn!(
                 "operation=admission_task stage=enqueue result=rejected stopping={}",
                 state.stopping
             );
-            // Keep the generic JoinHandle API without ever polling rejected work.
-            let task = tokio::spawn(async move {
-                std::future::pending::<()>().await;
-                future.await
-            });
-            task.abort();
-            return task;
+            return Err(future);
         }
         state.next_id = state.next_id.wrapping_add(1);
         let id = state.next_id;
@@ -366,7 +392,7 @@ impl AdmissionTasks {
             future.await
         });
         state.tasks.insert(id, task.abort_handle());
-        task
+        Ok(task)
     }
 
     fn stop(&self) {
@@ -394,9 +420,28 @@ impl AdmissionTasks {
     }
 }
 
-fn admission_tasks() -> &'static std::sync::Arc<AdmissionTasks> {
+#[cfg(test)]
+tokio::task_local! { static TEST_ADMISSION_TASKS: std::sync::Arc<AdmissionTasks>; }
+
+#[cfg(test)]
+pub(crate) async fn with_test_admission_capacity<F: std::future::Future>(
+    capacity: usize,
+    future: F,
+) -> F::Output {
+    let tasks = std::sync::Arc::new(AdmissionTasks {
+        capacity,
+        ..Default::default()
+    });
+    TEST_ADMISSION_TASKS.scope(tasks, future).await
+}
+
+fn admission_tasks() -> std::sync::Arc<AdmissionTasks> {
+    #[cfg(test)]
+    if let Ok(tasks) = TEST_ADMISSION_TASKS.try_with(Clone::clone) {
+        return tasks;
+    }
     static TASKS: std::sync::OnceLock<std::sync::Arc<AdmissionTasks>> = std::sync::OnceLock::new();
-    TASKS.get_or_init(Default::default)
+    TASKS.get_or_init(Default::default).clone()
 }
 
 pub fn stop_admission_tasks() {
@@ -416,13 +461,46 @@ where
     F: std::future::Future + Send + 'static,
     F::Output: Send + 'static,
 {
+    admission_tasks().spawn(inherit_admission(future))
+}
+
+fn inherit_admission<F: std::future::Future>(
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
     let admission = REQUEST_ADMISSION.try_with(Clone::clone).ok();
-    admission_tasks().spawn(async move {
+    async move {
         match admission {
             Some(admission) => with_admission(admission, future).await,
             None => future.await,
         }
-    })
+    }
+}
+
+type AdmissionWork = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+pub(crate) struct AdmissionTaskSlot(tokio::sync::oneshot::Sender<AdmissionWork>);
+
+impl AdmissionTaskSlot {
+    pub(crate) fn start(
+        self,
+        future: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> bool {
+        self.0.send(Box::pin(future)).is_ok()
+    }
+}
+
+/// Acquire tracked capacity before acknowledging an update. Dropping an unused
+/// slot releases capacity, and already reserved work can drain at shutdown.
+pub(crate) fn reserve_admission_task() -> Option<AdmissionTaskSlot> {
+    let (sender, receiver) = tokio::sync::oneshot::channel::<AdmissionWork>();
+    admission_tasks()
+        .try_spawn(inherit_admission(async move {
+            if let Ok(work) = receiver.await {
+                work.await;
+            }
+        }))
+        .ok()?;
+    Some(AdmissionTaskSlot(sender))
 }
 
 pub async fn with_admission<F: std::future::Future>(admission: Admission, future: F) -> F::Output {
