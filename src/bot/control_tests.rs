@@ -1597,6 +1597,92 @@ async fn mock_telegram_responses(
 }
 
 #[tokio::test]
+async fn concurrent_group_membership_toggles_record_both_transitions() -> anyhow::Result<()> {
+    use db::action_groups::{self, ActionGroupItemsFilter};
+    use std::time::Duration;
+
+    let path = std::env::temp_dir().join(format!(
+        "ha-group-toggle-{}-{}.db",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    let pool = db::init(&format!("sqlite://{}", path.display()), "migrations").await?;
+    let mut config = crate::test_support::config().await;
+    Arc::get_mut(&mut config).unwrap().db = pool.clone();
+    db::add_user(1, &pool).await?;
+    db::rooms::sync_rooms_from_ha("room", "Room", &pool).await?;
+    db::devices::sync_device("light.group", "room", "Light", "light", &pool).await?;
+    let device = sqlx::query_scalar("SELECT id FROM devices WHERE entity_id = 'light.group'")
+        .fetch_one(&pool)
+        .await?;
+    let group = action_groups::create_action_group("Lights", &pool).await?;
+    let toggle = Payload::Admin(AdminPayload::ToggleActionGroupItem {
+        group,
+        device,
+        page: 0,
+        filter: ActionGroupItemsFilter::All,
+    });
+
+    for selected in [false, true] {
+        if selected {
+            assert!(action_groups::toggle_action_group_item(group, device, &pool).await?);
+        }
+        let writer = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let start = Arc::new(tokio::sync::Barrier::new(3));
+        let submit = || {
+            let (start, toggle, config) = (start.clone(), toggle.clone(), config.clone());
+            tokio::spawn(async move {
+                start.wait().await;
+                router(toggle, 1, config).await
+            })
+        };
+        let (first, second) = (submit(), submit());
+        start.wait().await;
+        let queued = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if pool.size() as usize >= pool.num_idle() + 3 {
+                    // Both workers hold connections waiting on the test writer.
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    if pool.size() as usize >= pool.num_idle() + 3 {
+                        break;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        writer.rollback().await?;
+        queued?;
+        assert!(first.await??.alert.is_none());
+        assert!(second.await??.alert.is_none());
+        assert_eq!(
+            action_groups::list_action_group_items(group, &pool)
+                .await?
+                .len(),
+            usize::from(selected)
+        );
+    }
+
+    let actions: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM activity_log WHERE kind = 'action_group' AND status = 'ok' ORDER BY action",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        actions,
+        [
+            "action_group.add_item",
+            "action_group.add_item",
+            "action_group.remove_item",
+            "action_group.remove_item"
+        ]
+    );
+    pool.close().await;
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn classic_photo_caption_preserves_literal_backslashes_on_send_and_edit() -> anyhow::Result<()>
 {
     let (config, _) = setup().await?;

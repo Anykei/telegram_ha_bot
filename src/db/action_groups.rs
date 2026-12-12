@@ -431,10 +431,11 @@ pub async fn toggle_action_group_item(
     device_id: i64,
     pool: &SqlitePool,
 ) -> Result<bool> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let group_exists =
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM action_groups WHERE id = ?")
             .bind(group_id)
-            .fetch_one(pool)
+            .fetch_one(&mut *tx)
             .await?
             > 0;
     ensure!(group_exists, "Action group not found");
@@ -444,7 +445,7 @@ pub async fn toggle_action_group_item(
     )
     .bind(group_id)
     .bind(device_id)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?
         > 0;
 
@@ -452,9 +453,8 @@ pub async fn toggle_action_group_item(
         sqlx::query("DELETE FROM action_group_items WHERE group_id = ? AND device_id = ?")
             .bind(group_id)
             .bind(device_id)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
-        Ok(false)
     } else {
         let domain = sqlx::query_scalar::<_, String>(
             r#"
@@ -466,7 +466,7 @@ pub async fn toggle_action_group_item(
             "#,
         )
         .bind(device_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| anyhow!("Device not found or archived"))?;
         ensure!(
@@ -474,13 +474,14 @@ pub async fn toggle_action_group_item(
             "Unsupported device domain"
         );
 
-        sqlx::query("INSERT OR IGNORE INTO action_group_items (group_id, device_id) VALUES (?, ?)")
+        sqlx::query("INSERT INTO action_group_items (group_id, device_id) VALUES (?, ?)")
             .bind(group_id)
             .bind(device_id)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
-        Ok(true)
     }
+    tx.commit().await?;
+    Ok(!selected)
 }
 
 pub async fn sync_ha_native_targets(
@@ -1148,6 +1149,8 @@ mod tests {
         assert!(candidates.iter().any(|item| item.entity_id == "switch.old"
             && item.is_archived()
             && item.is_selected()));
+        assert!(!toggle_action_group_item(group_id, 2, &pool).await?);
+        assert!(toggle_action_group_item(group_id, 2, &pool).await.is_err());
         Ok(())
     }
 }
