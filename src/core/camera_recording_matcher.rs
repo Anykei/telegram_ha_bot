@@ -127,18 +127,29 @@ async fn process_rule(
         event.entity_id, event.old_state, event.new_state
     );
 
-    match db::camera_recording_sessions::start_or_extend_session(
+    let permit = config.camera_recording_tx.try_reserve();
+    let queue_error = match &permit {
+        Ok(_) => None,
+        Err(TrySendError::Full(_)) => Some("recording queue is full"),
+        Err(TrySendError::Closed(_)) => Some("recording queue is closed"),
+    };
+    match db::camera_recording_sessions::schedule_recording(
         rule,
         event_group_id,
         &trigger_summary,
         now,
+        queue_error,
         &config.db,
     )
     .await?
     {
         db::camera_recording_sessions::SessionAction::Created(session_id) => {
+            // Publish the job immediately. Activity logging does not own it.
+            permit
+                .expect("new recording requires a reserved queue slot")
+                .send(crate::core::camera_recording::RecordingJob { session_id });
             log::info!(
-                "Camera recording rule {} matched: created session {}, camera={}, trigger={}",
+                "Camera recording rule {} matched: queued session {}, camera={}, trigger={}",
                 rule.id,
                 session_id,
                 rule.camera_id,
@@ -158,55 +169,30 @@ async fn process_rule(
                 &config.db,
             )
             .await;
-            let job = crate::core::camera_recording::RecordingJob { session_id };
-            match config.camera_recording_tx.try_send(job) {
-                Ok(()) => {
-                    log::info!("Camera recording session {} queued for worker", session_id);
-                }
-                Err(TrySendError::Full(_)) => {
-                    RECORDING_QUEUE_OVERFLOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let id = session_id.to_string();
-                    db::activity_log::log(
-                        db::activity_log::NewActivity {
-                            user_id: None,
-                            kind: "recording",
-                            entity_type: "session",
-                            entity_id: Some(&id),
-                            action: "recording_overflow",
-                            status: "overloaded",
-                            message: Some(
-                                "Bounded recording queue is full; no recording was captured",
-                            ),
-                        },
-                        &config.db,
-                    )
-                    .await?;
-                    db::camera_recording_sessions::mark_failed(
-                        session_id,
-                        "recording queue is full",
-                        &config.db,
-                    )
-                    .await?;
-                    log::warn!(
-                        "Camera recording queue is full, session {} failed",
-                        session_id
-                    );
-                }
-                Err(TrySendError::Closed(_)) => {
-                    db::camera_recording_sessions::mark_failed(
-                        session_id,
-                        "recording queue is closed",
-                        &config.db,
-                    )
-                    .await?;
-                    log::error!(
-                        "Camera recording queue is closed, session {} failed",
-                        session_id
-                    );
-                }
+        }
+        db::camera_recording_sessions::SessionAction::Dropped(session_id) => {
+            let reason = queue_error.expect("dropped recording has a queue error");
+            log::warn!("Camera recording session {} failed: {}", session_id, reason);
+            if matches!(permit, Err(TrySendError::Full(_))) {
+                RECORDING_QUEUE_OVERFLOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let id = session_id.to_string();
+                let _ = db::activity_log::log(
+                    db::activity_log::NewActivity {
+                        user_id: None,
+                        kind: "recording",
+                        entity_type: "session",
+                        entity_id: Some(&id),
+                        action: "recording_overflow",
+                        status: "overloaded",
+                        message: Some(reason),
+                    },
+                    &config.db,
+                )
+                .await;
             }
         }
         db::camera_recording_sessions::SessionAction::Extended(session_id) => {
+            drop(permit);
             log::info!(
                 "Camera recording rule {} matched: extended session {}, camera={}, trigger={}",
                 rule.id,
@@ -592,6 +578,52 @@ mod tests {
             ha.reads.lock().unwrap().as_slice(),
             &[vec!["binary_sensor.broken".to_string()]]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queue_rejections_and_audit_errors_never_leave_work_unowned() -> Result<()> {
+        let (mut config, _, _) = matcher_config(false).await;
+        let (tx, mut jobs) = tokio::sync::mpsc::channel(1);
+        Arc::get_mut(&mut config).unwrap().camera_recording_tx = tx;
+        let (_, active_camera) = candidate(&config, "active", None).await?;
+        sqlx::query("CREATE TRIGGER reject_test_audit BEFORE INSERT ON activity_log BEGIN SELECT RAISE(FAIL, 'injected activity error'); END")
+            .execute(&config.db).await?;
+        let first = event("off", "on");
+        process_event(config.clone(), &first).await?;
+        let (_, rejected_camera) = candidate(&config, "rejected", None).await?;
+        let mut next = first.clone();
+        next.received_at += chrono::Duration::seconds(1);
+        process_event(config.clone(), &next).await?;
+        let accepted = jobs.try_recv()?;
+        let state = db::camera_recording_sessions::get_session(accepted.session_id, &config.db)
+            .await?
+            .unwrap();
+        assert_eq!(state.camera_id, active_camera);
+        assert_eq!(state.last_event_at, next.received_at);
+        assert_eq!(state.status, "queued");
+        let rejected =
+            db::camera_recording_sessions::list_camera_sessions(rejected_camera, 10, &config.db)
+                .await?;
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].status, "failed");
+        assert_eq!(
+            rejected[0].error.as_deref(),
+            Some("recording queue is full")
+        );
+
+        jobs.close();
+        next.received_at += chrono::Duration::seconds(1);
+        process_event(config.clone(), &next).await?;
+        let rejected =
+            db::camera_recording_sessions::list_camera_sessions(rejected_camera, 10, &config.db)
+                .await?;
+        assert_eq!(rejected.len(), 2);
+        assert!(rejected.iter().all(|session| session.status == "failed"));
+        assert!(rejected
+            .iter()
+            .any(|session| session.error.as_deref() == Some("recording queue is closed")));
+        assert_eq!(config.runtime_status.read().await.ha_rule_failures, 0);
         Ok(())
     }
 

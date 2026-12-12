@@ -541,6 +541,7 @@ pub enum SessionAction {
     Created(i64),
     Extended(i64),
     SkippedCooldown,
+    Dropped(i64),
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -612,6 +613,7 @@ pub async fn create_manual_session(
     .await?)
 }
 
+#[cfg(test)]
 pub async fn start_or_extend_session(
     rule: &RecordingRule,
     event_group_id: &str,
@@ -619,8 +621,30 @@ pub async fn start_or_extend_session(
     now: DateTime<Utc>,
     pool: &SqlitePool,
 ) -> Result<SessionAction> {
+    schedule_recording(rule, event_group_id, trigger_summary, now, None, pool).await
+}
+
+/// A new active session needs a reserved queue slot. When the queue cannot
+/// accept a job, keep the failed attempt in the archive and still allow an
+/// event to extend a session whose job was admitted earlier.
+pub async fn schedule_recording(
+    rule: &RecordingRule,
+    event_group_id: &str,
+    trigger_summary: &str,
+    now: DateTime<Utc>,
+    queue_error: Option<&str>,
+    pool: &SqlitePool,
+) -> Result<SessionAction> {
     crate::db::log_slow_operation("camera_recording_sessions.start_or_extend_session", async {
-        start_or_extend_session_inner(rule, event_group_id, trigger_summary, now, pool).await
+        start_or_extend_session_inner(
+            rule,
+            event_group_id,
+            trigger_summary,
+            now,
+            queue_error,
+            pool,
+        )
+        .await
     })
     .await
 }
@@ -630,6 +654,7 @@ async fn start_or_extend_session_inner(
     event_group_id: &str,
     trigger_summary: &str,
     now: DateTime<Utc>,
+    queue_error: Option<&str>,
     pool: &SqlitePool,
 ) -> Result<SessionAction> {
     // Acquire the writer lock before reading the active session. A deferred
@@ -730,9 +755,10 @@ async fn start_or_extend_session_inner(
         r#"
         INSERT INTO camera_recording_sessions (
             event_group_id, rule_id, camera_id, extended_by_rule_ids, trigger_summary,
-            status, first_event_at, last_event_at, stop_after_at, expires_at, pre_roll_seconds
+            status, first_event_at, last_event_at, stop_after_at, expires_at, pre_roll_seconds,
+            completed_at, error
         )
-        VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         "#,
     )
     .bind(event_group_id)
@@ -740,17 +766,28 @@ async fn start_or_extend_session_inner(
     .bind(rule.camera_id)
     .bind(extended_ids)
     .bind(trigger_summary)
+    .bind(if queue_error.is_some() {
+        "failed"
+    } else {
+        "queued"
+    })
     .bind(now)
     .bind(now)
     .bind(stop_after_at)
     .bind(expires_at)
     .bind(pre_roll_seconds)
+    .bind(queue_error.map(|_| Utc::now()))
+    .bind(queue_error)
     .execute(&mut *tx)
     .await?;
 
     let session_id = result.last_insert_rowid();
     tx.commit().await?;
-    Ok(SessionAction::Created(session_id))
+    Ok(if queue_error.is_some() {
+        SessionAction::Dropped(session_id)
+    } else {
+        SessionAction::Created(session_id)
+    })
 }
 
 pub async fn get_session(session_id: i64, pool: &SqlitePool) -> Result<Option<RecordingSession>> {
@@ -1114,7 +1151,7 @@ pub async fn mark_failed(session_id: i64, error: &str, pool: &SqlitePool) -> Res
         r#"
         UPDATE camera_recording_sessions
         SET status = 'failed', completed_at = COALESCE(completed_at, ?), error = ?
-        WHERE id = ?
+        WHERE id = ? AND deleted_at IS NULL AND status IN ('queued', 'recording')
         "#,
     )
     .bind(Utc::now())
@@ -1123,6 +1160,72 @@ pub async fn mark_failed(session_id: i64, error: &str, pool: &SqlitePool) -> Res
     crate::db::log_slow_operation("camera_recording_sessions.mark_failed", query.execute(pool))
         .await?;
     Ok(())
+}
+
+/// Recover a single automatic session after its job exited. A native thread
+/// can outlive the async future, so a writer able to publish a recording
+/// segment defers recovery. Derivatives of already ready files can finish.
+pub async fn fail_abandoned_session(
+    session_id: i64,
+    error: &str,
+    pool: &SqlitePool,
+) -> Result<bool> {
+    let writing: Option<bool> = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM recording_writers w WHERE w.session_id=s.id AND w.kind IN ('capture','pre_roll')) \
+         FROM camera_recording_sessions s WHERE s.id=? AND s.deleted_at IS NULL AND s.status IN ('queued','recording')",
+    )
+    .bind(session_id)
+    .fetch_optional(pool)
+    .await?;
+    match writing {
+        None => return Ok(true),
+        Some(true) => return Ok(false),
+        Some(false) => {}
+    }
+
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let writing: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM recording_writers WHERE session_id=? AND kind IN ('capture','pre_roll'))",
+    )
+    .bind(session_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if writing {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    let completed_at = Utc::now();
+    let error = crate::db::sanitize_error(error);
+    let updated = sqlx::query(
+        "UPDATE camera_recording_sessions SET status='failed', completed_at=COALESCE(completed_at,?), error=? \
+         WHERE id=? AND deleted_at IS NULL AND status IN ('queued','recording')",
+    )
+    .bind(completed_at)
+    .bind(&error)
+    .bind(session_id)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() != 0 {
+        sqlx::query(
+            "UPDATE camera_recording_segments SET status='failed', completed_at=COALESCE(completed_at,?), error=? \
+             WHERE session_id=? AND deleted_at IS NULL AND status IN ('queued','recording')",
+        )
+        .bind(completed_at)
+        .bind(&error)
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE recording_files SET delete_pending=1 WHERE session_id=? \
+             AND segment_id IN (SELECT id FROM camera_recording_segments WHERE session_id=? AND status='failed')",
+        )
+        .bind(session_id)
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(true)
 }
 
 pub async fn mark_notification_sent(session_id: i64, pool: &SqlitePool) -> Result<()> {

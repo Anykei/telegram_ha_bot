@@ -68,22 +68,45 @@ pub async fn mark_ready(
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let updated = sqlx::query("UPDATE camera_recording_segments SET status='ready',file_path=?,size_bytes=?,completed_at=?,error=NULL WHERE id=? AND deleted_at IS NULL AND status='recording' AND EXISTS(SELECT 1 FROM camera_recording_sessions r WHERE r.id=camera_recording_segments.session_id AND r.deleted_at IS NULL AND r.status='recording') AND EXISTS(SELECT 1 FROM recording_files f WHERE f.path=? AND f.segment_id=camera_recording_segments.id AND f.session_id=camera_recording_segments.session_id AND f.delete_pending=0)")
         .bind(file_path).bind(size_bytes).bind(completed_at).bind(segment_id).bind(file_path).execute(&mut *tx).await?.rows_affected();
-    if updated == 1 {
+    let already_published = if updated == 1 {
         sqlx::query("UPDATE recording_files SET size_bytes=? WHERE path=? AND segment_id=?")
             .bind(size_bytes)
             .bind(file_path)
             .bind(segment_id)
             .execute(&mut *tx)
             .await?;
+        false
     } else {
-        sqlx::query("UPDATE recording_files SET delete_pending=1 WHERE segment_id=?")
+        let already_published: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM camera_recording_segments s \
+             JOIN camera_recording_sessions r ON r.id=s.session_id \
+             JOIN recording_files f ON f.segment_id=s.id AND f.session_id=s.session_id AND f.path=s.file_path \
+             WHERE s.id=? AND s.file_path=? AND s.status='ready' AND s.deleted_at IS NULL \
+               AND r.deleted_at IS NULL AND f.delete_pending=0 AND s.size_bytes=? AND f.size_bytes=?)",
+        )
+            .bind(segment_id)
+            .bind(file_path)
+            .bind(size_bytes)
+            .bind(size_bytes)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !already_published {
+            // A retry or stale publication must never put a ready segment (or
+            // any of its owned derivatives) on the deletion queue.
+            sqlx::query(
+                "UPDATE recording_files SET delete_pending=1 WHERE segment_id=? \
+                 AND EXISTS(SELECT 1 FROM camera_recording_segments s WHERE s.id=? AND s.status<>'ready')",
+            )
+            .bind(segment_id)
             .bind(segment_id)
             .execute(&mut *tx)
             .await?;
-    }
+        }
+        already_published
+    };
     tx.commit().await?;
     anyhow::ensure!(
-        updated == 1,
+        updated == 1 || already_published,
         "Recording publication rejected: owner removed, cancelled, or path unregistered"
     );
     Ok(())
@@ -186,29 +209,6 @@ pub async fn discard_pre_roll_candidate(
     // here: COMMIT may have succeeded even if its caller lost the receipt.
     sqlx::query("UPDATE camera_recording_segments SET status='failed',error=? WHERE id=? AND status='recording' AND file_path IS NULL")
         .bind(crate::db::sanitize_error(error)).bind(segment_id).execute(pool).await?;
-    Ok(())
-}
-
-pub async fn mark_failed(segment_id: i64, error: &str, pool: &SqlitePool) -> Result<()> {
-    let query = sqlx::query(
-        r#"
-        UPDATE camera_recording_segments
-        SET status = 'failed',
-            completed_at = COALESCE(completed_at, ?),
-            error = ?
-        WHERE id = ?
-        "#,
-    )
-    .bind(Utc::now())
-    .bind(crate::db::sanitize_error(error))
-    .bind(segment_id);
-    crate::db::log_slow_operation("camera_recording_segments.mark_failed", query.execute(pool))
-        .await?;
-
-    sqlx::query("UPDATE recording_files SET delete_pending=1 WHERE segment_id=?")
-        .bind(segment_id)
-        .execute(pool)
-        .await?;
     Ok(())
 }
 

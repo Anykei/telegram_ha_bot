@@ -143,7 +143,11 @@ impl Drop for WriterLeaseInner {
         // alive until this tracked database release completes at shutdown.
         crate::core::cameras::track_media_task(self.runtime.spawn(async move {
             let _permit = permit;
-            if let Err(error) = db::camera_recording_segments::finish_writer(id, &pool).await {
+            if let Err(error) = retry_recording_write("release writer", id, || {
+                db::camera_recording_segments::finish_writer(id, &pool)
+            })
+            .await
+            {
                 error!(
                     "Recording writer release failed; recovery will retry: {}",
                     error
@@ -155,6 +159,48 @@ impl Drop for WriterLeaseInner {
 
 pub(crate) fn current_writer_lease() -> Option<WriterLease> {
     FILE_WRITER.try_with(Clone::clone).ok()
+}
+
+fn is_transient_recording_db_error(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<sqlx::Error>() {
+        Some(sqlx::Error::PoolTimedOut) => true,
+        Some(sqlx::Error::Database(error)) => error
+            .code()
+            .and_then(|code| code.parse::<u32>().ok())
+            // SQLite extended result codes carry the BUSY/LOCKED primary code.
+            .is_some_and(|code| matches!(code & 0xff, 5 | 6)),
+        Some(sqlx::Error::Io(error)) => matches!(
+            error.kind(),
+            ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+        ),
+        _ => false,
+    }
+}
+
+/// Retry solely the database step for an existing owner. Worker permits and
+/// writer leases bound the number of retries in flight; the service's shutdown
+/// deadline bounds how long they can keep the process alive.
+async fn retry_recording_write<T, F>(
+    operation: &str,
+    id: i64,
+    mut write: impl FnMut() -> F,
+) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    let mut delay = StdDuration::from_millis(100);
+    loop {
+        match write().await {
+            Err(error) if is_transient_recording_db_error(&error) => {
+                if delay == StdDuration::from_millis(100) {
+                    warn!("Recording database temporarily unavailable: operation={operation}, id={id}, error={error}; retrying");
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(StdDuration::from_secs(2));
+            }
+            result => return result,
+        }
+    }
 }
 
 const RECORDING_SHUTDOWN_TIMEOUT: StdDuration = StdDuration::from_secs(20);
@@ -379,8 +425,45 @@ fn log_recording_task_result(result: Result<(), JoinError>) {
 }
 
 async fn process_recording_job(bot: Bot, config: Arc<AppConfig>, job: RecordingJob) -> Result<()> {
-    let Some(session) =
-        db::camera_recording_sessions::get_session(job.session_id, &config.db).await?
+    let mut pre_roll_task = None;
+    let result = run_recording_job(bot, config.clone(), job.session_id, &mut pre_roll_task).await;
+    let result = result.and(finish_pre_roll_task(pre_roll_task).await);
+    if let Err(error) = &result {
+        let message = crate::core::cameras::sanitize_camera_error(error);
+        warn!(
+            "Camera recording session {} interrupted: {message}",
+            job.session_id
+        );
+        repair_recording_session(job.session_id, &message, &config.db).await?;
+    }
+    result
+}
+
+async fn repair_recording_session(
+    session_id: i64,
+    message: &str,
+    pool: &sqlx::SqlitePool,
+) -> Result<()> {
+    loop {
+        let terminal = retry_recording_write("recover session", session_id, || {
+            db::camera_recording_sessions::fail_abandoned_session(session_id, message, pool)
+        })
+        .await?;
+        if terminal {
+            return Ok(());
+        }
+        // The last pre-roll/native file owner may still be releasing its lease.
+        tokio::time::sleep(StdDuration::from_millis(100)).await;
+    }
+}
+
+async fn run_recording_job(
+    bot: Bot,
+    config: Arc<AppConfig>,
+    session_id: i64,
+    pre_roll_task: &mut Option<PreRollTask>,
+) -> Result<()> {
+    let Some(session) = db::camera_recording_sessions::get_session(session_id, &config.db).await?
     else {
         return Ok(());
     };
@@ -389,24 +472,13 @@ async fn process_recording_job(bot: Bot, config: Arc<AppConfig>, job: RecordingJ
         return Ok(());
     }
 
-    let Some(rule_id) = session.rule_id else {
-        return Ok(());
-    };
-    let Some(rule) = db::camera_recording_rules::get_rule(rule_id, &config.db).await? else {
-        db::camera_recording_sessions::mark_failed(
-            session.id,
-            "recording rule not found",
-            &config.db,
-        )
-        .await?;
-        return Ok(());
-    };
-
-    let Some(camera) = db::cameras::get_camera(session.camera_id, &config.db).await? else {
-        db::camera_recording_sessions::mark_failed(session.id, "camera not found", &config.db)
-            .await?;
-        return Ok(());
-    };
+    let rule_id = session.rule_id.context("recording rule not found")?;
+    let rule = db::camera_recording_rules::get_rule(rule_id, &config.db)
+        .await?
+        .context("recording rule not found")?;
+    let camera = db::cameras::get_camera(session.camera_id, &config.db)
+        .await?
+        .context("camera not found")?;
 
     info!(
         "Camera recording session {} started: camera={} {}, rule={}, trigger={}",
@@ -414,7 +486,7 @@ async fn process_recording_job(bot: Bot, config: Arc<AppConfig>, job: RecordingJ
     );
     db::camera_recording_sessions::mark_recording(session.id, &config.db).await?;
 
-    let mut pre_roll_task = Some(spawn_pre_roll_attachment(
+    *pre_roll_task = Some(spawn_pre_roll_attachment(
         config.clone(),
         camera.clone(),
         session.id,
@@ -485,14 +557,6 @@ async fn process_recording_job(bot: Bot, config: Arc<AppConfig>, job: RecordingJ
         .await
         {
             Ok((relative_path, size_bytes)) => {
-                db::camera_recording_segments::mark_ready(
-                    segment_id,
-                    &relative_path,
-                    size_bytes,
-                    Utc::now(),
-                    &config.db,
-                )
-                .await?;
                 spawn_recording_derivatives(config.clone(), relative_path.clone());
                 let _ =
                     db::camera_health::mark_recording_ok(session.camera_id, size_bytes, &config.db)
@@ -520,12 +584,7 @@ async fn process_recording_job(bot: Bot, config: Arc<AppConfig>, job: RecordingJ
                     &config.db,
                 )
                 .await;
-                db::camera_recording_segments::mark_failed(segment_id, &message, &config.db)
-                    .await?;
-                db::camera_recording_sessions::mark_failed(session.id, &message, &config.db)
-                    .await?;
-                finish_pre_roll_task(pre_roll_task.take()).await?;
-                return Ok(());
+                return Err(error);
             }
         }
 
@@ -533,7 +592,12 @@ async fn process_recording_job(bot: Bot, config: Arc<AppConfig>, job: RecordingJ
     }
 
     finish_pre_roll_task(pre_roll_task.take()).await?;
-    send_ready_notification(bot, config, session.id).await?;
+    if let Err(error) = send_ready_notification(bot, config, session.id).await {
+        warn!(
+            "Completed recording {} notification unavailable: {error:#}",
+            session.id
+        );
+    }
 
     Ok(())
 }
@@ -642,7 +706,7 @@ async fn capture_and_store_segment(
     let relative_path = segment_relative_path(camera.id, session_id, segment_index);
     register_recording_paths(segment_id, &relative_path, &config.db).await?;
     let writer = WriterLease::begin(segment_id, "capture", &config.db).await?;
-    let result = FILE_WRITER
+    let captured_size_bytes = FILE_WRITER
         .scope(writer.clone(), async {
             let final_path = Path::new(&config.camera_recording_storage_root).join(&relative_path);
             let tmp_path = tmp_segment_path(&final_path);
@@ -653,33 +717,88 @@ async fn capture_and_store_segment(
                 })?;
             }
 
-            let captured_size_bytes = match crate::core::cameras::capture_clip_to_file(
+            match crate::core::cameras::capture_clip_to_file(
                 camera,
                 segment_duration,
                 tmp_path.clone(),
             )
             .await
             {
-                Ok(size_bytes) => size_bytes,
+                Ok(size_bytes) => Ok(size_bytes),
                 Err(error) => {
                     let _ = tokio::fs::remove_file(&tmp_path).await;
-                    return Err(error);
+                    Err(error)
                 }
-            };
-            publish_segment_file(
-                camera,
-                session_id,
-                relative_path,
-                tmp_path,
-                final_path,
-                Some(captured_size_bytes),
-                false,
-            )
-            .await
+            }
         })
-        .await;
-    writer.finish().await?;
-    result
+        .await?;
+
+    queue_capture_publication(
+        config.clone(),
+        camera.clone(),
+        CapturedSegment {
+            segment_id,
+            session_id,
+            relative_path,
+            captured_size_bytes,
+        },
+        writer,
+    )?
+    .await
+    .context("Recording publication task stopped")?
+}
+
+struct CapturedSegment {
+    segment_id: i64,
+    session_id: i64,
+    relative_path: String,
+    captured_size_bytes: u64,
+}
+
+fn queue_capture_publication(
+    config: Arc<AppConfig>,
+    camera: db::cameras::Camera,
+    segment: CapturedSegment,
+    writer: WriterLease,
+) -> Result<tokio::sync::oneshot::Receiver<Result<(String, i64)>>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    // Finish the file/SQLite handoff even if the recording worker drops its
+    // receiver. Its writer remains registered until all native I/O ends.
+    crate::core::cameras::spawn_media_task(async move {
+        let result = FILE_WRITER
+            .scope(writer.clone(), async {
+                let final_path =
+                    Path::new(&config.camera_recording_storage_root).join(&segment.relative_path);
+                let tmp_path = tmp_segment_path(&final_path);
+                let (path, size) = publish_segment_file(
+                    &camera,
+                    segment.session_id,
+                    segment.relative_path,
+                    tmp_path,
+                    final_path,
+                    Some(segment.captured_size_bytes),
+                    false,
+                )
+                .await?;
+                let captured_at = Utc::now();
+                retry_recording_write("publish segment", segment.segment_id, || {
+                    db::camera_recording_segments::mark_ready(
+                        segment.segment_id,
+                        &path,
+                        size,
+                        captured_at,
+                        &config.db,
+                    )
+                })
+                .await?;
+                Ok((path, size))
+            })
+            .await;
+        let release =
+            retry_recording_write("release writer", writer.0.id, || writer.finish()).await;
+        let _ = tx.send(result.and_then(|file| release.map(|()| file)));
+    })?;
+    Ok(rx)
 }
 
 async fn attach_pre_roll_segment(
@@ -786,6 +905,8 @@ async fn publish_segment_file(
     archive_pre_roll: bool,
 ) -> Result<(String, i64)> {
     let native_final_path = final_path.clone();
+    let published_size = Arc::new(std::sync::OnceLock::new());
+    let published_by_job = published_size.clone();
     let publish = move || {
         crate::core::cameras::check_native_cancelled()?;
         let metadata = std::fs::metadata(&tmp_path)?;
@@ -799,12 +920,19 @@ async fn publish_segment_file(
                 native_final_path.display()
             )
         })?;
+        // The native wrapper can detect cancellation after the rename has
+        // happened. Preserve its receipt, independently of that result.
+        let _ = published_by_job.set(metadata.len());
         Ok(metadata.len())
     };
-    let stored_size_bytes = if archive_pre_roll {
-        crate::core::cameras::run_archive_pre_roll_job(publish).await?
+    let publish_result = if archive_pre_roll {
+        crate::core::cameras::run_archive_pre_roll_job(publish).await
     } else {
-        crate::core::cameras::run_recording_io_job(publish).await?
+        crate::core::cameras::run_recording_io_job(publish).await
+    };
+    let stored_size_bytes = match published_size.get() {
+        Some(size) => *size,
+        None => publish_result?,
     };
     if captured_size_bytes.is_some_and(|size_bytes| size_bytes != stored_size_bytes) {
         warn!(
@@ -1845,6 +1973,7 @@ mod tests {
 #[cfg(test)]
 mod ownership_tests {
     use super::*;
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 
     async fn wait_for_pre_roll(
         config: &AppConfig,
@@ -2295,24 +2424,43 @@ mod ownership_tests {
         Ok(())
     }
 
-    async fn fixture(
-        terminal: bool,
-    ) -> Result<(
+    type RecordingFixture = (
         Arc<AppConfig>,
         crate::core::cameras::TemporaryMedia,
         i64,
         i64,
-    )> {
+    );
+
+    async fn fixture(terminal: bool) -> Result<RecordingFixture> {
+        fixture_with_pool(terminal, None).await
+    }
+
+    async fn fixture_with_pool(
+        terminal: bool,
+        file_pool: Option<SqlitePoolOptions>,
+    ) -> Result<RecordingFixture> {
         let owner = crate::core::cameras::TemporaryMedia::new()?;
         let mut config = crate::test_support::config().await;
-        Arc::get_mut(&mut config)
-            .unwrap()
-            .camera_recording_storage_root = owner
+        let inner = Arc::get_mut(&mut config).unwrap();
+        inner.camera_recording_storage_root = owner
             .path()
             .parent()
             .unwrap()
             .to_string_lossy()
             .into_owned();
+        if let Some(options) = file_pool {
+            let pool = options
+                .connect_with(
+                    SqliteConnectOptions::new()
+                        .filename(owner.path().with_file_name("recordings.sqlite"))
+                        .create_if_missing(true)
+                        .journal_mode(SqliteJournalMode::Wal)
+                        .busy_timeout(StdDuration::from_millis(30)),
+                )
+                .await?;
+            sqlx::migrate!("./migrations").run(&pool).await?;
+            inner.db = pool;
+        }
         db::rooms::sync_rooms_from_ha("media_test", "Media", &config.db).await?;
         let camera = db::cameras::add_manual_camera(
             db::cameras::NewCamera {
@@ -2380,6 +2528,203 @@ mod ownership_tests {
             );
         }
         Ok((config, owner, session, segment))
+    }
+
+    #[tokio::test]
+    async fn pool_timeout_defers_writer_release_and_session_recovery() -> Result<()> {
+        let options = SqlitePoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(StdDuration::from_millis(80));
+        let (config, _owner, session, segment) = fixture_with_pool(false, Some(options)).await?;
+        let pool = &config.db;
+        let lease = WriterLease::begin(segment, "capture", pool).await?;
+        let mut connection = pool.acquire().await?;
+        let error = tokio::time::timeout(StdDuration::from_secs(2), lease.finish())
+            .await?
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<sqlx::Error>(),
+            Some(sqlx::Error::PoolTimedOut)
+        ));
+        assert!(is_transient_recording_db_error(&error));
+        assert!(!is_transient_recording_db_error(
+            &sqlx::Error::PoolClosed.into()
+        ));
+        assert!(!is_transient_recording_db_error(
+            &sqlx::Error::Io(ErrorKind::PermissionDenied.into()).into()
+        ));
+
+        drop(lease);
+        let repair = repair_recording_session(session, "interrupted", pool);
+        tokio::pin!(repair);
+        assert!(
+            tokio::time::timeout(StdDuration::from_millis(280), &mut repair)
+                .await
+                .is_err()
+        );
+        let writers: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM recording_writers WHERE segment_id=?")
+                .bind(segment)
+                .fetch_one(&mut *connection)
+                .await?;
+        assert_eq!(writers, 1);
+        drop(connection);
+
+        tokio::time::timeout(StdDuration::from_secs(3), repair).await??;
+        let repaired = db::camera_recording_sessions::get_session(session, pool)
+            .await?
+            .unwrap();
+        assert_eq!(repaired.status, "failed");
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM recording_writers WHERE segment_id=?")
+                .bind(segment)
+                .fetch_one(pool)
+                .await?;
+        assert_eq!(remaining, 0);
+        pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn renamed_segment_survives_busy_database_and_cancelled_worker() -> Result<()> {
+        let _pool_test = crate::core::cameras::NATIVE_POOL_TEST_LOCK.lock().await;
+        let options = SqlitePoolOptions::new().max_connections(4);
+        let (config, owner, session, first) = fixture_with_pool(false, Some(options)).await?;
+        let pool = config.db.clone();
+        db::camera_recording_segments::mark_ready(first, "segment.mp4", 4096, Utc::now(), &pool)
+            .await?;
+        let current = db::camera_recording_sessions::get_session(session, &pool)
+            .await?
+            .unwrap();
+        let camera = db::cameras::get_camera(current.camera_id, &pool)
+            .await?
+            .unwrap();
+        let segment_id =
+            db::camera_recording_segments::create_segment(session, camera.id, 1, 5, &pool).await?;
+        let path = "captured.mp4";
+        register_recording_paths(segment_id, path, &pool).await?;
+        let file = owner.path().with_file_name(path);
+        tokio::fs::write(tmp_segment_path(&file), b"already captured").await?;
+        let writer = WriterLease::begin(segment_id, "capture", &pool).await?;
+        let locked = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let publication = queue_capture_publication(
+            config.clone(),
+            camera.clone(),
+            CapturedSegment {
+                segment_id,
+                session_id: session,
+                relative_path: path.into(),
+                captured_size_bytes: 16,
+            },
+            writer,
+        )?;
+        tokio::time::timeout(StdDuration::from_secs(3), async {
+            while tokio::fs::metadata(&file).await.is_err() {
+                tokio::time::sleep(StdDuration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        let busy =
+            db::camera_recording_segments::mark_ready(segment_id, path, 16, Utc::now(), &pool)
+                .await
+                .unwrap_err();
+        assert!(is_transient_recording_db_error(&busy));
+        assert_eq!(
+            db::camera_recording_segments::get_segment(segment_id, &pool)
+                .await?
+                .unwrap()
+                .status,
+            "recording"
+        );
+        drop(publication);
+        locked.rollback().await?;
+        tokio::time::timeout(StdDuration::from_secs(3), async {
+            loop {
+                let ready = db::camera_recording_segments::get_segment(segment_id, &pool)
+                    .await?
+                    .unwrap()
+                    .status
+                    == "ready";
+                let writing: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM recording_writers WHERE segment_id=?)",
+                )
+                .bind(segment_id)
+                .fetch_one(&pool)
+                .await?;
+                if ready && !writing {
+                    return Ok::<(), anyhow::Error>(());
+                }
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+        })
+        .await??;
+
+        db::camera_recording_segments::mark_ready(segment_id, path, 16, Utc::now(), &pool).await?;
+        assert!(db::camera_recording_segments::mark_ready(
+            segment_id,
+            "other.mp4",
+            16,
+            Utc::now(),
+            &pool
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            db::camera_recording_segments::pending_file_count(&pool).await?,
+            0
+        );
+        assert_eq!(tokio::fs::read(&file).await?, b"already captured");
+
+        let unfinished =
+            db::camera_recording_segments::create_segment(session, camera.id, 2, 5, &pool).await?;
+        register_recording_paths(unfinished, "unpublished.mp4", &pool).await?;
+        let writer = WriterLease::begin(unfinished, "pre_roll", &pool).await?;
+        assert!(
+            !db::camera_recording_sessions::fail_abandoned_session(session, "interrupted", &pool)
+                .await?
+        );
+        assert_eq!(
+            db::camera_recording_segments::pending_file_count(&pool).await?,
+            0
+        );
+        writer.finish().await?;
+        let preview = WriterLease::begin_derivative("segment.mp4", "preview", &pool).await?;
+        repair_recording_session(session, "interrupted", &pool).await?;
+        assert_eq!(
+            db::camera_recording_sessions::get_session(session, &pool)
+                .await?
+                .unwrap()
+                .status,
+            "failed"
+        );
+        assert_eq!(
+            db::camera_recording_segments::list_ready_segments(session, &pool)
+                .await?
+                .len(),
+            2
+        );
+        preview.finish().await?;
+        assert!(retry_pending_recording_deletes(&config).await?);
+        assert!(file.is_file());
+        assert!(owner.path().with_file_name("segment.mp4").is_file());
+
+        let rule = db::camera_recording_rules::get_rule(current.rule_id.unwrap(), &pool)
+            .await?
+            .unwrap();
+        let action = db::camera_recording_sessions::schedule_recording(
+            &rule,
+            "next",
+            "next",
+            Utc::now(),
+            None,
+            &pool,
+        )
+        .await?;
+        assert!(
+            matches!(action, db::camera_recording_sessions::SessionAction::Created(id) if id != session)
+        );
+        pool.close().await;
+        Ok(())
     }
 
     #[tokio::test]
