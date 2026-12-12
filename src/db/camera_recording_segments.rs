@@ -499,6 +499,57 @@ pub async fn finish_reader(id: i64, pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
+#[derive(sqlx::FromRow)]
+pub(crate) struct ArchiveBatchPart {
+    pub(crate) segment_id: i64,
+    pub(crate) segment_index: i64,
+    pub(crate) path: Option<String>,
+}
+
+pub(crate) async fn begin_session_reader(
+    camera_id: i64,
+    session_id: i64,
+    pool: &SqlitePool,
+) -> Result<Option<(i64, Vec<ArchiveBatchPart>)>> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    // The catalog paths and lease must agree at the same write boundary.
+    // Missing ownership still counts as a missing part in the batch result.
+    let parts: Vec<ArchiveBatchPart> = sqlx::query_as(
+        "SELECT s.id AS segment_id, s.segment_index, f.path
+         FROM camera_recording_sessions r
+         JOIN camera_recording_segments s ON s.session_id=r.id AND s.camera_id=r.camera_id
+         LEFT JOIN recording_files f ON f.path=s.file_path AND f.segment_id=s.id
+              AND f.session_id=r.id AND f.delete_pending=0
+         WHERE r.id=? AND r.camera_id=? AND r.deleted_at IS NULL
+           AND s.status='ready' AND s.deleted_at IS NULL AND s.file_path IS NOT NULL
+         ORDER BY s.segment_index",
+    )
+    .bind(session_id)
+    .bind(camera_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    if parts.iter().all(|part| part.path.is_none()) {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    let id = sqlx::query_scalar(
+        "INSERT INTO recording_session_readers(session_id) VALUES (?) RETURNING id",
+    )
+    .bind(session_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some((id, parts)))
+}
+
+pub(crate) async fn finish_session_reader(id: i64, pool: &SqlitePool) -> Result<()> {
+    sqlx::query("DELETE FROM recording_session_readers WHERE id=?")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub async fn finish_writer(id: i64, pool: &SqlitePool) -> Result<()> {
     sqlx::query("DELETE FROM recording_writers WHERE id=?")
         .bind(id)

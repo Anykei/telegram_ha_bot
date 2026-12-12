@@ -2055,24 +2055,23 @@ async fn send_recording_all(
         return Ok(VideoOutcome::reported_failure());
     }
 
-    let segments =
-        db::camera_recording_segments::list_ready_segments(session_id, &config.db).await?;
-    if segments.is_empty() {
+    let Some(batch) =
+        crate::core::camera_recording::ArchiveReadBatch::begin(&config.db, camera_id, session_id)
+            .await?
+    else {
         bot.send_message(chat_id, "Готовых частей записи нет.")
             .await?;
         return Ok(VideoOutcome::reported_failure());
-    }
+    };
 
     let mut outcome = VideoOutcome::default();
     let mut missing_files = 0;
     let mut reported_failures = 0;
-    let file_count = segments.len();
-    for (index, segment) in segments.into_iter().enumerate() {
+    let file_count = batch.parts().len();
+    for (index, part) in batch.parts().iter().enumerate() {
         let result = async {
-            let Some(path) = segment.file_path.as_deref() else {
-                return Ok(None);
-            };
-            let Some(source) = open_archive_video(access, &segment, path).await? else {
+            access.check().await?;
+            let Some((source, path)) = batch.open_part(config, index).await else {
                 return Ok(None);
             };
             let thumbnail = recording_video_thumbnail(config, path).await;
@@ -2080,7 +2079,7 @@ async fn send_recording_all(
                 bot,
                 chat_id,
                 source,
-                &format!("🎞 Часть {}", segment.segment_index),
+                &format!("🎞 Часть {}", part.segment_index),
                 thumbnail,
                 access,
             )

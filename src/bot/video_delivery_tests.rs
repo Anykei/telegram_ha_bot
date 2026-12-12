@@ -222,6 +222,97 @@ async fn archive_video_stays_on_disk_until_telegram_request_finishes() -> Result
 }
 
 #[tokio::test]
+async fn batch_upload_holds_all_parts_through_expiry_and_rechecks_access() -> Result<()> {
+    for revoke in [false, true] {
+        let storage = crate::core::cameras::TemporaryMedia::new()?;
+        let root = storage.path().parent().unwrap().to_path_buf();
+        let mut config = camera_config(0).await?;
+        Arc::get_mut(&mut config)
+            .unwrap()
+            .camera_recording_storage_root = root.to_string_lossy().into_owned();
+        let session = archive_fixture(&config, &root, 2, 2).await?;
+        let access = CameraDeliveryAccess::new(ChatId(42), 42, 1, &config).await?;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut responses = vec![(200, message(701))];
+        if !revoke {
+            responses.push((200, message(702)));
+        }
+        let (bot, server) = crate::bot::router::control_tests::mock_telegram_responses(
+            responses,
+            Some((started.clone(), release.clone())),
+        )
+        .await?;
+        let delivery = send_recording_all(&bot, ChatId(42), session, &access);
+        tokio::pin!(delivery);
+        tokio::select! {
+            outcome = &mut delivery => panic!("Delivery finished before Telegram reply: {outcome:?}"),
+            result = tokio::time::timeout(StdDuration::from_secs(5), started.notified()) => { result?; }
+        }
+
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM recording_session_readers WHERE session_id=?"
+            )
+            .bind(session)
+            .fetch_one(&config.db)
+            .await?,
+            1
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM recording_readers")
+                .fetch_one(&config.db)
+                .await?,
+            0
+        );
+        sqlx::query(
+            "UPDATE camera_recording_sessions SET expires_at=datetime('now','-1 day') WHERE id=?",
+        )
+        .bind(session)
+        .execute(&config.db)
+        .await?;
+        crate::core::maintenance::cleanup_camera_recordings(&config).await;
+        assert!(
+            db::camera_recording_sessions::get_session(session, &config.db)
+                .await?
+                .is_none()
+        );
+        assert!(root.join("0.mp4").exists());
+        assert!(root.join("1.mp4").exists());
+        assert!(
+            crate::core::camera_recording::ArchiveReadBatch::begin(&config.db, 1, session)
+                .await?
+                .is_none()
+        );
+
+        if revoke {
+            db::access::set_room_access(42, 1, false, false, &config.db).await?;
+        }
+        release.notify_one();
+        let outcome = delivery.await?;
+        let requests = server.await??;
+        assert_eq!(outcome.sent, if revoke { 1 } else { 2 });
+        assert_eq!(outcome.failed, usize::from(revoke));
+        assert!(!outcome.uncertain);
+        assert_eq!(requests.len(), outcome.sent);
+        assert!(requests
+            .iter()
+            .all(|request| request["method"].as_str().unwrap().contains("SendVideo")));
+
+        tokio::time::timeout(StdDuration::from_secs(2), async {
+            while !crate::core::camera_recording::retry_pending_recording_deletes(&config).await? {
+                tokio::time::sleep(StdDuration::from_millis(5)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        assert!(!root.join("0.mp4").exists());
+        assert!(!root.join("1.mp4").exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn classic_archive_upload_reports_success_and_failure_and_refreshes_once() -> Result<()> {
     use crate::i18n::Language;
 
