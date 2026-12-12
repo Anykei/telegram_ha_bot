@@ -28,14 +28,43 @@ pub async fn create_segment(
     duration_s: i64,
     pool: &SqlitePool,
 ) -> Result<i64> {
+    create_segment_inner(session_id, camera_id, segment_index, duration_s, None, pool).await
+}
+
+pub(crate) async fn create_manual_segment(
+    session_id: i64,
+    camera_id: i64,
+    duration_s: i64,
+    expected_size: i64,
+    pool: &SqlitePool,
+) -> Result<i64> {
+    create_segment_inner(
+        session_id,
+        camera_id,
+        1,
+        duration_s,
+        Some(expected_size),
+        pool,
+    )
+    .await
+}
+
+async fn create_segment_inner(
+    session_id: i64,
+    camera_id: i64,
+    segment_index: i64,
+    duration_s: i64,
+    expected_size: Option<i64>,
+    pool: &SqlitePool,
+) -> Result<i64> {
     // A merge may extend retention while a writer waits for the pool. Read the
     // canonical deadline in the INSERT instead of trusting its earlier snapshot.
     let query = sqlx::query(
         r#"
         INSERT INTO camera_recording_segments (
-            session_id, camera_id, segment_index, duration_s, status, started_at, expires_at
+            session_id, camera_id, segment_index, duration_s, size_bytes, status, started_at, expires_at
         )
-        SELECT id, ?, ?, ?, 'recording', ?, expires_at
+        SELECT id, ?, ?, ?, ?, 'recording', ?, expires_at
         FROM camera_recording_sessions
         WHERE id=? AND deleted_at IS NULL AND status IN ('queued','recording')
         "#,
@@ -43,6 +72,7 @@ pub async fn create_segment(
     .bind(camera_id)
     .bind(segment_index)
     .bind(duration_s)
+    .bind(expected_size)
     .bind(Utc::now())
     .bind(session_id);
     let result = crate::db::log_slow_operation(
@@ -56,6 +86,72 @@ pub async fn create_segment(
         "Recording session is no longer active"
     );
     Ok(result.last_insert_rowid())
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct InterruptedManualSegment {
+    pub(crate) session_id: i64,
+    pub(crate) segment_id: i64,
+    pub(crate) registered_path: Option<String>,
+    pub(crate) status: String,
+    pub(crate) file_path: Option<String>,
+    pub(crate) expected_size: Option<i64>,
+}
+
+pub(crate) async fn interrupted_manual_segments(
+    after_segment: i64,
+    pool: &SqlitePool,
+) -> Result<Vec<InterruptedManualSegment>> {
+    Ok(sqlx::query_as(
+        r#"
+        SELECT r.id AS session_id, s.id AS segment_id, s.status, s.file_path,
+               s.size_bytes AS expected_size,
+               (SELECT MIN(f.path) FROM recording_files f
+                WHERE f.session_id=r.id AND f.segment_id=s.id AND f.delete_pending=0
+                  AND f.path GLOB (
+                    '[0-9][0-9][0-9][0-9]/[0-9][0-9]/[0-9][0-9]/camera_' ||
+                    r.camera_id || '_session_' || r.id || '_segment_1.mp4'
+                  )
+                HAVING COUNT(*)=1) AS registered_path
+        FROM camera_recording_sessions r
+        JOIN camera_recording_segments s ON s.session_id=r.id AND s.camera_id=r.camera_id
+        WHERE s.id>? AND s.segment_index=1 AND s.status IN ('recording','ready')
+          AND s.deleted_at IS NULL AND r.deleted_at IS NULL AND r.status='recording'
+          AND r.rule_id IS NULL AND r.event_group_id GLOB 'manual:*'
+        ORDER BY s.id LIMIT 64
+        "#,
+    )
+    .bind(after_segment)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// A ready segment from an unfinished manual import still needs its file.
+/// Startup recovery can discard it before marking the abandoned parent failed.
+pub(crate) async fn discard_interrupted_manual_segment(
+    session_id: i64,
+    segment_id: i64,
+    pool: &SqlitePool,
+) -> Result<()> {
+    sqlx::query(
+        r#"
+        UPDATE camera_recording_segments AS s
+        SET status='failed', completed_at=COALESCE(completed_at, ?),
+            error='Incomplete or invalid manual recording file at startup'
+        WHERE s.id=? AND s.session_id=? AND s.deleted_at IS NULL
+          AND s.status IN ('recording','ready') AND EXISTS(
+              SELECT 1 FROM camera_recording_sessions r
+              WHERE r.id=s.session_id AND r.camera_id=s.camera_id AND r.deleted_at IS NULL
+                AND r.status='recording' AND r.rule_id IS NULL AND r.event_group_id GLOB 'manual:*'
+          )
+        "#,
+    )
+    .bind(Utc::now())
+    .bind(segment_id)
+    .bind(session_id)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 #[derive(Debug)]

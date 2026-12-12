@@ -7,7 +7,7 @@ use ffmpeg::{codec, encoder, format, frame, media, picture, util, Dictionary, Ra
 use ffmpeg_next as ffmpeg;
 use image::codecs::jpeg::JpegEncoder;
 use image::{ColorType, ImageDecoder, ImageReader, Limits};
-use std::io::Cursor;
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
@@ -1944,17 +1944,106 @@ fn frame_duration_ticks(frame_rate: Rational, time_base: Rational) -> Option<i64
 }
 
 pub(crate) fn open_camera_input(stream_url: &str) -> Result<format::context::Input> {
-    let _io_deadline = IoDeadline::new();
     let mut options = Dictionary::new();
-
     if stream_url.starts_with("rtsp://") || stream_url.starts_with("rtsps://") {
         options.set("rtsp_transport", "tcp");
     }
-
     options.set("timeout", "5000000");
     options.set("stimeout", "5000000");
     options.set("rw_timeout", "5000000");
+    open_media_input(stream_url, options)
+}
 
+pub(crate) async fn inspect_archived_mp4(path: PathBuf, check_box_sizes: bool) -> Result<bool> {
+    run_recording_io_job(move || {
+        if check_box_sizes && !archived_mp4_boxes_fit(&path)? {
+            return Ok(false);
+        }
+        init_ffmpeg();
+        let path = path.to_str().context("Recording path is not UTF-8")?;
+        let mut options = Dictionary::new();
+        options.set("protocol_whitelist", "file");
+        options.set("format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2");
+        let mut input = match open_media_input(path, options) {
+            Ok(input) => input,
+            Err(error) if invalid_archived_mp4(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let Some(stream) = input.streams().best(media::Type::Video) else {
+            return Ok(false);
+        };
+        let stream_index = stream.index();
+        loop {
+            match read_packet(&mut input) {
+                Ok(Some(packet)) if packet.stream() == stream_index => {
+                    return Ok(packet.size() > 0 && !packet.is_corrupt());
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => return Ok(false),
+                Err(error) if invalid_archived_mp4(&error) => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        }
+    })
+    .await
+}
+
+// Legacy manual imports did not save their expected size. Faststart places
+// moov before the video data, so probing the first packet alone misses tails
+// truncated inside mdat. Inspect top-level box lengths using only seeks.
+fn archived_mp4_boxes_fit(path: &Path) -> Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    let mut offset = 0;
+    let mut has_movie = false;
+    let mut has_data = false;
+    while offset < size {
+        check_native_cancelled()?;
+        if size - offset < 8 {
+            return Ok(false);
+        }
+        file.seek(SeekFrom::Start(offset))?;
+        let mut header = [0; 8];
+        file.read_exact(&mut header)?;
+        let size32 = u32::from_be_bytes(header[..4].try_into().unwrap());
+        let (box_size, header_size) = if size32 == 1 {
+            if size - offset < 16 {
+                return Ok(false);
+            }
+            let mut size64 = [0; 8];
+            file.read_exact(&mut size64)?;
+            (u64::from_be_bytes(size64), 16)
+        } else {
+            (u64::from(size32), 8)
+        };
+        if box_size < header_size || box_size > size - offset {
+            return Ok(false);
+        }
+        if box_size > header_size {
+            has_movie |= &header[4..] == b"moov";
+            has_data |= &header[4..] == b"mdat";
+        }
+        offset += box_size;
+    }
+    Ok(has_movie && has_data)
+}
+
+fn invalid_archived_mp4(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<ffmpeg::Error>(),
+        Some(
+            ffmpeg::Error::InvalidData
+                | ffmpeg::Error::DemuxerNotFound
+                | ffmpeg::Error::Eof
+                | ffmpeg::Error::Other {
+                    errno: ffmpeg::error::EINVAL | ffmpeg::error::ENOENT
+                }
+        )
+    )
+}
+
+fn open_media_input(stream_url: &str, options: Dictionary<'_>) -> Result<format::context::Input> {
+    let _io_deadline = IoDeadline::new();
     check_native_cancelled()?;
     let path = std::ffi::CString::new(stream_url).context("Invalid media path")?;
     // ffmpeg-next 8.1 PacketIter retries every error, and input_with_interrupt
@@ -1978,20 +2067,14 @@ pub(crate) fn open_camera_input(stream_url: &str) -> Result<format::context::Inp
             if !context.is_null() {
                 ffmpeg::ffi::avformat_close_input(&mut context);
             }
-            return Err(anyhow!(
-                "Cannot open {}: {}",
-                safe_stream_label(stream_url),
-                ffmpeg::Error::from(opened)
-            ));
+            return Err(ffmpeg::Error::from(opened))
+                .with_context(|| format!("Cannot open {}", safe_stream_label(stream_url)));
         }
         let found = ffmpeg::ffi::avformat_find_stream_info(context, std::ptr::null_mut());
         if found < 0 {
             ffmpeg::ffi::avformat_close_input(&mut context);
-            return Err(anyhow!(
-                "Cannot inspect {}: {}",
-                safe_stream_label(stream_url),
-                ffmpeg::Error::from(found)
-            ));
+            return Err(ffmpeg::Error::from(found))
+                .with_context(|| format!("Cannot inspect {}", safe_stream_label(stream_url)));
         }
         Ok(format::context::Input::wrap(context))
     }
@@ -2021,7 +2104,7 @@ fn read_with_retry<T>(
                 retries += 1;
                 thread::sleep(Duration::from_millis(10));
             }
-            Err(error) => return Err(anyhow!("Media read failed: {}", error)),
+            Err(error) => return Err(error).context("Media read failed"),
         }
     }
 }
