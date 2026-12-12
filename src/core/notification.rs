@@ -380,7 +380,7 @@ async fn process_refreshes(bot: Bot, config: &Arc<AppConfig>) {
                         return;
                     };
                     let new_event_deadline = match target.timing {
-                        RefreshTiming::HaEvent => event_ready_at(
+                        RefreshTiming::HaEvent | RefreshTiming::HaEventAt(_) => event_ready_at(
                             last_refresh,
                             Utc::now(),
                             config.event_refresh_min_interval_s,
@@ -758,6 +758,12 @@ mod tests {
 
     #[tokio::test]
     async fn home_event_rechecks_a_refresh_that_started_after_enqueue() -> anyhow::Result<()> {
+        assert_event_rechecks_later_refresh(RefreshTiming::HaEvent).await?;
+        let elapsed_deadline = Utc::now() - chrono::Duration::seconds(1);
+        assert_event_rechecks_later_refresh(RefreshTiming::HaEventAt(elapsed_deadline)).await
+    }
+
+    async fn assert_event_rechecks_later_refresh(timing: RefreshTiming) -> anyhow::Result<()> {
         use crate::bot::router::control_tests::mock_telegram_edits;
 
         let mut config = crate::test_support::config().await;
@@ -768,18 +774,22 @@ mod tests {
         config.sessions.insert(42, session_for(Payload::Home));
         let refreshes = &config.notification_delivery.refreshes;
         let context = Payload::Home.to_string();
+        let original_deadline = match timing {
+            RefreshTiming::HaEventAt(at) => Some(at),
+            _ => None,
+        };
         assert!(
             enqueue_refresh(
                 &config,
                 42,
                 refreshes,
                 Some((MessageId(1), &context)),
-                RefreshTiming::HaEvent,
+                timing,
             )
             .await?
         );
         assert_eq!(refreshes.len(), 1);
-        assert_eq!(refreshes.next_deadline(|_| true), None);
+        assert_eq!(refreshes.next_deadline(|_| true), original_deadline);
 
         // The preceding render reaches its attempt marker after this event queued.
         let attempted_at = Utc::now();
