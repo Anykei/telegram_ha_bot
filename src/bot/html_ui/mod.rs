@@ -27,17 +27,21 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
+    time::Duration,
 };
 use teloxide::{
     prelude::*,
     types::{CallbackQuery, ChatId, MessageId},
 };
+use tokio::time::{timeout_at, Instant};
 use tokio_util::sync::CancellationToken;
 
 const HTML: &str = include_str!("../../../ui/widgets/dist/release.html");
 const GRAPH_HTML: &str = include_str!("../../../ui/widgets/dist/graph.html");
 const RANGE_HTML: &str = include_str!("../../../ui/widgets/dist/range.html");
 const TEMPERATURE_HTML: &str = include_str!("../../../ui/widgets/dist/temperature.html");
+// Leave room for the Bot API's eight-second acknowledgement request.
+const WIDGET_ACK_PREPARATION_BUDGET: Duration = Duration::from_secs(5);
 static SEQUENCE: AtomicU64 = AtomicU64::new(1);
 fn sequence() -> u64 {
     SEQUENCE.fetch_add(1, Ordering::Relaxed)
@@ -514,6 +518,16 @@ pub(super) struct AcceptedWidgetCallback {
     pub temperature: Option<handlers::QueuedCallbackTemperature>,
 }
 
+async fn answer_widget_retry(bot: &Bot, query: &CallbackQuery) -> Result<()> {
+    transport::call(
+        bot,
+        "answerWidgetQuery",
+        json!({"widget_query_id":&query.id.0[5..],"data":"{\"busy\":true}"}),
+    )
+    .await?;
+    Ok(())
+}
+
 async fn answer_widget_busy(
     bot: &Bot,
     query: &CallbackQuery,
@@ -587,15 +601,21 @@ pub(super) async fn resolve_for_callback(
     query: &CallbackQuery,
     config: &Arc<AppConfig>,
 ) -> Result<Option<AcceptedWidgetCallback>> {
+    let deadline = Instant::now() + WIDGET_ACK_PREPARATION_BUDGET;
     let user = query.from.id.0;
     let Some(message) = query.message.as_ref() else {
         answer(bot, query, "denied").await?;
         return Ok(None);
     };
     let lock = config.ui_lock_for(user);
-    let _guard = lock.lock().await;
+    let Ok(guard) = lock.try_lock() else {
+        // An older UI request may already be in flight. Preserve its order,
+        // and answer this unaccepted tap without a stale page or new sequence.
+        answer_widget_retry(bot, query).await?;
+        return Ok(None);
+    };
     if query.data.as_deref() == Some("r1:home") {
-        recovery::home(bot, query, config).await?;
+        recovery::home(bot, query, config, deadline).await?;
         return Ok(None);
     }
     let snapshot = config
@@ -610,14 +630,24 @@ pub(super) async fn resolve_for_callback(
     let current = config.sessions.get(&user).is_some_and(|session| {
         session.last_menu_id == message.id().0 && session.ui_message_mode == UiMessageMode::Html
     });
-    if !current
-        || !preferred(config, user).await
-        || snapshot.message != message.id().0
-        || !db::user::admission_is_current(user, &snapshot.generation, &config.db).await?
-        || handlers::view_admission(&snapshot.view, config, user, message.chat().id)
-            .await?
-            .is_none()
-    {
+    let allowed = timeout_at(deadline, async {
+        anyhow::Ok(
+            current
+                && snapshot.message == message.id().0
+                && preferred(config, user).await
+                && db::user::admission_is_current(user, &snapshot.generation, &config.db).await?
+                && handlers::view_admission(&snapshot.view, config, user, message.chat().id)
+                    .await?
+                    .is_some(),
+        )
+    })
+    .await;
+    let Ok(Ok(allowed)) = allowed else {
+        drop(guard);
+        answer_widget_retry(bot, query).await?;
+        return Ok(None);
+    };
+    if !allowed {
         answer(bot, query, "denied").await?;
         return Ok(None);
     }
@@ -640,6 +670,7 @@ pub(super) async fn resolve_for_callback(
         parts[2] == "read" && snapshot.view.next_state.is_some() && !snapshot.claimed;
     if parts[2] == "read" && !refresh_input {
         let accepted = accept_widget_refresh(bot, query, config, &snapshot).await?;
+        drop(guard);
         if accepted.is_some() {
             config
                 .html_ui
@@ -710,11 +741,24 @@ pub(super) async fn resolve_for_callback(
         answer_widget_busy(bot, query, &snapshot, "control.busy").await?;
         return Ok(None);
     };
-    let temperature = match handlers::enqueue_callback_temperature(config, user, action).await {
-        Ok(request) => request,
-        Err(_) => {
+    // The enqueue completes in the same poll that hands off a climate request,
+    // so a timeout during validation cannot lose an accepted receipt.
+    let temperature = match timeout_at(
+        deadline,
+        handlers::enqueue_callback_temperature(config, user, action),
+    )
+    .await
+    {
+        Ok(Ok(request)) => request,
+        Ok(Err(_)) => {
             drop(slots);
             answer_widget_busy(bot, query, &snapshot, "climate.busy").await?;
+            return Ok(None);
+        }
+        Err(_) => {
+            drop(slots);
+            drop(guard);
+            answer_widget_retry(bot, query).await?;
             return Ok(None);
         }
     };

@@ -1509,6 +1509,23 @@ pub(crate) async fn mock_telegram_responses(
     teloxide::Bot,
     tokio::task::JoinHandle<anyhow::Result<Vec<serde_json::Value>>>,
 )> {
+    mock_telegram_responses_with_pauses(
+        responses,
+        pause_first
+            .into_iter()
+            .map(|(started, release)| (0, started, release))
+            .collect(),
+    )
+    .await
+}
+
+pub(crate) async fn mock_telegram_responses_with_pauses(
+    responses: Vec<(u16, serde_json::Value)>,
+    pauses: Vec<(usize, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+) -> anyhow::Result<(
+    teloxide::Bot,
+    tokio::task::JoinHandle<anyhow::Result<Vec<serde_json::Value>>>,
+)> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let api_url = format!("http://{}", listener.local_addr()?).parse()?;
@@ -1581,11 +1598,12 @@ pub(crate) async fn mock_telegram_responses(
             );
             parsed["method"] = request_path.into();
             requests.push(parsed);
-            if requests.len() == 1 {
-                if let Some((started, release)) = &pause_first {
-                    started.notify_one();
-                    release.notified().await;
-                }
+            if let Some((_, started, release)) = pauses
+                .iter()
+                .find(|(index, _, _)| *index + 1 == requests.len())
+            {
+                started.notify_one();
+                release.notified().await;
             }
             let body = body.to_string();
             let response = format!("HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());

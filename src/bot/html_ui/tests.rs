@@ -670,6 +670,138 @@ async fn widget_capacity_rejection_keeps_the_same_action_retryable() -> Result<(
 }
 
 #[tokio::test]
+async fn widget_ack_stays_responsive_during_widget_edit_and_classic_fallback() -> Result<()> {
+    use crate::bot::router::control_tests::mock_telegram_responses_with_pauses;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    for fallback in [false, true] {
+        let (config, ha) = config().await?;
+        let tap_bot = FakeTelegram::new().await?;
+        let card = Payload::Control(ControlPayload::DeviceControl { room: 1, device: 1 });
+        let initial = publish(&tap_bot, &config, card.clone()).await?;
+        let action = Payload::Control(ControlPayload::QuickAction {
+            room: 1,
+            device: 1,
+            cmd: DeviceCmd::TurnOn,
+        });
+        let tap_key = |session: &WidgetSession| {
+            session
+                .actions
+                .iter()
+                .find(|(_, candidate)| *candidate == &action)
+                .map(|(key, _)| key.clone())
+                .context("Current turn-on action")
+        };
+        let first = (0, Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let second = (1, Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let mut pauses = vec![first.clone()];
+        let responses = if fallback {
+            pauses.push(second.clone());
+            vec![
+                (
+                    400,
+                    json!({"ok":false,"error_code":400,"description":"Bad Request: widget disabled"}),
+                ),
+                (
+                    200,
+                    json!({"ok":true,"result":{"message_id":81,"date":1,
+                    "chat":{"id":1,"type":"private"},"text":"Classic"}}),
+                ),
+                (200, json!({"ok":true,"result":true})),
+            ]
+        } else {
+            vec![(200, json!({"ok":true,"result":true}))]
+        };
+        let (bot, delivery) =
+            mock_telegram_responses_with_pauses(responses, pauses.clone()).await?;
+        let worker = tokio::spawn({
+            let config = config.clone();
+            let context = card.to_string();
+            let message = initial.message;
+            async move {
+                handlers::refresh_current_view(
+                    &bot,
+                    &config,
+                    1,
+                    ChatId(1),
+                    MessageId(message),
+                    &context,
+                )
+                .await
+            }
+        });
+        let dialogue = handlers::MyDialogue::new(
+            teloxide::dispatching::dialogue::InMemStorage::new(),
+            ChatId(1),
+        );
+        for (_, started, release) in pauses {
+            tokio::time::timeout(Duration::from_secs(3), started.notified()).await?;
+            tap_bot.clear();
+            tokio::time::timeout(
+                Duration::from_secs(7),
+                handlers::handle_callback(
+                    tap_bot.bot.clone(),
+                    query(&initial, &tap_key(&initial)?),
+                    config.clone(),
+                    dialogue.clone(),
+                ),
+            )
+            .await
+            .context("widget acknowledgement while delivery holds the UI lock")??;
+            let calls = tap_bot.calls();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, "answerWidgetQuery");
+            assert_eq!(
+                serde_json::from_str::<Value>(calls[0].1["data"].as_str().unwrap())?,
+                json!({"busy":true})
+            );
+            let unchanged = config.html_ui.sessions.get(&1).unwrap();
+            assert!(!unchanged.claimed);
+            assert_eq!(
+                unchanged.pages[unchanged.index].seq,
+                initial.pages[initial.index].seq
+            );
+            assert!(ha.calls.lock().unwrap().is_empty());
+            release.notify_one();
+        }
+        tokio::time::timeout(Duration::from_secs(3), worker).await???;
+        let calls = tokio::time::timeout(Duration::from_secs(3), delivery).await???;
+        assert!(calls[0]["method"]
+            .as_str()
+            .unwrap()
+            .contains("editMessageWidgetData"));
+        let fresh = if fallback {
+            assert!(calls[1]["method"]
+                .as_str()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("sendphoto"));
+            assert_eq!(config.sessions.get(&1).unwrap().last_menu_id, 81);
+            serde_json::from_value(
+                json!({"id":"fresh-classic","from":{"id":1,"is_bot":false,"first_name":"Owner"},
+                "chat_instance":"private","data":action.to_string(),"message":{"message_id":81,"date":1,
+                "chat":{"id":1,"type":"private"},"text":"Classic"}}),
+            )?
+        } else {
+            let current = config.html_ui.sessions.get(&1).unwrap().clone();
+            query(&current, &tap_key(&current)?)
+        };
+        db::user::with_test_admission_capacity(2, async {
+            handlers::handle_callback(tap_bot.bot.clone(), fresh, config.clone(), dialogue).await?;
+            tokio::time::timeout(Duration::from_secs(3), db::wait_admission_tasks()).await?;
+            anyhow::Ok(())
+        })
+        .await?;
+        assert_eq!(
+            ha.calls.lock().unwrap().as_slice(),
+            ["light:turn_on:light.living"]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn queued_widget_climate_receipt_survives_ack_failure_and_navigation() -> Result<()> {
     let (config, ha) = config().await?;
     db::devices::sync_device(

@@ -54,7 +54,7 @@ import {validSlider,renderSlider,sliderValue,sliderLock} from './temperature.js'
     if(!valid(v))return false;
     if(data&&v.seq<data.seq)return true;
     if(UNIFIED&&data&&(media(v)!==media(data)||chart(v)!==chart(data))) {
-      ++ticket;stop();busy=false;uncertain=false;reading=false;note='';activeKey='';
+      ++ticket;stop();busy=false;uncertain=false;note='';activeKey='';
       local=0;picker=-1;motion=null;tail=false;
     }
     if(RANGE&&media(v)&&!chart(v)) {
@@ -232,7 +232,7 @@ import {validSlider,renderSlider,sliderValue,sliderLock} from './temperature.js'
     }
     if(!SLIDER&&!locked)['prev','next'].forEach((key,i)=>el('r-'+key).disabled=
       (i?local===count-1:!local)&&(media(data)||!external(i))||!media(data)&&blocked(''));
-    if(cover)cover.remove();
+    cover?.remove();
     if(SLIDER)sliderLock(sliderBlocked());
     if(RANGE&&media(data)){cancelAnimationFrame(frame);frame=0;}
     if(RANGE&&!locked&&media(data)&&data.t&&motion)animate(0);
@@ -250,10 +250,10 @@ import {validSlider,renderSlider,sliderValue,sliderLock} from './temperature.js'
     } else return;
     frame=requestAnimationFrame(animate);
   }
-  function stop(){waiting=false;clearTimeout(timer);}
+  function stop(){reading=waiting=false;clearTimeout(timer);}
   function sliderBlocked(){return blocked('')||data?.rows.some(row=>row.some(b=>['wait','uncertain'].includes(b[2])));}
-  function complete(){if(reading)uncertain=false;reading=false;stop();note='';}
-  function fail(){reading=false;if(MENU)tail=false;stop();uncertain=true;note=w(3);}
+  function complete(){if(reading)uncertain=false;stop();note='';}
+  function fail(){if(MENU)tail=false;stop();uncertain=true;note=w(3);}
   function recover(page) {
     if(UNIFIED&&!api.isForward&&page?.kind==='home'&&page.seq>closedSeq&&accept(page)) {
       denied=false;busy=false;uncertain=false;note='';render();
@@ -267,7 +267,7 @@ import {validSlider,renderSlider,sliderValue,sliderLock} from './temperature.js'
     if(UNIFIED)home=home.then(result=>recover(JSON.parse(result.result).page));
     home.catch(()=>{});
   }
-  async function send(k,last=false) {
+  async function send(k,last) {
     if(!key(k)||blocked(k))return;
     const rev=data.rev,seq=data.seq,id=UNIFIED?++ticket:0;
     requested=seq;reading=k==='read';if(MENU||SLIDER){activeKey=k;tail=last;}busy=true;note='';
@@ -276,13 +276,13 @@ import {validSlider,renderSlider,sliderValue,sliderLock} from './temperature.js'
     try {
       const answer=JSON.parse((await api.request('r1:'+rev+':'+k)).result);
       if(UNIFIED&&id!==ticket)return;
-      if(answer?.denied)close();
-      else if(answer?.page) {
+      if(answer.denied)close();
+      else if(answer.page) {
         if(!accept(answer.page))throw Error();
-        if(answer.page.seq>seq)complete();else{reading=false;stop();if(!media(data))note=uncertain?w(3):'';}
-      } else if(answer?.accepted) {
+        if(answer.page.seq>seq)complete();else{stop();if(!media(data))note=uncertain?w(3):'';}
+      } else if(answer.accepted) {
         if(data&&data.seq>seq)complete();else{waiting=true;timer=setTimeout(()=>{fail();render();},12000);}
-      } else throw Error();
+      } else if(answer.busy)stop();else throw Error();
     } catch {if(UNIFIED&&id!==ticket)return;fail();}
     busy=false;if(!waiting)render();
   }
