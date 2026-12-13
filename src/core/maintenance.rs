@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use anyhow::Context;
 use chrono::{Duration as ChronoDuration, Utc};
 use log::{debug, error, info};
 use teloxide::Bot;
@@ -104,7 +105,7 @@ async fn refresh_system_data(config: &Arc<AppConfig>) {
         Ok(rooms) => match refresh_room(&rooms, config).await {
             Ok(()) => record_ha_sync_success(config).await,
             Err(e) => {
-                let message = e.to_string();
+                let message = format!("{e:#}");
                 error!("Background sync error: {}", message);
                 record_ha_sync_error(config, message).await;
             }
@@ -165,10 +166,11 @@ async fn refresh_room(rooms: &Vec<Room>, config: &Arc<AppConfig>) -> anyhow::Res
     }
 
     // После синхронизации всех устройств архивируем те, которых больше нет
-    match db::devices::archive_missing_devices(&all_synced_entity_ids, &config.db).await {
-        Ok(count) if count > 0 => info!("Архивировано {} устройств", count),
-        Err(e) => error!("Failed to archive missing devices: {}", e),
-        _ => {}
+    let archived = db::devices::archive_missing_devices(&all_synced_entity_ids, &config.db)
+        .await
+        .context("Failed to archive missing devices")?;
+    if archived > 0 {
+        info!("Архивировано {} устройств", archived);
     }
 
     Ok(())
@@ -347,5 +349,57 @@ pub(crate) async fn cleanup_camera_recordings(config: &Arc<AppConfig>) {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_inventory_archive_preserves_last_success_until_the_next_sync(
+    ) -> anyhow::Result<()> {
+        let mut config = crate::test_support::config().await;
+        let (events, _) = tokio::sync::mpsc::channel(1);
+        let ha = crate::ha::mock::MockHa::open(config.db.clone(), events).await?;
+        ha.seed_inventory().await?;
+        Arc::get_mut(&mut config).unwrap().ha_client = Arc::new(ha);
+        db::rooms::sync_rooms_from_ha("old-room", "Old room", &config.db).await?;
+        db::devices::sync_device("light.stale", "old-room", "Old light", "light", &config.db)
+            .await?;
+        let previous = Utc::now() - ChronoDuration::days(1);
+        config.runtime_status.write().await.last_ha_sync_at = Some(previous);
+        sqlx::query(
+            "CREATE TRIGGER reject_device_archive BEFORE UPDATE OF archived ON devices
+             WHEN OLD.entity_id='light.stale' AND NEW.archived=1
+             BEGIN SELECT RAISE(ABORT, 'fixture rejected archival'); END",
+        )
+        .execute(&config.db)
+        .await?;
+
+        refresh_system_data(&config).await;
+        {
+            let status = config.runtime_status.read().await;
+            assert_eq!(status.last_ha_sync_at, Some(previous));
+            assert!(status
+                .last_ha_sync_error
+                .as_deref()
+                .is_some_and(|error| error.contains("archive missing devices")));
+        }
+        sqlx::query("DROP TRIGGER reject_device_archive")
+            .execute(&config.db)
+            .await?;
+        refresh_system_data(&config).await;
+        let status = config.runtime_status.read().await;
+        assert!(status.last_ha_sync_at.is_some_and(|time| time > previous));
+        assert!(status.last_ha_sync_error.is_none());
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT archived FROM devices WHERE entity_id='light.stale'"
+            )
+            .fetch_one(&config.db)
+            .await?
+        );
+        Ok(())
     }
 }
