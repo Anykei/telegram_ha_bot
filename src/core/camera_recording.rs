@@ -1816,8 +1816,8 @@ pub(crate) async fn recording_file_info(
     config: &AppConfig,
     file_path: &str,
 ) -> Result<(PathBuf, u64)> {
-    let full_path = recording_file_path(config, file_path);
-    let metadata = tokio::fs::metadata(&full_path)
+    let full_path = resolve_recording_path(config, Path::new(file_path)).await?;
+    let metadata = tokio::fs::symlink_metadata(&full_path)
         .await
         .with_context(|| format!("recording file is missing: {}", full_path.display()))?;
     ensure!(
@@ -1835,8 +1835,36 @@ pub(crate) async fn recording_file_info(
     Ok((full_path, size_bytes))
 }
 
+async fn resolve_recording_path(config: &AppConfig, relative: &Path) -> Result<PathBuf> {
+    ensure!(
+        relative
+            .to_str()
+            .is_some_and(db::camera_recording_segments::safe_relative_path),
+        "Unsafe recording path"
+    );
+    let root = tokio::fs::canonicalize(&config.camera_recording_storage_root).await?;
+    let path = root.join(relative);
+    let parent =
+        tokio::fs::canonicalize(path.parent().context("Recording path has no parent")?).await?;
+    ensure!(
+        parent.starts_with(&root),
+        "Recording parent escapes storage root"
+    );
+    Ok(parent.join(path.file_name().context("Recording path has no filename")?))
+}
+
+async fn read_recording_derivative(path: &Path) -> Result<Vec<u8>> {
+    let metadata = tokio::fs::symlink_metadata(path).await?;
+    ensure!(
+        metadata.is_file(),
+        "Recording derivative is not a regular file"
+    );
+    Ok(tokio::fs::read(path).await?)
+}
+
 pub(crate) async fn recording_preview(config: &AppConfig, file_path: &str) -> Result<Vec<u8>> {
-    let preview_path = recording_preview_path(config, file_path);
+    let relative = preview_path_for_video(Path::new(file_path));
+    let preview_path = resolve_recording_path(config, &relative).await?;
     let writer =
         match get_derivative_or_writer(config, file_path, "preview", &preview_path, |bytes| {
             !bytes.is_empty()
@@ -1864,12 +1892,7 @@ pub(crate) async fn recording_preview(config: &AppConfig, file_path: &str) -> Re
 
             sqlx::query("UPDATE recording_files SET size_bytes=? WHERE path=?")
                 .bind(bytes.len() as i64)
-                .bind(
-                    preview_path
-                        .strip_prefix(&config.camera_recording_storage_root)?
-                        .to_string_lossy()
-                        .as_ref(),
-                )
+                .bind(relative.to_string_lossy().as_ref())
                 .execute(&config.db)
                 .await?;
             Ok(bytes)
@@ -1892,7 +1915,7 @@ async fn get_derivative_or_writer(
     is_usable: impl Fn(&[u8]) -> bool,
 ) -> Result<CachedDerivative> {
     let read_cache = async || {
-        tokio::fs::read(cache_path)
+        read_recording_derivative(cache_path)
             .await
             .ok()
             .filter(|bytes| is_usable(bytes))
@@ -1930,13 +1953,24 @@ async fn get_derivative_or_writer(
 }
 
 async fn publish_derivative_file(path: PathBuf, bytes: Vec<u8>) -> Result<()> {
+    use std::io::Write;
+
     crate::core::cameras::run_local_media_job(move || {
         crate::core::cameras::check_native_cancelled()?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let tmp = tmp_preview_path(&path);
-        std::fs::write(&tmp, bytes)?;
+        match std::fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)?
+            .write_all(&bytes)?;
         crate::core::cameras::check_native_cancelled()?;
         std::fs::rename(tmp, path)?;
         Ok(())
@@ -1948,20 +1982,31 @@ pub(crate) async fn cached_recording_preview(
     config: &AppConfig,
     file_path: &str,
 ) -> Result<Option<Vec<u8>>> {
-    let preview_path = recording_preview_path(config, file_path);
-    match tokio::fs::read(&preview_path).await {
+    let relative = preview_path_for_video(Path::new(file_path));
+    let read = async {
+        let preview_path = resolve_recording_path(config, &relative).await?;
+        read_recording_derivative(&preview_path).await
+    };
+    match read.await {
         Ok(bytes) if !bytes.is_empty() => Ok(Some(bytes)),
         Ok(_) => Ok(None),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
         Err(error) => {
-            Err(error).with_context(|| format!("failed to read preview {}", preview_path.display()))
+            Err(error).with_context(|| format!("failed to read preview {}", relative.display()))
         }
     }
 }
 
 pub(crate) async fn recording_thumbnail(config: &AppConfig, file_path: &str) -> Result<Vec<u8>> {
-    let thumbnail_path = recording_thumbnail_path(config, file_path);
-    if let Ok(bytes) = tokio::fs::read(&thumbnail_path).await {
+    let relative = thumbnail_path_for_video(Path::new(file_path));
+    let thumbnail_path = resolve_recording_path(config, &relative).await?;
+    if let Ok(bytes) = read_recording_derivative(&thumbnail_path).await {
         if is_usable_telegram_thumbnail(&bytes) {
             return Ok(bytes);
         }
@@ -1992,12 +2037,7 @@ pub(crate) async fn recording_thumbnail(config: &AppConfig, file_path: &str) -> 
 
             sqlx::query("UPDATE recording_files SET size_bytes=? WHERE path=?")
                 .bind(thumbnail.len() as i64)
-                .bind(
-                    thumbnail_path
-                        .strip_prefix(&config.camera_recording_storage_root)?
-                        .to_string_lossy()
-                        .as_ref(),
-                )
+                .bind(relative.to_string_lossy().as_ref())
                 .execute(&config.db)
                 .await?;
             Ok(thumbnail)
@@ -2171,12 +2211,9 @@ fn prune_recording_derivative_failures(failures: &mut HashMap<String, chrono::Da
     });
 }
 
+#[cfg(test)]
 fn recording_preview_path(config: &AppConfig, file_path: &str) -> PathBuf {
     preview_path_for_video(&recording_file_path(config, file_path))
-}
-
-fn recording_thumbnail_path(config: &AppConfig, file_path: &str) -> PathBuf {
-    thumbnail_path_for_video(&recording_file_path(config, file_path))
 }
 
 fn preview_path_for_video(video_path: &Path) -> PathBuf {

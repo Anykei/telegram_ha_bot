@@ -221,6 +221,66 @@ async fn archive_video_stays_on_disk_until_telegram_request_finishes() -> Result
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn archive_delivery_accepts_regular_parts_and_rejects_redirected_files() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let storage = crate::core::cameras::TemporaryMedia::new()?;
+    let sandbox = storage.path().parent().unwrap().to_path_buf();
+    let root = sandbox.join("archive");
+    let other = sandbox.join("fixture");
+    std::fs::create_dir(&root)?;
+    std::fs::create_dir(&other)?;
+    std::fs::write(other.join("piece.mp4"), b"unregistered fixture")?;
+    std::fs::write(
+        other.join("piece.preview.jpg"),
+        crate::bot::utils::UI_PLACEHOLDER_BYTES,
+    )?;
+    symlink(other.join("piece.mp4"), root.join("1.mp4"))?;
+    symlink(&other, root.join("redirected"))?;
+    symlink(other.join("piece.preview.jpg"), root.join("1.preview.jpg"))?;
+
+    let mut config = camera_config(0).await?;
+    Arc::get_mut(&mut config)
+        .unwrap()
+        .camera_recording_storage_root = root.to_string_lossy().into_owned();
+    let session = archive_fixture(&config, &root, 2, 1).await?;
+    assert!(
+        crate::core::camera_recording::recording_file_info(&config, "redirected/piece.mp4")
+            .await
+            .is_err()
+    );
+    assert!(
+        crate::core::camera_recording::cached_recording_preview(&config, "1.mp4")
+            .await
+            .is_err()
+    );
+    let segments = db::camera_recording_segments::list_ready_segments(session, &config.db).await?;
+    let access = CameraDeliveryAccess::new(ChatId(42), 42, 1, &config).await?;
+    let (bot, server) = crate::bot::router::control_tests::mock_telegram_edits(vec![
+        (200, message(701)),
+        (200, message(702)),
+        (200, message(703)),
+    ])
+    .await?;
+    assert_eq!(
+        send_recording_segment(&bot, ChatId(42), session, segments[1].id, &access).await?,
+        VideoOutcome::reported_failure(),
+    );
+    let outcome = send_recording_all(&bot, ChatId(42), session, &access).await?;
+    assert_eq!((outcome.sent, outcome.failed), (1, 1));
+    let requests = tokio::time::timeout(StdDuration::from_secs(5), server).await???;
+    let methods: Vec<_> = requests
+        .iter()
+        .map(|request| request["method"].as_str().unwrap())
+        .collect();
+    assert!(methods[0].contains("SendMessage"));
+    assert!(methods[1].contains("SendVideo"));
+    assert!(methods[2].contains("SendMessage"));
+    Ok(())
+}
+
 #[tokio::test]
 async fn batch_upload_holds_all_parts_through_expiry_and_rechecks_access() -> Result<()> {
     for revoke in [false, true] {
