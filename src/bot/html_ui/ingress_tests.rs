@@ -4,7 +4,7 @@ use crate::models::{AppConfig, UiMessageMode};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
-use teloxide::{dispatching::dialogue::InMemStorage, prelude::*};
+use teloxide::{dispatching::dialogue::InMemStorage, prelude::*, update_listeners::UpdateListener};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Mutex, Notify};
@@ -254,15 +254,15 @@ async fn check_pre_dispatch_widget_deadline(blocked_by: BlockedBy) -> Result<()>
             .worker_queue_size(1)
             .dependencies(dptree::deps![config.clone(), InMemStorage::<State>::new()])
             .build();
-    let shutdown = dispatcher.shutdown_token();
-    let ingress = config.html_ui.ingress.clone();
-    let bot = api.bot.clone();
-    let task = tokio::spawn(async move {
+    let mut listener = transport::listener(api.bot.clone(), config.html_ui.ingress.clone(), || {
+        panic!("Widget polling unexpectedly disabled")
+    });
+    let stop = listener.stop_token();
+    let mut dispatcher_task = tokio::task::JoinSet::new();
+    dispatcher_task.spawn(async move {
         dispatcher
             .try_dispatch_with_listener(
-                transport::listener(bot, ingress, || {
-                    panic!("Widget polling unexpectedly disabled")
-                }),
+                listener,
                 teloxide::error_handlers::LoggingErrorHandler::new(),
             )
             .await
@@ -283,18 +283,25 @@ async fn check_pre_dispatch_widget_deadline(blocked_by: BlockedBy) -> Result<()>
             widget(5, BLOCKED_USER, "busy"),
             classic(6, "drained"),
         ],
-        BlockedBy::Admission => vec![widget(1, BLOCKED_USER, "busy"), classic(2, "drained")],
+        BlockedBy::Admission => vec![widget(1, BLOCKED_USER, "busy")],
     };
     api.batches.send(batch)?;
     if matches!(blocked_by, BlockedBy::SameChat) {
-        timeout(LIMIT, api.preceding.notified()).await?;
+        timeout(LIMIT, api.preceding.notified())
+            .await
+            .context("Previous Classic callback did not reach the Telegram barrier")?;
     } else {
         timeout(LIMIT, async {
-            while config.admission_lifecycle.try_lock().is_ok() {
+            // Only the blocked widget has been delivered. Its admission sets
+            // the dialogue generation before the SQLite write can block.
+            while !config.dialogue_generations.contains_key(&BLOCKED_USER)
+                || config.admission_lifecycle.try_lock().is_ok()
+            {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
-        .await?;
+        .await
+        .context("Widget did not reach admission while the SQLite writer was held")?;
     }
     let mut calls = Vec::new();
     api.calls_until(&mut calls, |call| call.widget_data("busy").is_some())
@@ -312,16 +319,24 @@ async fn check_pre_dispatch_widget_deadline(blocked_by: BlockedBy) -> Result<()>
         api.release.notify_one();
     }
     if let Some(writer) = writer {
-        writer.rollback().await?;
+        assert!(
+            config.admission_lifecycle.try_lock().is_err(),
+            "Admission finished before the blocked widget received its busy reply"
+        );
+        writer
+            .rollback()
+            .await
+            .context("Release the SQLite writer")?;
+        api.batches.send(vec![
+            classic(2, "drained"),
+            widget(3, HEALTHY_USER, "healthy"),
+        ])?;
     }
 
     api.calls_until(&mut calls, |call| {
         call.body["callback_query_id"] == "drained"
     })
     .await?;
-    if matches!(blocked_by, BlockedBy::Admission) {
-        api.batches.send(vec![widget(3, HEALTHY_USER, "healthy")])?;
-    }
     api.calls_until(&mut calls, |call| call.widget_data("healthy").is_some())
         .await?;
     assert_eq!(
@@ -333,10 +348,16 @@ async fn check_pre_dispatch_widget_deadline(blocked_by: BlockedBy) -> Result<()>
     })
     .await?;
 
-    if let Ok(done) = shutdown.shutdown() {
-        timeout(LIMIT, done).await?;
-    }
-    timeout(LIMIT, task).await???;
+    // The listener's stop flag is durable, and joining the dispatcher waits
+    // for its chat workers. Teloxide's shutdown acknowledgement can be missed.
+    stop.stop();
+    let result = timeout(LIMIT, dispatcher_task.join_next())
+        .await
+        .context("Dispatcher did not drain after stopping its listener")?
+        .context("Dispatcher task was not spawned")?;
+    result
+        .context("Dispatcher task failed")?
+        .context("Mock Telegram dispatcher failed")?;
     calls.extend(std::iter::from_fn(|| api.calls.try_recv().ok()));
     assert_eq!(
         calls
