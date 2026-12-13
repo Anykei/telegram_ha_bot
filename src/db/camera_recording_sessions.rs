@@ -3,6 +3,8 @@ use anyhow::Result;
 use chrono::{DateTime, Duration, Local, NaiveTime, Utc};
 use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 
+const RESTARTED_RECORDING_ERROR: &str = "service restarted before recording completed";
+
 #[cfg(test)]
 mod regression_tests {
     use super::*;
@@ -1160,7 +1162,7 @@ pub(crate) async fn finish_manual_session(
         UPDATE camera_recording_sessions AS r
         SET status='ready', completed_at=COALESCE(completed_at, ?)
         WHERE r.id=? AND r.rule_id IS NULL AND r.deleted_at IS NULL
-          AND r.status IN ('recording', 'ready')
+          AND r.status IN ('recording', 'recovering', 'ready')
           AND NOT EXISTS(SELECT 1 FROM recording_writers w
                          WHERE w.session_id=r.id AND w.kind='manual_import')
           AND EXISTS(
@@ -1225,26 +1227,65 @@ pub async fn fail_abandoned_session(
     .execute(&mut *tx)
     .await?;
     if updated.rows_affected() != 0 {
-        sqlx::query(
-            "UPDATE camera_recording_segments SET status='failed', completed_at=COALESCE(completed_at,?), error=? \
-             WHERE session_id=? AND deleted_at IS NULL AND status IN ('queued','recording')",
-        )
-        .bind(completed_at)
-        .bind(&error)
-        .bind(session_id)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE recording_files SET delete_pending=1 WHERE session_id=? \
-             AND segment_id IN (SELECT id FROM camera_recording_segments WHERE session_id=? AND status='failed')",
-        )
-        .bind(session_id)
-        .bind(session_id)
-        .execute(&mut *tx)
-        .await?;
+        fail_unfinished_parts(&mut tx, session_id, completed_at, &error).await?;
     }
     tx.commit().await?;
     Ok(true)
+}
+
+async fn fail_unfinished_parts(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    session_id: i64,
+    completed_at: DateTime<Utc>,
+    error: &str,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE camera_recording_segments SET status='failed', completed_at=COALESCE(completed_at,?), error=? \
+         WHERE session_id=? AND deleted_at IS NULL AND status IN ('queued','recording')",
+    )
+    .bind(completed_at)
+    .bind(error)
+    .bind(session_id)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE recording_files SET delete_pending=1 WHERE session_id=? \
+         AND segment_id IN (SELECT id FROM camera_recording_segments WHERE session_id=? AND status='failed')",
+    )
+    .bind(session_id)
+    .bind(session_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn interrupted_session_ids(after: i64, pool: &SqlitePool) -> Result<Vec<i64>> {
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM camera_recording_sessions WHERE id>? AND deleted_at IS NULL \
+         AND status='recovering' ORDER BY id LIMIT 16",
+    )
+    .bind(after)
+    .fetch_all(pool)
+    .await?)
+}
+
+pub(crate) async fn finish_interrupted_session(session_id: i64, pool: &SqlitePool) -> Result<()> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let now = Utc::now();
+    let settled = sqlx::query(
+        "UPDATE camera_recording_sessions SET status='failed', completed_at=COALESCE(completed_at,?), error=? \
+         WHERE id=? AND deleted_at IS NULL AND status='recovering'",
+    )
+    .bind(now)
+    .bind(RESTARTED_RECORDING_ERROR)
+    .bind(session_id)
+    .execute(&mut *tx)
+    .await?;
+    if settled.rows_affected() != 0 {
+        fail_unfinished_parts(&mut tx, session_id, now, RESTARTED_RECORDING_ERROR).await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 pub async fn mark_notification_sent(session_id: i64, pool: &SqlitePool) -> Result<()> {
@@ -1302,8 +1343,7 @@ pub async fn soft_delete_session(session_id: i64, pool: &SqlitePool) -> Result<(
     Ok(())
 }
 
-/// Automatic cleanup must recheck the pin after acquiring the write lock.
-/// False means this candidate was pinned since it was selected.
+/// Automatic cleanup must recheck the pin and recovery state under the write lock.
 pub async fn soft_delete_session_if_unpinned(session_id: i64, pool: &SqlitePool) -> Result<bool> {
     soft_delete_session_inner(session_id, true, pool).await
 }
@@ -1325,7 +1365,7 @@ async fn soft_delete_session_inner(
             .is_some_and(|s| s == "queued" || s == "recording"),
         "Сначала остановите запись и дождитесь завершения"
     );
-    let marked = sqlx::query("UPDATE camera_recording_sessions SET status='deleted',deleted_at=COALESCE(deleted_at,?) WHERE id=? AND (?=0 OR pinned_at IS NULL)")
+    let marked = sqlx::query("UPDATE camera_recording_sessions SET status='deleted',deleted_at=COALESCE(deleted_at,?) WHERE id=? AND (?=0 OR (pinned_at IS NULL AND status<>'recovering'))")
         .bind(Utc::now()).bind(session_id).bind(only_unpinned).execute(&mut *tx).await?.rows_affected();
     if marked == 0 {
         tx.commit().await?;
@@ -1358,37 +1398,56 @@ pub async fn expired_session_ids(pool: &SqlitePool) -> Result<Vec<i64>> {
     .await?)
 }
 
-pub async fn recover_stale_sessions(pool: &SqlitePool) -> Result<u64> {
+/// Called once before any recording worker starts. Protect interrupted
+/// sessions from the stale sweep, scheduling, and automatic deletion.
+pub(crate) async fn begin_startup_recovery(pool: &SqlitePool) -> Result<()> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::raw_sql(
+        "DELETE FROM recording_writers;
+         DELETE FROM recording_readers;
+         DELETE FROM recording_session_readers;
+         UPDATE camera_recording_sessions SET status='recovering'
+         WHERE deleted_at IS NULL AND status='recording';",
+    )
+    .execute(&mut *tx)
+    .await?;
     let now = Utc::now();
-    let result = sqlx::query(
+    sqlx::query(
         r#"
         UPDATE camera_recording_sessions
         SET status = 'failed',
             completed_at = COALESCE(completed_at, ?),
-            error = 'service restarted before recording completed'
+            error = ?
         WHERE deleted_at IS NULL
-          AND status IN ('queued', 'recording')
+          AND status = 'queued'
         "#,
     )
     .bind(now)
-    .execute(pool)
+    .bind(RESTARTED_RECORDING_ERROR)
+    .execute(&mut *tx)
     .await?;
 
     sqlx::query(
         r#"
-        UPDATE camera_recording_segments
+        UPDATE camera_recording_segments AS s
         SET status = 'failed',
             completed_at = COALESCE(completed_at, ?),
-            error = 'service restarted before recording completed'
-        WHERE deleted_at IS NULL
-          AND status IN ('queued', 'recording')
+            error = ?
+        WHERE s.deleted_at IS NULL AND s.status IN ('queued', 'recording')
+          AND NOT EXISTS(SELECT 1 FROM camera_recording_sessions r
+                         WHERE r.id=s.session_id AND r.deleted_at IS NULL AND r.status='recovering')
         "#,
     )
     .bind(now)
-    .execute(pool)
+    .bind(RESTARTED_RECORDING_ERROR)
+    .execute(&mut *tx)
     .await?;
 
-    Ok(result.rows_affected())
+    sqlx::query("UPDATE recording_files SET delete_pending=1 WHERE segment_id IN (SELECT id FROM camera_recording_segments WHERE status IN ('failed','deleted'))")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 fn add_rule_id(existing: Option<&str>, rule_id: i64) -> String {

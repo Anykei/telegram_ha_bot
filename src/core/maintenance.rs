@@ -247,6 +247,14 @@ pub(crate) async fn cleanup_expired_sessions(config: &Arc<AppConfig>) {
 
 pub(crate) async fn cleanup_camera_recordings(config: &Arc<AppConfig>) {
     config.camera_recording_recovery.retry_pending(config).await;
+    if let Err(error) = config
+        .camera_recording_recovery
+        .retry_startup_recovery(config)
+        .await
+    {
+        error!("Maintenance: interrupted recording recovery unavailable: {error:#}");
+        return;
+    }
     // Retry existing deletions first. Storage errors never hide additional archives.
     match crate::core::camera_recording::retry_pending_recording_deletes(config).await {
         Ok(true) => {}

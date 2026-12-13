@@ -2086,7 +2086,7 @@ pub(crate) fn open_camera_input(stream_url: &str) -> Result<format::context::Inp
 }
 
 pub(crate) async fn inspect_archived_mp4(path: PathBuf, check_box_sizes: bool) -> Result<bool> {
-    run_recording_io_job(move || {
+    run_local_media_job_until(Instant::now() + Duration::from_secs(8), move || {
         if check_box_sizes && !archived_mp4_boxes_fit(&path)? {
             return Ok(false);
         }

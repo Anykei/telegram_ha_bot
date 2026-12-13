@@ -100,6 +100,7 @@ pub(crate) struct InterruptedRecordingSegment {
 }
 
 pub(crate) async fn interrupted_recording_segments(
+    session_id: i64,
     after_segment: i64,
     pool: &SqlitePool,
 ) -> Result<Vec<InterruptedRecordingSegment>> {
@@ -117,7 +118,7 @@ pub(crate) async fn interrupted_recording_segments(
                 HAVING COUNT(*)=1) AS registered_path
         FROM camera_recording_sessions r
         JOIN camera_recording_segments s ON s.session_id=r.id AND s.camera_id=r.camera_id
-        WHERE s.id>? AND s.deleted_at IS NULL AND r.deleted_at IS NULL AND r.status='recording'
+        WHERE r.id=? AND s.id>? AND s.deleted_at IS NULL AND r.deleted_at IS NULL AND r.status='recovering'
           AND (
               (r.rule_id IS NULL AND r.event_group_id GLOB 'manual:*'
                AND s.segment_index=1 AND s.status IN ('recording','ready')) OR
@@ -127,36 +128,45 @@ pub(crate) async fn interrupted_recording_segments(
         ORDER BY s.id LIMIT 64
         "#,
     )
+    .bind(session_id)
     .bind(after_segment)
     .fetch_all(pool)
     .await?)
 }
 
-/// A ready segment from an unfinished manual import still needs its file.
-/// Startup recovery can discard it before marking the abandoned parent failed.
-pub(crate) async fn discard_interrupted_manual_segment(
+pub(crate) async fn discard_interrupted_segment(
     session_id: i64,
     segment_id: i64,
     pool: &SqlitePool,
 ) -> Result<()> {
-    sqlx::query(
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let discarded = sqlx::query(
         r#"
         UPDATE camera_recording_segments AS s
         SET status='failed', completed_at=COALESCE(completed_at, ?),
-            error='Incomplete or invalid manual recording file at startup'
+            error='Incomplete or invalid recording file at startup'
         WHERE s.id=? AND s.session_id=? AND s.deleted_at IS NULL
-          AND s.status IN ('recording','ready') AND EXISTS(
+          AND EXISTS(
               SELECT 1 FROM camera_recording_sessions r
               WHERE r.id=s.session_id AND r.camera_id=s.camera_id AND r.deleted_at IS NULL
-                AND r.status='recording' AND r.rule_id IS NULL AND r.event_group_id GLOB 'manual:*'
+                AND r.status='recovering'
+                AND (s.status='recording' OR (r.rule_id IS NULL AND s.status='ready'))
           )
         "#,
     )
     .bind(Utc::now())
     .bind(segment_id)
     .bind(session_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    if discarded.rows_affected() != 0 {
+        sqlx::query("UPDATE recording_files SET delete_pending=1 WHERE session_id=? AND segment_id=? AND delete_pending=0")
+            .bind(session_id)
+            .bind(segment_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -180,9 +190,46 @@ pub async fn mark_ready(
     completed_at: DateTime<Utc>,
     pool: &SqlitePool,
 ) -> Result<()> {
+    mark_ready_in_state(
+        segment_id,
+        file_path,
+        size_bytes,
+        completed_at,
+        "recording",
+        pool,
+    )
+    .await
+}
+
+pub(crate) async fn restore_ready_segment(
+    segment_id: i64,
+    file_path: &str,
+    size_bytes: i64,
+    completed_at: DateTime<Utc>,
+    pool: &SqlitePool,
+) -> Result<()> {
+    mark_ready_in_state(
+        segment_id,
+        file_path,
+        size_bytes,
+        completed_at,
+        "recovering",
+        pool,
+    )
+    .await
+}
+
+async fn mark_ready_in_state(
+    segment_id: i64,
+    file_path: &str,
+    size_bytes: i64,
+    completed_at: DateTime<Utc>,
+    session_status: &str,
+    pool: &SqlitePool,
+) -> Result<()> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let updated = sqlx::query("UPDATE camera_recording_segments SET status='ready',file_path=?,size_bytes=?,completed_at=?,error=NULL WHERE id=? AND deleted_at IS NULL AND status='recording' AND EXISTS(SELECT 1 FROM camera_recording_sessions r WHERE r.id=camera_recording_segments.session_id AND r.deleted_at IS NULL AND r.status='recording') AND EXISTS(SELECT 1 FROM recording_files f WHERE f.path=? AND f.segment_id=camera_recording_segments.id AND f.session_id=camera_recording_segments.session_id AND f.delete_pending=0)")
-        .bind(file_path).bind(size_bytes).bind(completed_at).bind(segment_id).bind(file_path).execute(&mut *tx).await?.rows_affected();
+    let updated = sqlx::query("UPDATE camera_recording_segments SET status='ready',file_path=?,size_bytes=?,completed_at=?,error=NULL WHERE id=? AND deleted_at IS NULL AND status='recording' AND EXISTS(SELECT 1 FROM camera_recording_sessions r WHERE r.id=camera_recording_segments.session_id AND r.deleted_at IS NULL AND r.status=?) AND EXISTS(SELECT 1 FROM recording_files f WHERE f.path=? AND f.segment_id=camera_recording_segments.id AND f.session_id=camera_recording_segments.session_id AND f.delete_pending=0)")
+        .bind(file_path).bind(size_bytes).bind(completed_at).bind(segment_id).bind(session_status).bind(file_path).execute(&mut *tx).await?.rows_affected();
     let already_published = if updated == 1 {
         sqlx::query("UPDATE recording_files SET size_bytes=? WHERE path=? AND segment_id=?")
             .bind(size_bytes)
@@ -205,7 +252,7 @@ pub async fn mark_ready(
             .bind(size_bytes)
             .fetch_one(&mut *tx)
             .await?;
-        if !already_published {
+        if !already_published && session_status == "recording" {
             // A retry or stale publication must never put a ready segment (or
             // any of its owned derivatives) on the deletion queue.
             sqlx::query(
@@ -441,7 +488,7 @@ async fn register_paths_inner(
     pool: &SqlitePool,
 ) -> Result<()> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let owner: Option<i64> = sqlx::query_scalar("SELECT s.session_id FROM camera_recording_segments s JOIN camera_recording_sessions r ON r.id=s.session_id WHERE s.id=? AND s.deleted_at IS NULL AND r.deleted_at IS NULL AND s.status IN ('recording','ready','failed') AND r.status IN ('queued','recording','ready','failed')")
+    let owner: Option<i64> = sqlx::query_scalar("SELECT s.session_id FROM camera_recording_segments s JOIN camera_recording_sessions r ON r.id=s.session_id WHERE s.id=? AND s.deleted_at IS NULL AND r.deleted_at IS NULL AND s.status IN ('recording','ready','failed') AND r.status IN ('queued','recording','recovering','ready','failed')")
         .bind(segment_id).fetch_optional(&mut *tx).await?;
     let session_id =
         owner.ok_or_else(|| anyhow::anyhow!("Recording owner no longer permits writing"))?;
@@ -520,7 +567,7 @@ pub async fn begin_derivative_writer(
 ) -> Result<i64> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let owner: Option<(i64, i64)> = sqlx::query_as(
-        "SELECT s.id,s.session_id FROM camera_recording_segments s JOIN camera_recording_sessions r ON r.id=s.session_id JOIN recording_files f ON f.path=s.file_path AND f.segment_id=s.id AND f.session_id=s.session_id WHERE s.file_path=? AND s.status='ready' AND s.deleted_at IS NULL AND r.deleted_at IS NULL AND r.status IN ('recording','ready','failed') AND f.delete_pending=0",
+        "SELECT s.id,s.session_id FROM camera_recording_segments s JOIN camera_recording_sessions r ON r.id=s.session_id JOIN recording_files f ON f.path=s.file_path AND f.segment_id=s.id AND f.session_id=s.session_id WHERE s.file_path=? AND s.status='ready' AND s.deleted_at IS NULL AND r.deleted_at IS NULL AND r.status IN ('recording','recovering','ready','failed') AND f.delete_pending=0",
     ).bind(source_path).fetch_optional(&mut *tx).await?;
     let (segment_id, session_id) = owner
         .ok_or_else(|| anyhow::anyhow!("Recording derivative source changed or was removed"))?;
