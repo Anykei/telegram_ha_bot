@@ -200,6 +200,73 @@ async fn classic_group_dispatch_skips_a_removed_member_and_keeps_the_approved_se
 }
 
 #[tokio::test]
+async fn classic_group_receipt_preserves_previous_sends_when_local_validation_fails(
+) -> anyhow::Result<()> {
+    use crate::db::action_groups;
+    use crate::models::UiMessageMode;
+    use std::time::Duration;
+    use teloxide::dispatching::dialogue::InMemStorage;
+
+    db::user::with_test_admission_capacity(8, async {
+        let (config, ha, group) = group_fixture().await?;
+        let third = add_group_test_light(&config, &ha, "light.third").await?;
+        action_groups::toggle_action_group_item(group, third, &config.db).await?;
+        let approved = action_groups::list_action_group_items(group, &config.db).await?;
+        let user = 42;
+        let view = open(&config, ControlPayload::ActionGroupDetail { group }).await?;
+        let button = generated_group_buttons(&view).remove(0);
+        let Payload::Control(ControlPayload::ConfirmAction { id }) = button else {
+            panic!("expected a persisted group action");
+        };
+        crate::core::update_user_state_with_mode(
+            &config, user, 7, &view.payload.to_string(), UiMessageMode::Photo,
+        ).await;
+        ha.pause_next_write.store(true, Ordering::SeqCst);
+        let storage = InMemStorage::new();
+        let (bot, receipt) = mock_telegram_edits(group_callback_replies(user)).await?;
+        dispatch_group_callback(&config, &bot, &storage, user, 201, button.clone()).await?;
+        barrier(&ha.write_started).await?;
+        assert_eq!(ha.calls.lock().unwrap()[0].1, approved[0].entity_id);
+
+        // SQLx cannot decode this one override as the declared integer,
+        // including when loading the result's display labels.
+        sqlx::query("INSERT INTO user_device_access(user_id,entity_id,can_view,can_control) VALUES(42,?,1,'fault')")
+            .bind(&approved[1].entity_id).execute(&config.db).await?;
+        assert!(db::access::can_control_device(user, false, approved[1].device_id, &config.db).await.is_err());
+        ha.release_write.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), db::user::wait_admission_tasks()).await?;
+
+        let stored = db::ui_confirmations::get(id, user, &config.db).await?.unwrap();
+        let stored_json = stored.result_json.expect("the receipt must outlive the metadata error");
+        let result: ActionResult = serde_json::from_str(&stored_json)?;
+        assert_eq!(result.outcome, Outcome::Partial);
+        assert_eq!(result.targets.iter().map(|target| (target.id, target.outcome)).collect::<Vec<_>>(), vec![
+            (approved[0].device_id, Outcome::Sent),
+            (approved[1].device_id, Outcome::Failed),
+            (approved[2].device_id, Outcome::Sent),
+        ]);
+        assert_eq!(stored.result_text.as_deref(), Some(result.summary(config.default_language).as_str()));
+        let requests = tokio::time::timeout(Duration::from_secs(5), receipt).await???;
+        let summary = requests[1].to_string();
+        assert!(summary.contains("Команды отправлены 2 из 3"), "{summary}");
+        assert!(!summary.contains(&approved[1].display_name));
+
+        sqlx::query("DELETE FROM user_device_access WHERE user_id=42 AND entity_id=?")
+            .bind(&approved[1].entity_id).execute(&config.db).await?;
+        let (bot, replay) = mock_telegram_edits(group_callback_replies(user)).await?;
+        dispatch_group_callback(&config, &bot, &storage, user, 202, button).await?;
+        let requests = tokio::time::timeout(Duration::from_secs(5), replay).await???;
+        assert!(requests[1].to_string().contains("Команды отправлены 2 из 3"));
+        tokio::time::timeout(Duration::from_secs(5), db::user::wait_admission_tasks()).await?;
+        let stored = db::ui_confirmations::get(id, user, &config.db).await?.unwrap();
+        assert_eq!(stored.result_json.as_deref(), Some(stored_json.as_str()));
+        assert_eq!(ha.calls.lock().unwrap().iter().map(|call| call.1.clone()).collect::<Vec<_>>(),
+            [approved[0].entity_id.clone(), approved[2].entity_id.clone()]);
+        anyhow::Ok(())
+    }).await
+}
+
+#[tokio::test]
 async fn group_review_stays_bound_to_the_device_it_showed() -> anyhow::Result<()> {
     let (config, ha, group) = group_fixture().await?;
     let group_route = ControlPayload::ActionGroupDetail { group };

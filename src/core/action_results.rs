@@ -168,14 +168,6 @@ impl ActionResult {
     }
 }
 
-pub async fn target_label(
-    target: &TargetResult,
-    user: u64,
-    config: &AppConfig,
-) -> Result<Option<String>> {
-    target_label_tracked(target, user, config, |_| {}).await
-}
-
 pub async fn target_label_tracked(
     target: &TargetResult,
     user: u64,
