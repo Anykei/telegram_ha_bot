@@ -2022,6 +2022,23 @@ async fn climate_respects_reported_step_and_handles_range_and_missing_targets() 
         .collect();
     assert_eq!(directions, vec![1]);
     assert!(view.text.contains("Target temperature: 16°"));
+    ha.states.lock().unwrap()[0].attributes.temperature = Some(30.0);
+    let upper = open(
+        &config,
+        ControlPayload::DeviceControl { room: 1, device: 1 },
+    )
+    .await?;
+    let adjustments: Vec<_> = callbacks(&upper)
+        .into_iter()
+        .filter_map(|payload| match payload {
+            Payload::Control(ControlPayload::QuickAction {
+                cmd: DeviceCmd::AdjustTemp(step),
+                ..
+            }) => Some(step),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(adjustments, vec![-1]);
     {
         let mut states = ha.states.lock().unwrap();
         states[0].state = "heat_cool".into();

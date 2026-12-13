@@ -100,11 +100,6 @@ fn render_view(
     let mut html_button_labels = std::collections::HashMap::new();
     let mut html_summary = String::new();
     if can_control {
-        let step = entity
-            .attributes
-            .target_temp_step
-            .filter(|step| step.is_finite() && *step > 0.0)
-            .unwrap_or(0.5);
         let mut controls = Vec::new();
         if let Some(current_target) = entity.attributes.temperature {
             for (icon, direction) in [("➖", -1), ("➕", 1)] {
