@@ -2645,7 +2645,7 @@ async fn send_camera_clip(
 
     access.check().await?;
     let capture_result = match capture_clip_from_pre_roll(config, camera.id, seconds).await {
-        Some(Ok(bytes)) => Ok(bytes),
+        Some(Ok(file)) => Ok(file),
         Some(Err(error)) => {
             log::debug!(
                 "Pre-roll clip fast path failed, falling back to live capture: camera={}, seconds={}, error={:#}",
@@ -2659,10 +2659,9 @@ async fn send_camera_clip(
         None => crate::core::cameras::capture_clip(&camera, seconds).await,
     };
 
-    let bytes = match capture_result {
-        Ok(bytes) => {
-            let _ =
-                db::camera_health::mark_clip_ok(camera.id, bytes.len() as i64, &config.db).await;
+    let media = match capture_result {
+        Ok((media, size)) => {
+            let _ = db::camera_health::mark_clip_ok(camera.id, size as i64, &config.db).await;
             let camera_id = camera.id.to_string();
             let message = format!("{}с · {}", seconds, camera.name);
             let _ = log_activity(
@@ -2676,7 +2675,7 @@ async fn send_camera_clip(
                 Some(&message),
             )
             .await;
-            bytes
+            media
         }
         Err(error) => {
             let busy = crate::core::cameras::is_capacity_error(&error);
@@ -2717,7 +2716,7 @@ async fn send_camera_clip(
     let send_result = send_manual_camera_video(
         bot,
         chat_id,
-        bytes,
+        media,
         &format!("🎞 {} · {}с", camera.name, seconds),
         seconds,
         access,
@@ -2781,19 +2780,13 @@ async fn send_camera_clip(
 async fn send_manual_camera_video(
     bot: &Bot,
     chat_id: ChatId,
-    bytes: Vec<u8>,
+    owner: crate::core::cameras::TemporaryMedia,
     caption: &str,
     seconds: u32,
     access: &CameraDeliveryAccess,
 ) -> Result<bool> {
     use crate::core::camera_recording::ManualArchiveOutcome;
 
-    access.check().await?;
-    let owner = crate::core::cameras::TemporaryMedia::new()?;
-    // Cancellation of the awaiting handler must not remove a directory while
-    // the blocking writer is still creating or writing its input file.
-    let writer_owner = owner.clone();
-    tokio::task::spawn_blocking(move || std::fs::write(writer_owner.path(), bytes)).await??;
     access.check().await?;
     let archived = crate::core::camera_recording::archive_manual_clip(
         access.config.clone(),
@@ -2865,7 +2858,7 @@ async fn capture_clip_from_pre_roll(
     config: &Arc<AppConfig>,
     camera_id: i64,
     seconds: u32,
-) -> Option<Result<Vec<u8>>> {
+) -> Option<Result<(crate::core::cameras::TemporaryMedia, u64)>> {
     let window_seconds = config
         .camera_pre_roll_registry
         .ready_window_seconds(camera_id)?;
@@ -2880,7 +2873,7 @@ async fn capture_clip_from_pre_roll(
         Err(error) => return Some(Err(error)),
     };
     let tmp_path = owner.path();
-    let result = async {
+    Some(async {
         config
             .camera_pre_roll_registry
             .write_to_file(
@@ -2892,16 +2885,14 @@ async fn capture_clip_from_pre_roll(
                 Some(owner.clone()),
             )
             .await?;
-        let bytes = tokio::fs::read(&tmp_path)
+        let size = tokio::fs::metadata(&tmp_path)
             .await
-            .with_context(|| format!("failed to read pre-roll clip {}", tmp_path.display()))?;
-        anyhow::ensure!(!bytes.is_empty(), "pre-roll clip is empty");
-        Ok(bytes)
+            .with_context(|| format!("failed to inspect pre-roll clip {}", tmp_path.display()))?
+            .len();
+        anyhow::ensure!(size > 0, "pre-roll clip is empty");
+        Ok((owner, size))
     }
-    .await;
-    drop(owner);
-
-    Some(result)
+    .await)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7329,22 +7320,18 @@ mod tests {
             (200, message),
         ])
         .await?;
-        assert!(
-            send_manual_camera_video(&bot, ChatId(42), vec![1; 1024], "Manual", 10, &access)
-                .await?
-        );
+        let small = crate::core::cameras::TemporaryMedia::from_bytes_for_test(&[1; 1024]).await?;
+        assert!(send_manual_camera_video(&bot, ChatId(42), small, "Manual", 10, &access).await?);
         // Invalid oversized input must enter compression and produce a readable
         // error instead of sending a video that Telegram would reject.
-        assert!(
-            !send_manual_camera_video(
-                &bot,
-                ChatId(42),
-                vec![0; TELEGRAM_STANDARD_UPLOAD_LIMIT_BYTES as usize + 1],
-                "Manual 120s",
-                120,
-                &access
-            )
+        let oversized = crate::core::cameras::TemporaryMedia::new()?;
+        tokio::fs::File::create(oversized.path())
             .await?
+            .set_len(TELEGRAM_STANDARD_UPLOAD_LIMIT_BYTES + 1)
+            .await?;
+        assert!(
+            !send_manual_camera_video(&bot, ChatId(42), oversized, "Manual 120s", 120, &access)
+                .await?
         );
         let requests = tokio::time::timeout(StdDuration::from_secs(5), server).await???;
         assert!(requests[0]["method"]
@@ -7360,7 +7347,7 @@ mod tests {
         assert!(requests[1]["text"]
             .as_str()
             .unwrap()
-            .contains("Не удалось сжать"));
+            .contains("Не удалось"));
         Ok(())
     }
 

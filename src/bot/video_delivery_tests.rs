@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::cameras::TemporaryMedia;
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -49,8 +50,10 @@ async fn delivered_videos_each_expire_using_the_existing_message_timeout() -> Re
         (400, json!({"ok":false,"error_code":400,"description":"Bad Request: message to delete not found"})),
     ]).await?;
     let delivered_after = tokio::time::Instant::now();
-    assert!(send_manual_camera_video(&bot, ChatId(42), vec![1; 1024], "One", 10, &access).await?);
-    assert!(send_manual_camera_video(&bot, ChatId(42), vec![2; 1024], "Two", 10, &access).await?);
+    let first = TemporaryMedia::from_bytes_for_test(&[1; 1024]).await?;
+    let second = TemporaryMedia::from_bytes_for_test(&[2; 1024]).await?;
+    assert!(send_manual_camera_video(&bot, ChatId(42), first, "One", 10, &access).await?);
+    assert!(send_manual_camera_video(&bot, ChatId(42), second, "Two", 10, &access).await?);
     assert!(!server.is_finished(), "Deletion must not be immediate");
     let requests = tokio::time::timeout(StdDuration::from_secs(5), server).await???;
     assert!(delivered_after.elapsed() >= StdDuration::from_secs(1));
@@ -82,6 +85,30 @@ async fn delivered_videos_each_expire_using_the_existing_message_timeout() -> Re
 }
 
 #[tokio::test]
+async fn cancelled_manual_upload_releases_its_owned_source() -> Result<()> {
+    let config = camera_config(0).await?;
+    let access = CameraDeliveryAccess::new(ChatId(42), 42, 1, &config).await?;
+    let media = TemporaryMedia::from_bytes_for_test(&[3; 1024]).await?;
+    let path = media.path();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let (bot, server) = crate::bot::router::control_tests::mock_telegram_responses(
+        vec![(200, message(701))],
+        Some((started.clone(), Arc::new(tokio::sync::Notify::new()))),
+    )
+    .await?;
+    let upload = tokio::spawn(async move {
+        send_manual_camera_video(&bot, ChatId(42), media, "Manual", 10, &access).await
+    });
+    tokio::time::timeout(StdDuration::from_secs(5), started.notified()).await?;
+    assert!(path.exists());
+    upload.abort();
+    assert!(upload.await.unwrap_err().is_cancelled());
+    assert!(!path.exists());
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn zero_timeout_and_failed_or_unknown_video_upload_do_not_schedule_deletion_or_retry(
 ) -> Result<()> {
     for (timeout, response, expected) in [
@@ -100,8 +127,8 @@ async fn zero_timeout_and_failed_or_unknown_video_upload_do_not_schedule_deletio
             (200, json!({"ok":true,"result":true})),
         ])
         .await?;
-        let result =
-            send_manual_camera_video(&bot, ChatId(42), vec![1; 1024], "Test", 10, &access).await;
+        let media = TemporaryMedia::from_bytes_for_test(&[1; 1024]).await?;
+        let result = send_manual_camera_video(&bot, ChatId(42), media, "Test", 10, &access).await;
         match expected {
             "sent" => assert!(result?),
             "uncertain" => assert!(result.unwrap_err().is::<UploadUncertain>()),
@@ -648,6 +675,7 @@ async fn classic_video_keeps_detailed_error_without_a_second_chat_receipt() -> R
 
 #[tokio::test]
 async fn manual_archive_preserves_original_after_chat_expiry_and_obeys_retention() -> Result<()> {
+    let _pool_test = crate::core::cameras::NATIVE_POOL_TEST_LOCK.lock().await;
     let storage = crate::core::cameras::TemporaryMedia::new()?;
     let root = storage.path().parent().unwrap().to_path_buf();
     let mut config = camera_config(1).await?;
@@ -668,10 +696,15 @@ async fn manual_archive_preserves_original_after_chat_expiry_and_obeys_retention
         (200, json!({"ok":true,"result":true})),
     ])
     .await?;
-    let bytes = vec![42; 1024];
-    assert!(
-        send_manual_camera_video(&bot, ChatId(42), bytes.clone(), "Manual", 15, &access).await?
-    );
+    let media = TemporaryMedia::new()?;
+    let original = media.path();
+    let now = Utc::now();
+    crate::core::camera_pre_roll::prepared_history_for_test(now, 5)?
+        .write_archive_to_file(1, 5, now, now, original.clone())
+        .await?;
+    let bytes = tokio::fs::read(&original).await?;
+    assert!(send_manual_camera_video(&bot, ChatId(42), media, "Manual", 15, &access).await?);
+    assert!(!original.exists());
     let calls = tokio::time::timeout(StdDuration::from_secs(5), server).await???;
     assert!(calls[0]["multipart"]
         .as_str()
@@ -706,7 +739,7 @@ async fn manual_archive_preserves_original_after_chat_expiry_and_obeys_retention
     );
     assert_eq!(
         db::camera_recording_segments::sum_ready_size_bytes(&config.db).await?,
-        1024
+        i64::try_from(bytes.len())?
     );
     db::cameras::set_manual_clip_archive(1, 1, false, &config.db).await?;
     assert!(
@@ -751,10 +784,8 @@ async fn manual_archive_off_and_storage_failure_do_not_prevent_delivery() -> Res
         let (bot, server) =
             crate::bot::router::control_tests::mock_telegram_edits(vec![(200, message(802))])
                 .await?;
-        assert!(
-            send_manual_camera_video(&bot, ChatId(42), vec![1; 1024], "Manual", 10, &access)
-                .await?
-        );
+        let media = TemporaryMedia::from_bytes_for_test(&[1; 1024]).await?;
+        assert!(send_manual_camera_video(&bot, ChatId(42), media, "Manual", 10, &access).await?);
         let calls = tokio::time::timeout(StdDuration::from_secs(5), server).await???;
         assert_eq!(calls.len(), 1);
         assert_eq!(
@@ -826,8 +857,9 @@ async fn manual_archive_survives_upload_failure_and_is_independent_of_automatic_
         json!({"ok":false,"error_code":400,"description":"Bad Request: upload failed"}),
     )])
     .await?;
+    let media = TemporaryMedia::from_bytes_for_test(&[2; 1024]).await?;
     assert!(
-        send_manual_camera_video(&bot, ChatId(42), vec![2; 1024], "Manual", 10, &access)
+        send_manual_camera_video(&bot, ChatId(42), media, "Manual", 10, &access)
             .await
             .is_err()
     );

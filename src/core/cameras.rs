@@ -655,7 +655,7 @@ fn prepare_telegram_preview(
     Ok(jpeg)
 }
 
-pub async fn capture_clip(camera: &Camera, seconds: u32) -> Result<Vec<u8>> {
+pub(crate) async fn capture_clip(camera: &Camera, seconds: u32) -> Result<(TemporaryMedia, u64)> {
     let camera = camera.clone();
     let timeout = Duration::from_secs(seconds as u64 + 45);
 
@@ -717,6 +717,13 @@ const TEMP_MEDIA_MARKER: &[u8] = b"telegram-ha-bot temporary media v2\n";
 impl TemporaryMedia {
     pub(crate) fn new() -> Result<Self> {
         Self::new_in(&std::env::temp_dir().canonicalize()?)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn from_bytes_for_test(bytes: &[u8]) -> Result<Self> {
+        let owner = Self::new()?;
+        tokio::fs::write(owner.path(), bytes).await?;
+        Ok(owner)
     }
 
     fn new_in(root: &Path) -> Result<Self> {
@@ -1309,11 +1316,10 @@ fn encode_rgb_frame_as_jpeg(frame: &util::frame::video::Video) -> Result<Vec<u8>
     Ok(bytes)
 }
 
-fn capture_clip_blocking(camera: &Camera, seconds: u32) -> Result<Vec<u8>> {
+fn capture_clip_blocking(camera: &Camera, seconds: u32) -> Result<(TemporaryMedia, u64)> {
     let owner = TemporaryMedia::new()?;
-    let output_path = owner.path();
-    let result = write_clip_file_blocking(camera, seconds, &output_path).map(|_| ());
-    read_temp_file(output_path, result)
+    let size = write_clip_file_blocking(camera, seconds, &owner.path())?;
+    Ok((owner, size))
 }
 
 fn write_clip_file_blocking(camera: &Camera, seconds: u32, output_path: &Path) -> Result<u64> {
@@ -2278,23 +2284,6 @@ fn read_with_retry<T>(
             Err(error) => return Err(error).context("Media read failed"),
         }
     }
-}
-
-fn read_temp_file(path: PathBuf, command_result: Result<()>) -> Result<Vec<u8>> {
-    if let Err(error) = command_result {
-        let _ = std::fs::remove_file(&path);
-        return Err(error);
-    }
-
-    let bytes =
-        std::fs::read(&path).with_context(|| format!("Не удалось прочитать файл {:?}", path))?;
-    let _ = std::fs::remove_file(&path);
-
-    if bytes.is_empty() {
-        return Err(anyhow!("LibAV создал пустой файл"));
-    }
-
-    Ok(bytes)
 }
 
 pub(crate) fn tmp_output_path(output_path: &Path) -> PathBuf {
