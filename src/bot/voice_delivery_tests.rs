@@ -943,12 +943,16 @@ async fn slash_cancel_disarms_a_published_voice_confirmation_before_its_claim() 
         "entities":[{"type":"bot_command","offset":0,"length":7}]
     }});
     let state = db::user::with_test_admission_capacity(2, async {
-        let confirm = published_form_tests::dispatch(&config, &confirm_bot, &storage, confirm);
-        tokio::pin!(confirm);
-        let incoming = tokio::select! {
-            result = &mut confirm => anyhow::bail!("Confirm exited before its ACK: {:?}", result?),
-            incoming = request(&mut confirm_requests) => incoming?,
-        };
+        // A serial dispatcher must be able to accept the next update in this
+        // chat even while the first acknowledgement is still waiting.
+        assert!(
+            tokio::time::timeout(
+                StdDuration::from_secs(5),
+                published_form_tests::dispatch(&config, &confirm_bot, &storage, confirm),
+            )
+            .await??
+        );
+        let incoming = request(&mut confirm_requests).await?;
         assert!(incoming["method"]
             .as_str()
             .unwrap()
@@ -970,7 +974,6 @@ async fn slash_cancel_disarms_a_published_voice_confirmation_before_its_claim() 
             .status;
 
         release_ack.notify_one();
-        assert!(confirm.await?);
         tokio::time::timeout(StdDuration::from_secs(5), db::wait_admission_tasks()).await?;
         let after_confirm = db::pending_commands::get_pending(pending_id, user, &config.db)
             .await?

@@ -1230,6 +1230,11 @@ pub async fn handle_callback(
     };
     let msg = q.message.as_ref().context("Message missing")?;
     let CallbackSlots { view: slot, media } = slots;
+    if !widget {
+        if let Payload::Command(CommandPayload::ConfirmReviewed { id, scope }) = &payload {
+            return handle_classic_reviewed_confirmation(bot, &q, config, slot, *id, *scope).await;
+        }
+    }
     if let Some(cancel) = (!widget)
         .then(|| CommandCancellation::from_payload(&payload))
         .flatten()
@@ -1685,6 +1690,193 @@ fn command_choice_back(choice: Option<db::command_choices::Choice>) -> Payload {
         .map_or(Payload::Home, |context| context.back)
 }
 
+struct ReviewedCommandOrigin {
+    chat_id: ChatId,
+    message_id: MessageId,
+    user_id: u64,
+    pending_id: i64,
+    generation: String,
+}
+
+struct ReviewedConfirmationLease {
+    config: Arc<AppConfig>,
+    user_id: u64,
+    pending_id: i64,
+    generation: String,
+    delivery: Arc<crate::models::ReviewedConfirmationDelivery>,
+}
+
+impl ReviewedConfirmationLease {
+    fn is_current(&self) -> bool {
+        self.config
+            .dialogue_generations
+            .get(&self.user_id)
+            .filter(|admission| admission.generation == self.generation)
+            .and_then(|admission| {
+                admission
+                    .reviewed_confirmations
+                    .get(&self.pending_id)
+                    .map(|delivery| Arc::ptr_eq(delivery, &self.delivery))
+            })
+            .unwrap_or(false)
+    }
+}
+
+impl Drop for ReviewedConfirmationLease {
+    fn drop(&mut self) {
+        if let Some(mut admission) = self
+            .config
+            .dialogue_generations
+            .get_mut(&self.user_id)
+            .filter(|admission| admission.generation == self.generation)
+        {
+            if admission
+                .reviewed_confirmations
+                .get(&self.pending_id)
+                .is_some_and(|delivery| Arc::ptr_eq(delivery, &self.delivery))
+            {
+                admission.reviewed_confirmations.remove(&self.pending_id);
+            }
+        }
+    }
+}
+
+async fn handle_classic_reviewed_confirmation(
+    bot: Bot,
+    query: &CallbackQuery,
+    config: Arc<AppConfig>,
+    slot: db::user::AdmissionTaskSlot,
+    pending_id: i64,
+    scope: [u8; 16],
+) -> Result<()> {
+    let user_id = query.from.id.0;
+    let message = query.message.as_ref().context("Message missing")?;
+    let (chat_id, message_id) = (message.chat().id, message.id());
+    let lock = config.ui_lock_for(user_id);
+    let accepted = async {
+        use std::sync::atomic::Ordering;
+        let _guard = lock.lock().await;
+        let Some(generation) = db::admission_generation(user_id, &config.db).await? else {
+            return Ok(None);
+        };
+        if chat_id.0 != user_id as i64 {
+            return Ok(None);
+        }
+        let active = config
+            .dialogue_generations
+            .get(&user_id)
+            .filter(|admission| admission.generation == generation)
+            .and_then(|admission| {
+                admission
+                    .reviewed_confirmations
+                    .get(&pending_id)
+                    .map(|delivery| (delivery.scope, delivery.claimed.load(Ordering::Acquire)))
+            });
+        if let Some((active_scope, claimed)) = active {
+            // A new review can supersede an obsolete tap only while neither can
+            // have sent a command. An identical tap shares that pending outcome.
+            if claimed
+                || active_scope == scope
+                || !crate::core::commands::reviewed_confirmation_is_current(
+                    user_id,
+                    pending_id,
+                    scope,
+                    &generation,
+                    &config,
+                )
+                .await?
+            {
+                return Ok(None);
+            }
+        }
+        let transition = config.begin_form_transition(user_id, Some(message_id.0), false);
+        let Some(mut admission) = config
+            .dialogue_generations
+            .get_mut(&user_id)
+            .filter(|admission| admission.generation == generation)
+        else {
+            return Ok(None);
+        };
+        let update = TrackedViewUpdate::new(&config, user_id, transition);
+        let delivery = Arc::new(crate::models::ReviewedConfirmationDelivery {
+            scope,
+            claimed: false.into(),
+        });
+        admission
+            .reviewed_confirmations
+            .insert(pending_id, delivery.clone());
+        let origin = ReviewedCommandOrigin {
+            chat_id,
+            message_id,
+            user_id,
+            pending_id,
+            generation,
+        };
+        let lease = ReviewedConfirmationLease {
+            config: config.clone(),
+            user_id,
+            pending_id,
+            generation: origin.generation.clone(),
+            delivery,
+        };
+        Ok::<_, anyhow::Error>(Some((origin, update, lease)))
+    }
+    .await;
+    let (origin, update, lease) = match accepted {
+        Ok(Some(accepted)) => accepted,
+        other => {
+            let _ = super::html_ui::answer(&bot, query, "").await;
+            return other.map(|_| ());
+        }
+    };
+    let query = query.clone();
+    start_callback_work(Some(slot), async move {
+        use std::sync::atomic::Ordering;
+        // The dispatcher handles updates in a chat serially. A slow ACK must
+        // leave it free to accept /cancel before the database claim.
+        let _ = super::html_ui::answer(&bot, &query, "").await;
+        let token = &update.token;
+        let result = async {
+            let execution = {
+                let guard = lock.lock().await;
+                if !lease.is_current() {
+                    return Ok(());
+                }
+                crate::core::commands::confirm_reviewed_pending(
+                    user_id,
+                    user_id == config.root_user,
+                    pending_id,
+                    scope,
+                    &config,
+                    || {
+                        lease.delivery.claimed.store(true, Ordering::Release);
+                        drop(guard);
+                    },
+                )
+                .await?
+            };
+            // A tap that affected only a read must allow a genuinely reviewed retry.
+            if !lease.delivery.claimed.load(Ordering::Acquire) {
+                drop(lease);
+            }
+            deliver_reviewed_command(&bot, origin, execution, config.clone(), token).await
+        }
+        .await;
+        if result.is_err() && !token.is_cancelled() {
+            let _ = send_command_help(
+                &bot,
+                chat_id,
+                user_id,
+                &config,
+                Some(
+                    "Command unavailable. Check states / Команда недоступна. Проверьте состояния.",
+                ),
+            )
+            .await;
+        }
+    })
+}
+
 async fn handle_command_callback(
     bot: &Bot,
     chat_id: ChatId,
@@ -1699,7 +1891,7 @@ async fn handle_command_callback(
             let Some(generation) = db::admission_generation(user_id, &config.db).await? else {
                 return Ok(());
             };
-            let Some(execution) = db::user::with_admission(
+            let execution = db::user::with_admission(
                 db::user::Admission {
                     user_id,
                     generation: generation.clone(),
@@ -1710,79 +1902,18 @@ async fn handle_command_callback(
                     id,
                     scope,
                     &config,
+                    || (),
                 ),
             )
-            .await?
-            else {
-                let Some(context) =
-                    command_result_context(&config, user_id, message_id, id).await?
-                else {
-                    return Ok(());
-                };
-                let mut view = router(
-                    Payload::Command(CommandPayload::Result { id }),
-                    user_id,
-                    config.clone(),
-                )
-                .await?;
-                view.admission_generation = Some(generation);
-                update_view_observed(
-                    bot,
-                    chat_id,
-                    message_id,
-                    user_id,
-                    view,
-                    config,
-                    ViewUpdateObservation {
-                        cancellation: Some(token),
-                        delivered: None,
-                        expected_context: Some(&context),
-                    },
-                )
-                .await?;
-                return Ok(());
-            };
-            let replace_command_view = {
-                let ui_lock = config.ui_lock_for(user_id);
-                let _guard = tokio::select! {
-                    biased;
-                    _ = token.cancelled() => return Ok(()),
-                    guard = ui_lock.lock() => guard,
-                };
-                let current = command_result_context(&config, user_id, message_id, id).await?;
-                if chat_id.0 != user_id as i64
-                    || !db::user::admission_is_current(user_id, &generation, &config.db).await?
-                {
-                    return Ok(());
-                }
-                if token.is_cancelled() {
-                    return Ok(());
-                }
-                if current.is_some_and(|context| {
-                    is_current_session(&config, user_id, message_id, &context)
-                }) {
-                    let form =
-                        FormDelivery::capture(&config, user_id, &generation, Some(message_id));
-                    let deleted = bot.delete_message(chat_id, message_id).await;
-                    form.observe(&deleted).await;
-                    true
-                } else {
-                    false
-                }
-            };
-            if !replace_command_view {
-                return send_saved_command_receipt(bot, chat_id, user_id, id, generation, config)
-                    .await;
-            }
-            deliver_command_execution(
-                bot,
-                chat_id,
-                user_id,
-                execution,
-                config,
-                CommandDelivery::Interactive(Some(token)),
-            )
             .await?;
+            let origin = ReviewedCommandOrigin {
+                chat_id,
+                message_id,
+                user_id,
+                pending_id: id,
+                generation,
+            };
+            deliver_reviewed_command(bot, origin, execution, config, token).await?;
         }
         CommandPayload::Cancel { id } => {
             crate::core::commands::cancel_pending(user_id, id, &config).await?;
@@ -1839,6 +1970,87 @@ async fn handle_command_callback(
     }
 
     Ok(())
+}
+
+async fn deliver_reviewed_command(
+    bot: &Bot,
+    origin: ReviewedCommandOrigin,
+    execution: Option<CommandExecution>,
+    config: Arc<AppConfig>,
+    token: &tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    let ReviewedCommandOrigin {
+        chat_id,
+        message_id,
+        user_id,
+        pending_id: id,
+        generation,
+    } = origin;
+    let Some(execution) = execution else {
+        let Some(context) = command_result_context(&config, user_id, message_id, id).await? else {
+            return Ok(());
+        };
+        let mut view = router(
+            Payload::Command(CommandPayload::Result { id }),
+            user_id,
+            config.clone(),
+        )
+        .await?;
+        view.admission_generation = Some(generation);
+        update_view_observed(
+            bot,
+            chat_id,
+            message_id,
+            user_id,
+            view,
+            config,
+            ViewUpdateObservation {
+                cancellation: Some(token),
+                delivered: None,
+                expected_context: Some(&context),
+            },
+        )
+        .await?;
+        return Ok(());
+    };
+    let replace_command_view = {
+        let ui_lock = config.ui_lock_for(user_id);
+        let _guard = tokio::select! {
+            biased;
+            _ = token.cancelled() => return Ok(()),
+            guard = ui_lock.lock() => guard,
+        };
+        let current = command_result_context(&config, user_id, message_id, id).await?;
+        if chat_id.0 != user_id as i64
+            || !db::user::admission_is_current(user_id, &generation, &config.db).await?
+        {
+            return Ok(());
+        }
+        if token.is_cancelled() {
+            return Ok(());
+        }
+        if current.is_some_and(|context| is_current_session(&config, user_id, message_id, &context))
+        {
+            let form = FormDelivery::capture(&config, user_id, &generation, Some(message_id));
+            let deleted = bot.delete_message(chat_id, message_id).await;
+            form.observe(&deleted).await;
+            true
+        } else {
+            false
+        }
+    };
+    if !replace_command_view {
+        return send_saved_command_receipt(bot, chat_id, user_id, id, generation, config).await;
+    }
+    deliver_command_execution(
+        bot,
+        chat_id,
+        user_id,
+        execution,
+        config,
+        CommandDelivery::Interactive(Some(token)),
+    )
+    .await
 }
 
 async fn command_result_context(

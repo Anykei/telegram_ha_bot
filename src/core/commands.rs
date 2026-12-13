@@ -444,7 +444,7 @@ pub async fn confirm_pending(
     pending_id: i64,
     config: &Arc<AppConfig>,
 ) -> Result<CommandExecution> {
-    confirm_pending_inner(user_id, is_admin, pending_id, None, config)
+    confirm_pending_inner(user_id, is_admin, pending_id, None, config, || ())
         .await?
         .context("No result for an unscoped internal confirmation")
 }
@@ -455,8 +455,55 @@ pub(crate) async fn confirm_reviewed_pending(
     pending_id: i64,
     scope: [u8; 16],
     config: &Arc<AppConfig>,
+    on_claim: impl FnOnce(),
 ) -> Result<Option<CommandExecution>> {
-    confirm_pending_inner(user_id, is_admin, pending_id, Some(scope), config).await
+    confirm_pending_inner(user_id, is_admin, pending_id, Some(scope), config, on_claim).await
+}
+
+pub(crate) async fn reviewed_confirmation_is_current(
+    user_id: u64,
+    pending_id: i64,
+    scope: [u8; 16],
+    admission: &str,
+    config: &AppConfig,
+) -> Result<bool> {
+    let Some(pending) = db::pending_commands::get_pending(pending_id, user_id, &config.db)
+        .await?
+        .filter(|pending| pending.is_active())
+    else {
+        return Ok(false);
+    };
+    let Ok(intent) = serde_json::from_str::<CommandIntent>(&pending.intent_json) else {
+        return Ok(false);
+    };
+    Ok(load_matching_review(
+        &intent,
+        user_id,
+        user_id == config.root_user,
+        pending_id,
+        scope,
+        admission,
+        config,
+    )
+    .await?
+    .is_some())
+}
+
+async fn load_matching_review<'a>(
+    intent: &'a CommandIntent,
+    user_id: u64,
+    is_admin: bool,
+    pending_id: i64,
+    scope: [u8; 16],
+    admission: &str,
+    config: &AppConfig,
+) -> Result<Option<review::CommandReview<'a>>> {
+    let Some(review) =
+        review::CommandReview::load(intent, user_id, is_admin, admission, &config.db).await?
+    else {
+        return Ok(None);
+    };
+    Ok((review.digest(pending_id, admission)? == Some(scope)).then_some(review))
 }
 
 async fn confirm_pending_inner(
@@ -465,6 +512,7 @@ async fn confirm_pending_inner(
     pending_id: i64,
     scope: Option<[u8; 16]>,
     config: &Arc<AppConfig>,
+    on_claim: impl FnOnce(),
 ) -> Result<Option<CommandExecution>> {
     let admission = db::user::admission_generation(user_id, &config.db)
         .await?
@@ -480,14 +528,13 @@ async fn confirm_pending_inner(
         let Ok(intent) = intent.as_ref() else {
             return Ok(None);
         };
-        let Some(review) =
-            review::CommandReview::load(intent, user_id, is_admin, &admission, &config.db).await?
+        let Some(review) = load_matching_review(
+            intent, user_id, is_admin, pending_id, scope, &admission, config,
+        )
+        .await?
         else {
             return Ok(None);
         };
-        if review.digest(pending_id, &admission)? != Some(scope) {
-            return Ok(None);
-        }
         Some(review)
     } else {
         None
@@ -495,6 +542,7 @@ async fn confirm_pending_inner(
     if !db::pending_commands::claim(pending_id, user_id, &config.db).await? {
         return Ok(Some(CommandExecution::SavedResult { pending_id }));
     }
+    on_claim();
     let result = match intent.as_ref() {
         Ok(intent) => {
             let consents = if let Some(review) = &review {

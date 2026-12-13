@@ -8,6 +8,7 @@ use tokio::sync::{mpsc, Notify};
 struct CommandHa {
     writes: AtomicUsize,
     targets: std::sync::Mutex<Vec<String>>,
+    write_gate: Option<(Arc<Notify>, Arc<Notify>)>,
 }
 
 #[async_trait::async_trait]
@@ -46,6 +47,10 @@ impl crate::ha::HomeAssistantClient for CommandHa {
         assert!(matches!(id, "light.test" | "light.other"));
         self.targets.lock().unwrap().push(id.into());
         self.writes.fetch_add(1, Ordering::SeqCst);
+        if let Some((started, release)) = &self.write_gate {
+            started.notify_one();
+            release.notified().await;
+        }
         Ok(())
     }
     async fn call_service_with_data(
@@ -60,8 +65,11 @@ impl crate::ha::HomeAssistantClient for CommandHa {
 }
 
 async fn fixture() -> Result<(Arc<AppConfig>, Arc<CommandHa>, i64)> {
+    fixture_with_ha(Arc::new(CommandHa::default())).await
+}
+
+async fn fixture_with_ha(ha: Arc<CommandHa>) -> Result<(Arc<AppConfig>, Arc<CommandHa>, i64)> {
     let mut config = crate::test_support::config().await;
-    let ha = Arc::new(CommandHa::default());
     Arc::get_mut(&mut config).unwrap().ha_client = ha.clone();
     db::add_user(42, &config.db).await?;
     db::rooms::sync_rooms_from_ha("room", "Room", &config.db).await?;
@@ -116,6 +124,151 @@ async fn rendered_confirmation(config: &Arc<AppConfig>, id: i64) -> Result<Comma
     )
     .await?;
     confirmation_button(&view)
+}
+
+async fn dispatch_classic_confirmation(
+    config: &Arc<AppConfig>,
+    bot: &Bot,
+    storage: &Arc<InMemStorage<State>>,
+    update: u32,
+    command: CommandPayload,
+) -> Result<()> {
+    let update = json!({"update_id":update,"callback_query":{
+        "id":format!("review-{update}"),"from":{"id":42,"is_bot":false,"first_name":"Owner"},
+        "chat_instance":"private","data":Payload::Command(command).to_string(),
+        "message":{"message_id":7,"date":1,"chat":{"id":42,"type":"private"},"text":"Review"}
+    }});
+    assert!(super::super::published_form_tests::dispatch(config, bot, storage, update).await?);
+    Ok(())
+}
+
+async fn assert_callback_ack(api: &mut TelegramApi) -> Result<()> {
+    assert!(next_request(api).await?["method"]
+        .as_str()
+        .unwrap()
+        .contains("answercallbackquery"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_classic_review_does_not_replace_the_inflight_receipt() -> Result<()> {
+    db::user::with_test_admission_capacity(8, async {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (config, ha, id) = fixture_with_ha(Arc::new(CommandHa {
+            write_gate: Some((started.clone(), release.clone())),
+            ..Default::default()
+        }))
+        .await?;
+        let storage = InMemStorage::new();
+        let action = rendered_confirmation(&config, id).await?;
+        let mut api = telegram_api(None).await?;
+        dispatch_classic_confirmation(&config, &api.bot, &storage, 1, action.clone()).await?;
+        assert_callback_ack(&mut api).await?;
+        tokio::time::timeout(StdDuration::from_secs(5), started.notified()).await?;
+        let original = config.view_updates.get(&42).unwrap().clone();
+        let pending = db::pending_commands::get_pending(id, 42, &config.db)
+            .await?
+            .unwrap();
+        assert_eq!(pending.status, "confirmed");
+        assert!(pending.result_json.is_none());
+
+        dispatch_classic_confirmation(&config, &api.bot, &storage, 2, action.clone()).await?;
+        assert_callback_ack(&mut api).await?;
+        assert!(Arc::ptr_eq(
+            &config.view_updates.get(&42).unwrap(),
+            &original
+        ));
+        assert!(!original.is_cancelled());
+        assert_no_more_requests(&mut api).await?;
+
+        release.notify_one();
+        tokio::time::timeout(StdDuration::from_secs(5), db::user::wait_admission_tasks()).await?;
+        assert!(next_request(&mut api).await?["method"]
+            .as_str()
+            .unwrap()
+            .contains("deletemessage"));
+        assert!(next_request(&mut api)
+            .await?
+            .to_string()
+            .contains("Команды отправлены"));
+        assert_receipt(&config, &ha, id).await?;
+        assert!(config
+            .dialogue_generations
+            .get(&42)
+            .unwrap()
+            .reviewed_confirmations
+            .is_empty());
+
+        // A later tap may read the stored receipt, while HA still sees one action.
+        dispatch_classic_confirmation(&config, &api.bot, &storage, 3, action).await?;
+        assert_callback_ack(&mut api).await?;
+        tokio::time::timeout(StdDuration::from_secs(5), db::user::wait_admission_tasks()).await?;
+        let replay = next_request(&mut api).await?;
+        assert!(replay["method"].as_str().unwrap().contains("sendmessage"));
+        assert!(replay.to_string().contains("Команды отправлены"));
+        assert_receipt(&config, &ha, id).await?;
+        assert_no_more_requests(&mut api).await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn fresh_classic_review_can_replace_an_obsolete_tap_waiting_for_ack() -> Result<()> {
+    db::user::with_test_admission_capacity(8, async {
+        let (config, ha, id) = fixture().await?;
+        let storage = InMemStorage::new();
+        let obsolete = rendered_confirmation(&config, id).await?;
+        let release = Arc::new(Notify::new());
+        let mut older_api = telegram_api_paused(None, Some(release.clone())).await?;
+        let older_bot = older_api.bot.clone();
+        let mut current_api = telegram_api(None).await?;
+        let new_review = async {
+            assert_callback_ack(&mut older_api).await?;
+            let original_token = config.view_updates.get(&42).unwrap().clone();
+            assert_eq!(
+                db::pending_commands::get_pending(id, 42, &config.db)
+                    .await?
+                    .unwrap()
+                    .status,
+                "pending",
+                "the first tap cannot claim while ACK is pending"
+            );
+
+            let invalid = CommandPayload::ConfirmReviewed { id, scope: [0; 16] };
+            dispatch_classic_confirmation(&config, &current_api.bot, &storage, 12, invalid).await?;
+            assert_callback_ack(&mut current_api).await?;
+            assert!(!original_token.is_cancelled());
+
+            sqlx::query("UPDATE devices SET critical=0 WHERE id=1")
+                .execute(&config.db)
+                .await?;
+            let fresh = rendered_confirmation(&config, id).await?;
+            assert_ne!(fresh, obsolete);
+            dispatch_classic_confirmation(&config, &current_api.bot, &storage, 13, fresh).await?;
+            assert_callback_ack(&mut current_api).await?;
+            assert!(original_token.is_cancelled());
+            release.notify_one();
+            anyhow::Ok(())
+        };
+        tokio::try_join!(
+            dispatch_classic_confirmation(&config, &older_bot, &storage, 11, obsolete.clone()),
+            new_review,
+        )?;
+        tokio::time::timeout(StdDuration::from_secs(5), db::user::wait_admission_tasks()).await?;
+        assert!(next_request(&mut current_api).await?["method"]
+            .as_str()
+            .unwrap()
+            .contains("deletemessage"));
+        assert!(next_request(&mut current_api)
+            .await?
+            .to_string()
+            .contains("Команды отправлены"));
+        assert_receipt(&config, &ha, id).await?;
+        assert_no_more_requests(&mut older_api).await?;
+        assert_no_more_requests(&mut current_api).await
+    })
+    .await
 }
 
 #[tokio::test]
@@ -315,6 +468,8 @@ async fn telegram_api_paused(
                             if let Some(id) = message_id {
                                 deleted_messages.lock().unwrap().insert(id);
                             }
+                            json!({"ok":true,"result":true})
+                        } else if method.contains("answercallbackquery") {
                             json!({"ok":true,"result":true})
                         } else if missing {
                             json!({"ok":false,"error_code":400,"description":"Bad Request: message to edit not found"})

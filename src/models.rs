@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::ha::HomeAssistantClient;
@@ -43,6 +43,12 @@ pub struct DialogueAdmission {
     pub(crate) form: Option<Arc<FormAnchor>>,
     pub(crate) input_suspended: bool,
     opening_form: Option<FormAnchor>,
+    pub(crate) reviewed_confirmations: HashMap<i64, Arc<ReviewedConfirmationDelivery>>,
+}
+
+pub(crate) struct ReviewedConfirmationDelivery {
+    pub(crate) scope: [u8; 16],
+    pub(crate) claimed: AtomicBool,
 }
 
 impl DialogueAdmission {
@@ -52,6 +58,7 @@ impl DialogueAdmission {
             form: None,
             input_suspended: false,
             opening_form: None,
+            reviewed_confirmations: HashMap::new(),
         }
     }
 
