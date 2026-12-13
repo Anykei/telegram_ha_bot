@@ -274,7 +274,9 @@ async fn assert_expired_claims_after_wait(
         pool,
     )
     .await?;
-    let choice = db::command_choices::create_until(42, "{}", expires.timestamp(), pool).await?;
+    let generation = db::admission_generation(42, pool).await?.unwrap();
+    let choice =
+        db::command_choices::create_until(42, &generation, "{}", expires.timestamp(), pool).await?;
     let save_draft = db::ui_drafts::create(42, "test", "{}", 24, pool).await?;
     let cancel_draft = db::ui_drafts::create(42, "test", "{}", 24, pool).await?;
     let group = db::action_groups::create_action_group("Expiry regression", pool).await?;
@@ -308,8 +310,9 @@ async fn assert_expired_claims_after_wait(
     let text_claim =
         tokio::spawn(async move { db::pending_commands::claim(text, 42, &text_pool).await });
     let choice_pool = pool.clone();
-    let choice_claim =
-        tokio::spawn(async move { db::command_choices::claim(choice, 42, &choice_pool).await });
+    let choice_claim = tokio::spawn(async move {
+        db::command_choices::claim(choice, 42, &generation, &choice_pool).await
+    });
     let save_pool = pool.clone();
     let save_claim = tokio::spawn(async move {
         db::ui_drafts::save(

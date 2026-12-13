@@ -172,13 +172,17 @@ pub async fn handle_command(
         Command::Help => router(Payload::Help, user_id, config.clone()).await?,
         Command::Cancel => {
             let payload = cancel_input_payload(&cancelled_state, user_id, &config).await?;
-            db::command_choices::cancel_all(user_id, &config.db).await?;
+            if let Some(generation) = db::admission_generation(user_id, &config.db).await? {
+                db::command_choices::cancel_all(user_id, &generation, &config.db).await?;
+            }
             let mut view = router(payload, user_id, config.clone()).await?;
             view.next_state = None;
             view
         }
         Command::Start => {
-            db::command_choices::cancel_all(user_id, &config.db).await?;
+            if let Some(generation) = db::admission_generation(user_id, &config.db).await? {
+                db::command_choices::cancel_all(user_id, &generation, &config.db).await?;
+            }
             {
                 let ui_lock = config.ui_lock_for(user_id);
                 let _guard = tokio::select! {

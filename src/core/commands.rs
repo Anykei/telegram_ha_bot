@@ -212,7 +212,7 @@ async fn execute_text_with_dispatch(
         .await?
         .context("Access revoked / Доступ отозван")?;
     check_voice_cancellation(dispatch)?;
-    db::command_choices::cancel_all(user_id, &config.db).await?;
+    db::command_choices::cancel_all(user_id, &admission, &config.db).await?;
     let parsed = match parse_text(user_id, is_admin, text, config).await {
         Ok(Some(parsed)) => parsed,
         Ok(None) => return Ok(CommandExecution::NotACommand),
@@ -229,7 +229,7 @@ async fn execute_text_with_dispatch(
             };
             return handle_parse_error(
                 error,
-                user_id,
+                (user_id, &admission),
                 source,
                 text,
                 engine.as_str(),
@@ -279,7 +279,7 @@ pub(crate) async fn execute_voice_text_with_dispatch(
         .await?
         .context("Access revoked / Доступ отозван")?;
     check_voice_cancellation(dispatch)?;
-    db::command_choices::cancel_all(user_id, &config.db).await?;
+    db::command_choices::cancel_all(user_id, &admission, &config.db).await?;
     match engine {
         VoiceCommandEngine::LocalParser => {
             execute_text_with_dispatch(
@@ -298,7 +298,7 @@ pub(crate) async fn execute_voice_text_with_dispatch(
                 Err(error) => {
                     return handle_parse_error(
                         error,
-                        user_id,
+                        (user_id, &admission),
                         CommandSource::Voice,
                         text,
                         engine.as_str(),
@@ -372,7 +372,7 @@ pub(crate) async fn execute_voice_text_with_dispatch(
                 Err(error) => {
                     return handle_parse_error(
                         error,
-                        user_id,
+                        (user_id, &admission),
                         CommandSource::Voice,
                         text,
                         engine.as_str(),
@@ -1652,7 +1652,7 @@ impl std::error::Error for ChoiceRequest {}
 
 async fn handle_parse_error(
     error: anyhow::Error,
-    user: u64,
+    (user, generation): (u64, &str),
     source: CommandSource,
     text: &str,
     engine: &str,
@@ -1678,13 +1678,107 @@ async fn handle_parse_error(
         back,
     };
     check_voice_cancellation(dispatch)?;
-    let choice_id =
-        db::command_choices::create(user, &serde_json::to_string(&context)?, &config.db).await?;
+    let choice_id = db::command_choices::create_for_admission(
+        user,
+        generation,
+        &serde_json::to_string(&context)?,
+        &config.db,
+    )
+    .await?;
     if dispatch.is_some_and(|dispatch| dispatch.token.is_cancelled()) {
         db::command_choices::cancel(choice_id, user, &config.db).await?;
         return Err(VoiceCancelled.into());
     }
     Ok(CommandExecution::NeedsChoice { choice_id })
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn delayed_voice_choice_cannot_replace_the_regranted_users_choice() -> Result<()> {
+    let mut config = crate::test_support::config().await;
+    let (events, _) = tokio::sync::mpsc::channel(8);
+    let ha = Arc::new(crate::ha::mock::MockHa::open(config.db.clone(), events).await?);
+    ha.seed_inventory().await?;
+    Arc::get_mut(&mut config).unwrap().ha_client = ha;
+    let user = 42;
+    db::add_user(user, &config.db).await?;
+    let old = db::user::admission_generation(user, &config.db)
+        .await?
+        .unwrap();
+    let target: i64 =
+        sqlx::query_scalar("SELECT id FROM devices WHERE entity_id='light.floor_lamp'")
+            .fetch_one(&config.db)
+            .await?;
+    let other: i64 = sqlx::query_scalar(
+        "SELECT id FROM devices WHERE entity_id LIKE 'light.%' AND id!=? ORDER BY id LIMIT 1",
+    )
+    .bind(target)
+    .fetch_one(&config.db)
+    .await?;
+    sqlx::query("UPDATE devices SET alias='Дубликат' WHERE id IN (?,?)")
+        .bind(target)
+        .bind(other)
+        .execute(&config.db)
+        .await?;
+    let text = "включи Дубликат";
+    let Err(delayed) = parse_text(user, false, text, &config).await else {
+        panic!("expected a choice from the original voice request");
+    };
+    assert!(delayed.is::<ChoiceRequest>());
+
+    db::delete_user(user, &config.db).await?;
+    db::add_user(user, &config.db).await?;
+    let fresh = db::user::admission_generation(user, &config.db)
+        .await?
+        .unwrap();
+    assert_ne!(old, fresh);
+    let CommandExecution::NeedsChoice { choice_id } =
+        execute_text(user, false, CommandSource::Text, text, &config).await?
+    else {
+        panic!("expected a choice for the regranted user");
+    };
+
+    let rejected = db::user::with_admission(
+        db::user::Admission {
+            user_id: user,
+            generation: old.clone(),
+        },
+        handle_parse_error(
+            delayed,
+            (user, &old),
+            CommandSource::Voice,
+            text,
+            VoiceCommandEngine::LocalParser.as_str(),
+            &config,
+            None,
+        ),
+    )
+    .await;
+    assert!(rejected.is_err());
+    db::command_choices::cancel_all(user, &old, &config.db).await?;
+    assert!(!db::command_choices::claim(choice_id, user, &old, &config.db).await?);
+    let pending: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM command_choices WHERE user_id=? AND status='pending'")
+            .bind(user as i64)
+            .fetch_all(&config.db)
+            .await?;
+    assert_eq!(pending, [choice_id]);
+
+    let execution = db::user::with_admission(
+        db::user::Admission {
+            user_id: user,
+            generation: fresh,
+        },
+        choose_target(user, choice_id, target, &config),
+    )
+    .await?;
+    assert!(matches!(execution, CommandExecution::Done { .. }));
+    let states = config
+        .ha_client
+        .fetch_states_by_ids(&["light.floor_lamp".into()])
+        .await?;
+    assert_eq!(states[0].state, "on");
+    Ok(())
 }
 
 async fn resolve_camera(
@@ -1734,6 +1828,9 @@ pub async fn choose_target(
     target: i64,
     config: &Arc<AppConfig>,
 ) -> Result<CommandExecution> {
+    let generation = db::user::admission_generation(user, &config.db)
+        .await?
+        .context("Access revoked / Доступ отозван")?;
     let record = db::command_choices::get(id, user, &config.db)
         .await?
         .context("Choice unavailable / Выбор недоступен")?;
@@ -1742,7 +1839,7 @@ pub async fn choose_target(
         context.candidates.contains(&target),
         "Target unavailable / Цель недоступна"
     );
-    anyhow::ensure!(db::command_choices::claim(id, user, &config.db).await?, "Choice expired or completed. Repeat the command / Выбор истёк или завершён. Повторите команду");
+    anyhow::ensure!(db::command_choices::claim(id, user, &generation, &config.db).await?, "Choice expired or completed. Repeat the command / Выбор истёк или завершён. Повторите команду");
     let admin = user == config.root_user;
     if context.source == CommandSource::Voice {
         anyhow::ensure!(
@@ -1768,6 +1865,7 @@ pub async fn choose_target(
                 // A second ambiguous part shares the initial deadline; choosing does not extend it.
                 let next = db::command_choices::create_until(
                     user,
+                    &generation,
                     &serde_json::to_string(&context)?,
                     record.expires_at,
                     &config.db,
