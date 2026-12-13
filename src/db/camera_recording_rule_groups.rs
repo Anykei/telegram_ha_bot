@@ -628,7 +628,8 @@ mod tests {
             .await
             .expect("sqlite memory pool");
         sqlx::raw_sql(
-            "CREATE TABLE users(id INTEGER PRIMARY KEY); INSERT INTO users(id) VALUES(42);",
+            "CREATE TABLE users(id INTEGER PRIMARY KEY, admission_generation TEXT NOT NULL DEFAULT '');
+             INSERT INTO users(id) VALUES(42);",
         )
         .execute(&pool)
         .await

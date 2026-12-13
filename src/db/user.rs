@@ -103,10 +103,7 @@ pub async fn get_user_language(user_id: u64, pool: &SqlitePool) -> Result<Option
 }
 
 pub async fn set_user_language(user_id: u64, language: Language, pool: &SqlitePool) -> Result<()> {
-    let expected = REQUEST_ADMISSION
-        .try_with(|request| (request.user_id == user_id).then(|| request.generation.clone()))
-        .ok()
-        .flatten();
+    let expected = request_admission_generation(user_id);
     let result = sqlx::query(
         "UPDATE users SET language = ? WHERE id = ? AND (? IS NULL OR admission_generation = ?)",
     )
@@ -505,6 +502,13 @@ pub(crate) fn reserve_admission_task() -> Option<AdmissionTaskSlot> {
 
 pub async fn with_admission<F: std::future::Future>(admission: Admission, future: F) -> F::Output {
     REQUEST_ADMISSION.scope(admission, future).await
+}
+
+pub(crate) fn request_admission_generation(user_id: u64) -> Option<String> {
+    REQUEST_ADMISSION
+        .try_with(|request| (request.user_id == user_id).then(|| request.generation.clone()))
+        .ok()
+        .flatten()
 }
 
 pub(crate) fn request_admission_matches(user_id: u64, generation: &str) -> bool {
