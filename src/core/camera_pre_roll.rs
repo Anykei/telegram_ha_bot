@@ -46,11 +46,13 @@ pub struct PreRollWriteResult {
     pub warning: Option<String>,
 }
 
+type SharedCodecParameters = Arc<Mutex<codec::Parameters>>;
+
 struct PreRollBufferInner {
     active: bool,
     target_seconds: u32,
     max_bytes: usize,
-    parameters: Option<codec::Parameters>,
+    parameters: Option<SharedCodecParameters>,
     input_time_base: Option<Rational>,
     fallback_packet_duration: i64,
     packets: VecDeque<BufferedPacket>,
@@ -112,7 +114,7 @@ impl PreRollWriter {
             return;
         }
         // A reconnect may change codec metadata, never the live quota/window.
-        buffer.parameters = Some(parameters);
+        buffer.parameters = Some(Arc::new(Mutex::new(parameters)));
         buffer.input_time_base = Some(time_base);
         buffer.fallback_packet_duration = duration.max(1);
         buffer.last_error = None;
@@ -457,7 +459,13 @@ impl CameraPreRollRegistry {
         seconds: u32,
         trigger_at: DateTime<Utc>,
         end_at: DateTime<Utc>,
-    ) -> Result<(codec::Parameters, Rational, i64, Vec<SelectedPacket>, bool)> {
+    ) -> Result<(
+        SharedCodecParameters,
+        Rational,
+        i64,
+        Vec<SelectedPacket>,
+        bool,
+    )> {
         let buffer = self
             .buffers
             .get(&camera_id)
@@ -732,21 +740,7 @@ fn run_pre_roll_owner_once(
         crate::core::cameras::safe_stream_label(&camera.stream_url)
     );
     let mut input_ctx = crate::core::cameras::open_camera_input(&camera.stream_url)?;
-    let input_stream = input_ctx
-        .streams()
-        .best(media::Type::Video)
-        .ok_or_else(|| anyhow!("В потоке камеры нет видео"))?;
-    let input_stream_index = input_stream.index();
-    let input_time_base = input_stream.time_base();
-    let fallback_packet_duration =
-        frame_duration_ticks(input_stream.avg_frame_rate(), input_time_base)
-            .or_else(|| frame_duration_ticks(input_stream.rate(), input_time_base))
-            .unwrap_or_else(|| {
-                frame_duration_ticks(Rational::new(30, 1), input_time_base).unwrap_or(1)
-            });
-    let parameters = input_stream.parameters();
-
-    writer.configure(parameters, input_time_base, fallback_packet_duration);
+    let input_stream_index = configure_pre_roll_input(&input_ctx, writer)?;
 
     while let Some(packet) = crate::core::cameras::read_packet(&mut input_ctx)? {
         if cancel_token.is_cancelled() {
@@ -761,6 +755,53 @@ fn run_pre_roll_owner_once(
     Err(anyhow!("pre-roll owner stream ended"))
 }
 
+fn configure_pre_roll_input(
+    input: &format::context::Input,
+    writer: &PreRollWriter,
+) -> Result<usize> {
+    let input_stream = input
+        .streams()
+        .best(media::Type::Video)
+        .ok_or_else(|| anyhow!("В потоке камеры нет видео"))?;
+    let input_stream_index = input_stream.index();
+    let input_time_base = input_stream.time_base();
+    let fallback_packet_duration =
+        frame_duration_ticks(input_stream.avg_frame_rate(), input_time_base)
+            .or_else(|| frame_duration_ticks(input_stream.rate(), input_time_base))
+            .unwrap_or_else(|| {
+                frame_duration_ticks(Rational::new(30, 1), input_time_base).unwrap_or(1)
+            });
+    let parameters = detached_codec_parameters(&input_stream.parameters())?;
+
+    writer.configure(parameters, input_time_base, fallback_packet_duration);
+    Ok(input_stream_index)
+}
+
+fn detached_codec_parameters(source: &codec::Parameters) -> Result<codec::Parameters> {
+    let mut detached = codec::Parameters::new();
+    copy_codec_parameters(source, &mut detached)?;
+    Ok(detached)
+}
+
+fn copy_codec_parameters(source: &codec::Parameters, target: &mut codec::Parameters) -> Result<()> {
+    // Both wrappers keep the pointers live. The mutable wrapper grants access
+    // to the destination; FFmpeg makes an independently owned copy of its data.
+    let copied = unsafe {
+        let source = source.as_ptr();
+        let target = target.as_mut_ptr();
+        anyhow::ensure!(
+            !source.is_null() && !target.is_null(),
+            "Missing codec parameters"
+        );
+        ffmpeg::ffi::avcodec_parameters_copy(target, source)
+    };
+    if copied < 0 {
+        return Err(ffmpeg::Error::from(copied))
+            .context("Could not copy pre-roll codec parameters");
+    }
+    Ok(())
+}
+
 struct PacketWriteResult {
     duration_s: i64,
     packet_count: usize,
@@ -770,7 +811,7 @@ struct PacketWriteResult {
 
 fn write_packets_to_mp4(
     output_path: &Path,
-    parameters: codec::Parameters,
+    parameters: SharedCodecParameters,
     input_time_base: Rational,
     fallback_packet_duration: i64,
     packets: Vec<SelectedPacket>,
@@ -787,12 +828,16 @@ fn write_packets_to_mp4(
     let mut output_ctx =
         format::output(&output_path_str).context("Не удалось открыть MP4 output")?;
     let output_stream_index = {
-        let mut output_stream = output_ctx
+        let output_stream = output_ctx
             .add_stream(encoder::find(codec::Id::None))
             .context("Не удалось создать output stream")?;
-        output_stream.set_parameters(parameters);
+        let source = parameters
+            .lock()
+            .map_err(|_| anyhow!("pre-roll codec parameters lock poisoned"))?;
+        let mut output_parameters = output_stream.parameters();
+        copy_codec_parameters(&source, &mut output_parameters)?;
         unsafe {
-            (*output_stream.parameters().as_mut_ptr()).codec_tag = 0;
+            (*output_parameters.as_mut_ptr()).codec_tag = 0;
         }
         output_stream.index()
     };
@@ -1170,6 +1215,51 @@ mod tests {
             writer.push_packet(packet);
         }
         Ok(registry)
+    }
+
+    #[tokio::test]
+    async fn pre_roll_codec_metadata_does_not_keep_the_input_open() -> Result<()> {
+        use crate::core::cameras;
+
+        let _pool_test = cameras::NATIVE_POOL_TEST_LOCK.lock().await;
+        let fixture = buffered_jpeg_registry()?;
+        let source = cameras::TemporaryMedia::new()?;
+        let now = Utc::now();
+        fixture
+            .write_archive_to_file(1, 1, now, now, source.path())
+            .await?;
+
+        let registry = CameraPreRollRegistry::new();
+        registry.apply_limits(&[(1, 5)], MIB, MIB)?;
+        let writer = registry.new_writer(1)?;
+        cameras::run_local_media_job(move || {
+            let mut input = format::input(&source.path())?;
+            // The input owns this destructor, and borrowed stream parameters
+            // can hold a second strong reference that keeps the stream open.
+            let old_input = Arc::downgrade(&unsafe { input.destructor() });
+            let video = configure_pre_roll_input(&input, &writer)?;
+            while let Some(packet) = cameras::read_packet(&mut input)? {
+                if packet.stream() == video {
+                    writer.push_packet(packet);
+                }
+            }
+            drop(input);
+            assert!(old_input.upgrade().is_none());
+            let next_input = format::input(&source.path())?;
+            assert!(next_input.streams().best(media::Type::Video).is_some());
+            Ok(())
+        })
+        .await?;
+
+        let remuxed = cameras::TemporaryMedia::new()?;
+        let now = Utc::now();
+        registry
+            .write_archive_to_file(1, 1, now, now, remuxed.path())
+            .await?;
+        let jpeg = cameras::extract_owned_video_preview(remuxed).await?;
+        let image = image::load_from_memory(&jpeg)?;
+        assert_eq!((image.width(), image.height()), (16, 16));
+        Ok(())
     }
 
     #[tokio::test]
