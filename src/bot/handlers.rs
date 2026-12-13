@@ -2873,26 +2873,28 @@ async fn capture_clip_from_pre_roll(
         Err(error) => return Some(Err(error)),
     };
     let tmp_path = owner.path();
-    Some(async {
-        config
-            .camera_pre_roll_registry
-            .write_to_file(
-                camera_id,
-                seconds,
-                end_at,
-                end_at,
-                tmp_path.clone(),
-                Some(owner.clone()),
-            )
-            .await?;
-        let size = tokio::fs::metadata(&tmp_path)
-            .await
-            .with_context(|| format!("failed to inspect pre-roll clip {}", tmp_path.display()))?
-            .len();
-        anyhow::ensure!(size > 0, "pre-roll clip is empty");
-        Ok((owner, size))
-    }
-    .await)
+    Some(
+        async {
+            config
+                .camera_pre_roll_registry
+                .write_to_file(
+                    camera_id,
+                    seconds,
+                    end_at,
+                    end_at,
+                    tmp_path.clone(),
+                    Some(owner.clone()),
+                )
+                .await?;
+            let size = tokio::fs::metadata(&tmp_path)
+                .await
+                .with_context(|| format!("failed to inspect pre-roll clip {}", tmp_path.display()))?
+                .len();
+            anyhow::ensure!(size > 0, "pre-roll clip is empty");
+            Ok((owner, size))
+        }
+        .await,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7373,10 +7375,7 @@ mod tests {
             .unwrap()
             .to_lowercase()
             .contains("sendmessage"));
-        assert!(requests[1]["text"]
-            .as_str()
-            .unwrap()
-            .contains("Не удалось"));
+        assert!(requests[1]["text"].as_str().unwrap().contains("Не удалось"));
         Ok(())
     }
 

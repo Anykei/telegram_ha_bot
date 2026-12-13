@@ -86,6 +86,14 @@ struct BufferedPacket {
     size: usize,
 }
 
+struct PacketSelection {
+    parameters: SharedCodecParameters,
+    input_time_base: Rational,
+    fallback_duration: i64,
+    packets: Vec<Arc<BufferedPacket>>,
+    partial: bool,
+}
+
 fn retire_buffer(buffer: &mut PreRollBufferInner) {
     buffer.active = false;
     buffer.max_bytes = 0;
@@ -415,8 +423,13 @@ impl CameraPreRollRegistry {
         }
         // Retain references to the selected packets before waiting for native capacity.
         // Buffer eviction or owner replacement cannot discard this accepted head.
-        let (parameters, input_time_base, fallback_duration, packets, partial_from_cache) =
-            self.select_packets(camera_id, seconds, trigger_at, end_at)?;
+        let PacketSelection {
+            parameters,
+            input_time_base,
+            fallback_duration,
+            packets,
+            partial: partial_from_cache,
+        } = self.select_packets(camera_id, seconds, trigger_at, end_at)?;
         let from = packets
             .first()
             .map(|packet| packet.captured_wall_at)
@@ -465,13 +478,7 @@ impl CameraPreRollRegistry {
         seconds: u32,
         trigger_at: DateTime<Utc>,
         end_at: DateTime<Utc>,
-    ) -> Result<(
-        SharedCodecParameters,
-        Rational,
-        i64,
-        Vec<Arc<BufferedPacket>>,
-        bool,
-    )> {
+    ) -> Result<PacketSelection> {
         let buffer = self
             .buffers
             .get(&camera_id)
@@ -514,13 +521,13 @@ impl CameraPreRollRegistry {
             .map(|(_, packet)| Arc::clone(packet))
             .collect();
 
-        Ok((
+        Ok(PacketSelection {
             parameters,
             input_time_base,
             fallback_duration,
             packets,
             partial,
-        ))
+        })
     }
 }
 
@@ -1086,14 +1093,14 @@ mod tests {
             (4, &[5, 6, 7, 8][..], false),
             (9, &[2, 4, 5, 6, 7, 8][..], true),
         ] {
-            let (_, _, _, packets, partial) =
-                registry.select_packets(1, request, trigger, trigger)?;
-            let pts: Vec<_> = packets
+            let selected = registry.select_packets(1, request, trigger, trigger)?;
+            let pts: Vec<_> = selected
+                .packets
                 .iter()
                 .map(|packet| packet.packet.pts().unwrap())
                 .collect();
             assert_eq!(pts, expected_pts);
-            assert_eq!(partial, expected_partial);
+            assert_eq!(selected.partial, expected_partial);
         }
         Ok(())
     }
@@ -1102,8 +1109,8 @@ mod tests {
     fn selected_packet_keeps_payload_and_has_its_own_mux_header() -> Result<()> {
         let registry = buffered_jpeg_registry()?;
         let now = Utc::now();
-        let (_, _, _, selected, _) = registry.select_packets(1, 1, now, now)?;
-        let first = &selected[0];
+        let selected = registry.select_packets(1, 1, now, now)?;
+        let first = &selected.packets[0];
         assert!(Arc::ptr_eq(
             first,
             registry
