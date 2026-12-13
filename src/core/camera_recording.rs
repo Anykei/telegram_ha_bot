@@ -484,6 +484,7 @@ struct RecoveryFaults {
     manual_finish_reply: InjectedStorageFault,
     release: InjectedStorageFault,
     capture_fixture: std::sync::Mutex<Option<PathBuf>>,
+    skip_derivative_prebuild: bool,
 }
 
 #[cfg(test)]
@@ -2155,6 +2156,15 @@ pub(crate) async fn first_cached_recording_preview_lookup(
 }
 
 pub(crate) fn spawn_recording_derivatives(config: Arc<AppConfig>, file_path: String) {
+    #[cfg(test)]
+    if config
+        .camera_recording_recovery
+        .faults
+        .skip_derivative_prebuild
+    {
+        return;
+    }
+
     if !mark_derivative_job_started(&file_path) {
         debug!(
             "Recording derivative prebuild skipped by dedupe/backoff: path={}",
@@ -3602,21 +3612,28 @@ mod ownership_tests {
         let (mut config, owner, session_id, first) =
             fixture_with_pool(false, Some(options)).await?;
         let (recording_tx, mut jobs) = mpsc::channel(1);
-        Arc::get_mut(&mut config).unwrap().camera_recording_tx = recording_tx;
+        let inner = Arc::get_mut(&mut config).unwrap();
+        inner.camera_recording_tx = recording_tx;
+        // Preview and thumbnail writers have their own tests. In this fixture
+        // their background work would compete with recording finalization.
+        inner
+            .camera_recording_recovery
+            .faults
+            .skip_derivative_prebuild = true;
         let source = owner.path().with_file_name("local-source.mp4");
         let now = Utc::now();
         crate::core::camera_pre_roll::prepared_history_for_test(now, 5)?
             .write_archive_to_file(1, 5, now, now, source.clone())
             .await?;
-        *config
-            .camera_recording_recovery
-            .faults
-            .capture_fixture
-            .lock()
-            .unwrap() = Some(source);
-        sqlx::query("UPDATE camera_recording_rules SET notify_enabled=0 WHERE id=1")
-            .execute(&config.db)
-            .await?;
+        let source_bytes = tokio::fs::read(&source).await?;
+        assert!(!source_bytes.is_empty());
+        let recovery = &config.camera_recording_recovery;
+        *recovery.faults.capture_fixture.lock().unwrap() = Some(source);
+        sqlx::query(
+            "UPDATE camera_recording_rules SET notify_enabled=0, tail_seconds=30 WHERE id=1",
+        )
+        .execute(&config.db)
+        .await?;
         sqlx::query("UPDATE camera_recording_sessions SET stop_after_at=? WHERE id=?")
             .bind(now + Duration::seconds(30))
             .bind(session_id)
@@ -3636,7 +3653,6 @@ mod ownership_tests {
         )
         .await?;
 
-        let recovery = &config.camera_recording_recovery;
         let bot = Bot::new("123:test");
         recovery.faults.publish.set(10);
         let error = tokio::time::timeout(
@@ -3650,7 +3666,8 @@ mod ownership_tests {
                 },
             ),
         )
-        .await?
+        .await
+        .context("Recording worker did not report the injected publication fault")?
         .unwrap_err();
         assert!(is_recording_storage_error(&error), "{error:#}");
         let pending = recovery
@@ -3672,7 +3689,7 @@ mod ownership_tests {
             .clone();
         let file = recording_file_path(&config, &path);
         let captured = tokio::fs::read(&file).await?;
-        assert!(!captured.is_empty());
+        assert_eq!(captured, source_bytes);
         assert_eq!(
             segments::list_ready_segments(session_id, &config.db)
                 .await?
@@ -3734,7 +3751,12 @@ mod ownership_tests {
         assert_eq!(config.runtime_status.read().await.ha_rule_failures, 1);
 
         recovery.faults.repair.set(0);
-        crate::core::camera_recording_matcher::process_event(config.clone(), &event).await?;
+        let resumed_event = crate::ha::NotifyEvent {
+            received_at: Utc::now(),
+            ..event
+        };
+        crate::core::camera_recording_matcher::process_event(config.clone(), &resumed_event)
+            .await?;
         let next = jobs.try_recv()?;
         assert_ne!(next.session_id, session_id);
         assert_eq!(
@@ -3766,7 +3788,8 @@ mod ownership_tests {
             StdDuration::from_secs(5),
             process_recording_job(bot, config.clone(), next),
         )
-        .await??;
+        .await
+        .context("Recording worker did not finish the resumed capture")??;
 
         let resumed = sessions::get_session(next_id, &config.db).await?.unwrap();
         assert!(resumed.stop_requested);
@@ -3774,9 +3797,16 @@ mod ownership_tests {
         let next_parts = segments::list_ready_segments(next_id, &config.db).await?;
         assert_eq!(next_parts.len(), 1);
         let next_path = next_parts[0].file_path.as_deref().unwrap();
-        assert!(recording_file_path(&config, next_path).is_file());
-        wait_for_derivatives(next_path).await?;
+        assert_ne!(next_path, path);
+        assert_eq!(
+            next_parts[0].size_bytes,
+            Some(i64::try_from(source_bytes.len())?)
+        );
         assert!(retry_pending_recording_deletes(&config).await?);
+        assert_eq!(
+            tokio::fs::read(recording_file_path(&config, next_path)).await?,
+            source_bytes
+        );
         assert_eq!(tokio::fs::read(&file).await?, captured);
         assert_eq!(
             tokio::fs::read(owner.path().with_file_name("segment.mp4")).await?,
