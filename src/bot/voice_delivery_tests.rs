@@ -267,11 +267,11 @@ async fn voice_answer_rechecks_sources_after_progress_delete_wait() -> Result<()
         let token = tokio_util::sync::CancellationToken::new();
         let task_token = token.clone();
         let task = tokio::spawn(async move {
+            delete_voice_progress(&task_bot, ChatId(42), MessageId(7), &Default::default()).await?;
             finish_voice_execution(
                 &task_bot,
                 ChatId(42),
                 42,
-                MessageId(7),
                 execution,
                 task_config,
                 &task_token,
@@ -323,6 +323,43 @@ async fn voice_answer_rechecks_sources_after_progress_delete_wait() -> Result<()
             "END_OF_TEST",
             "leak after {revoke}"
         );
+        server.abort();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn voice_progress_retries_only_an_unconfirmed_deletion() -> Result<()> {
+    for rejected in [false, true] {
+        let success = Reply::json(json!({"ok":true,"result":true}));
+        let replies = if rejected {
+            vec![
+                Reply {
+                    status: 400,
+                    body: json!({"ok":false,"error_code":400,"description":"Bad Request: message can't be deleted"}).to_string(),
+                    release: None,
+                },
+                success,
+            ]
+        } else {
+            vec![success]
+        };
+        let (bot, mut requests, server) = api(42, replies).await?;
+        let deleted = tokio::sync::Mutex::default();
+        let delete = || delete_voice_progress(&bot, ChatId(42), MessageId(7), &deleted);
+        let (first, retry) = tokio::join!(delete(), delete());
+        assert_eq!(first.is_err(), rejected);
+        retry?;
+        delete().await?;
+        let requests: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok()).collect();
+        assert_eq!(requests.len(), 1 + usize::from(rejected));
+        assert!(requests.iter().all(|request| {
+            request["method"]
+                .as_str()
+                .unwrap()
+                .contains("DeleteMessage")
+                && request["message_id"] == 7
+        }));
         server.abort();
     }
     Ok(())

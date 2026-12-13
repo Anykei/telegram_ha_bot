@@ -618,12 +618,20 @@ async fn handle_voice_message_inner(
             },
         )
         .await?;
-    crate::bot::utils::spawn_delayed_delete(
-        bot.clone(),
-        chat_id,
-        progress.id,
-        config.voice_stt_timeout_s + 10,
-    );
+    let progress_deleted = Arc::new(tokio::sync::Mutex::new(false));
+    let progress_id = progress.id;
+    let cleanup = progress_deleted.clone();
+    let cleanup_bot = bot.clone();
+    let cleanup_delay = StdDuration::from_secs(config.voice_stt_timeout_s + 10);
+    tokio::spawn(async move {
+        tokio::time::sleep(cleanup_delay).await;
+        if delete_voice_progress(&cleanup_bot, chat_id, progress_id, &cleanup)
+            .await
+            .is_err()
+        {
+            log::warn!("Voice progress deletion failed for {user_id}");
+        }
+    });
 
     let result = async {
         let pcm = tokio::select! {
@@ -755,16 +763,8 @@ async fn handle_voice_message_inner(
         let delivered = if token.is_cancelled() {
             Ok(())
         } else {
-            finish_voice_execution(
-                bot,
-                chat_id,
-                user_id,
-                progress.id,
-                execution,
-                config.clone(),
-                token,
-            )
-            .await
+            let _ = delete_voice_progress(bot, chat_id, progress_id, &progress_deleted).await;
+            finish_voice_execution(bot, chat_id, user_id, execution, config.clone(), token).await
         };
         if token.is_cancelled() {
             if let Some(id) = pending_id {
@@ -778,20 +778,34 @@ async fn handle_voice_message_inner(
     }
     .await;
 
-    let _ = bot.delete_message(chat_id, progress.id).await;
+    let _ = delete_voice_progress(bot, chat_id, progress_id, &progress_deleted).await;
     result
+}
+
+async fn delete_voice_progress(
+    bot: &Bot,
+    chat_id: ChatId,
+    progress_id: MessageId,
+    deleted: &tokio::sync::Mutex<bool>,
+) -> Result<(), RequestError> {
+    let mut deleted = deleted.lock().await;
+    if !*deleted {
+        *deleted = match bot.delete_message(chat_id, progress_id).await {
+            Ok(_) | Err(RequestError::Api(teloxide::ApiError::MessageToDeleteNotFound)) => true,
+            Err(error) => return Err(error),
+        };
+    }
+    Ok(())
 }
 
 async fn finish_voice_execution(
     bot: &Bot,
     chat_id: ChatId,
     user_id: u64,
-    progress_id: MessageId,
     execution: CommandExecution,
     config: Arc<AppConfig>,
     token: &tokio_util::sync::CancellationToken,
 ) -> Result<()> {
-    let _ = bot.delete_message(chat_id, progress_id).await;
     let allowed = tokio::select! {
         biased;
         _ = token.cancelled() => return Ok(()),
