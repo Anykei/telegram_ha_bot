@@ -56,6 +56,7 @@ struct WidgetSession {
     actions: HashMap<String, Payload>,
     index: usize,
     claimed: bool,
+    page_sync_pending: bool,
     anchor: Option<Payload>,
     origin: origin::Trail,
     origin_request: Option<Payload>,
@@ -78,6 +79,7 @@ impl WidgetSession {
             && matches!(self.view.payload, Payload::Home)
             && self.view.next_state.is_none()
             && !self.claimed
+            && !self.page_sync_pending
             && self.anchor.is_none()
             && self.origin_request.is_none()
             && self.list_navigation.is_none()
@@ -479,6 +481,7 @@ pub(super) async fn deliver(
             actions,
             index,
             claimed: false,
+            page_sync_pending: false,
             list_navigation: None,
             anchor: None,
             origin,
@@ -526,6 +529,89 @@ async fn answer_widget_retry(bot: &Bot, query: &CallbackQuery) -> Result<()> {
     )
     .await?;
     Ok(())
+}
+
+pub(super) fn widget_page_sync_pending(config: &AppConfig, user: u64, message: MessageId) -> bool {
+    config
+        .html_ui
+        .sessions
+        .get(&user)
+        .is_some_and(|session| session.message == message.0 && session.page_sync_pending)
+}
+
+/// Publish the latest acknowledged page under the same UI lock as navigation.
+pub(super) async fn sync_widget_page(
+    bot: &Bot,
+    config: &Arc<AppConfig>,
+    user: u64,
+    chat_id: ChatId,
+    message: MessageId,
+    cancellation: Option<&CancellationToken>,
+) -> Result<()> {
+    let Some((view, generation, page)) = config
+        .html_ui
+        .sessions
+        .get(&user)
+        .filter(|session| session.message == message.0 && session.page_sync_pending)
+        .map(|session| {
+            (
+                session.view.clone(),
+                session.generation.clone(),
+                session.pages[session.index].clone(),
+            )
+        })
+    else {
+        return Ok(());
+    };
+    if !config.sessions.get(&user).is_some_and(|session| {
+        session.last_menu_id == message.0 && session.ui_message_mode == UiMessageMode::Html
+    }) || !preferred(config, user).await
+        || !db::user::admission_is_current(user, &generation, &config.db).await?
+        || handlers::view_admission(&view, config, user, chat_id)
+            .await?
+            .is_none()
+        || cancellation.is_some_and(CancellationToken::is_cancelled)
+    {
+        return Ok(());
+    }
+    if handlers::ui_refresh_is_blocked(config, user) {
+        return Ok(());
+    }
+    let outcome = transport::call(
+        bot,
+        "editMessageWidgetData",
+        json!({"chat_id":chat_id.0,"message_id":message.0,"chat_data":page.json()?}),
+    )
+    .await;
+    if let Some(teloxide::RequestError::RetryAfter(retry_after)) = outcome
+        .as_ref()
+        .err()
+        .and_then(|error| error.downcast_ref())
+    {
+        handlers::block_user_ui_refresh(config, user, retry_after.chrono_duration());
+        return Ok(());
+    }
+    if let Some(mut session) = config.html_ui.sessions.get_mut(&user).filter(|session| {
+        session.message == message.0
+            && session.generation == generation
+            && session.pages[session.index].rev == page.rev
+            && session.pages[session.index].seq == page.seq
+    }) {
+        session.page_sync_pending = false;
+    }
+    match outcome {
+        Err(error)
+            if matches!(
+                error.downcast_ref(),
+                Some(teloxide::RequestError::Api(
+                    teloxide::ApiError::MessageNotModified
+                ))
+            ) =>
+        {
+            Ok(())
+        }
+        result => result.map(|_| ()),
+    }
 }
 
 async fn answer_widget_busy(
@@ -704,12 +790,35 @@ pub(super) async fn resolve_for_callback(
         let mut page = snapshot.pages[index].clone();
         page.seq = sequence();
         // Answer contains the same bounded page; no unrelated backend action is executed.
+        if page.json().is_err() {
+            drop(guard);
+            answer_widget_retry(bot, query).await?;
+            return Ok(None);
+        }
         transport::call(bot,"answerWidgetQuery",json!({"widget_query_id":&query.id.0[5..],"data":serde_json::to_string(&json!({"page":page}))?})).await?;
-        transport::call(bot,"editMessageWidgetData",json!({"chat_id":message.chat().id.0,"message_id":message.id().0,"chat_data":page.json()?})).await?;
-        if let Some(mut session) = config.html_ui.sessions.get_mut(&user) {
+        if let Some(mut session) = config.html_ui.sessions.get_mut(&user).filter(|session| {
+            session.message == message.id().0
+                && session.generation == snapshot.generation
+                && session.pages[session.index].rev == page.rev
+        }) {
             session.index = index;
             session.pages[index] = page;
+            session.page_sync_pending = true;
+            if !refresh_input && !stale {
+                session.anchor = None;
+            }
         }
+        let context = config
+            .sessions
+            .get(&user)
+            .map(|session| session.current_context.clone());
+        let result =
+            sync_widget_page(bot, config, user, message.chat().id, message.id(), None).await;
+        drop(guard);
+        if let Some(context) = context.filter(|_| handlers::ui_refresh_is_blocked(config, user)) {
+            crate::core::enqueue_view_refresh(config, user, message.id(), &context).await?;
+        }
+        result?;
         return Ok(None);
     }
     let selected = temperature::resolve(&snapshot.view, &snapshot.actions, parts[2]);

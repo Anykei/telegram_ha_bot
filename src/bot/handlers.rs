@@ -3422,6 +3422,35 @@ async fn refresh_current_view_inner(
     }
 
     let current_mode = config.sessions.get(&user_id).map(|s| s.ui_message_mode);
+    if current_mode == Some(UiMessageMode::Html)
+        && super::html_ui::widget_page_sync_pending(config, user_id, message_id)
+    {
+        let ui_lock = config.ui_lock_for(user_id);
+        let _guard = tokio::select! {
+            biased;
+            _ = token.cancelled() => return Ok(RefreshDisposition::Deferred),
+            guard = ui_lock.lock() => guard,
+        };
+        if !is_current_session(config, user_id, message_id, context) {
+            return Ok(RefreshDisposition::Complete);
+        }
+        let result = super::html_ui::sync_widget_page(
+            bot,
+            config,
+            user_id,
+            chat_id,
+            message_id,
+            Some(token),
+        )
+        .await;
+        if token.is_cancelled() {
+            return Ok(RefreshDisposition::Deferred);
+        }
+        result?;
+        if ui_refresh_is_blocked(config, user_id) {
+            return Ok(RefreshDisposition::Complete);
+        }
+    }
     let replace_restored_view = current_mode == Some(UiMessageMode::Unknown)
         || (current_mode == Some(UiMessageMode::Html)
             && (!config.html_ui.has_message(user_id, message_id.0)
@@ -4531,7 +4560,7 @@ async fn clear_ghost_session(config: &Arc<AppConfig>, user_id: u64) {
     }
 }
 
-fn block_user_ui_refresh(
+pub(super) fn block_user_ui_refresh(
     config: &Arc<AppConfig>,
     user_id: u64,
     retry_after: chrono::Duration,
@@ -4550,7 +4579,7 @@ fn block_user_ui_refresh(
     blocked_until
 }
 
-fn ui_refresh_is_blocked(config: &AppConfig, user_id: u64) -> bool {
+pub(super) fn ui_refresh_is_blocked(config: &AppConfig, user_id: u64) -> bool {
     config
         .sessions
         .get(&user_id)

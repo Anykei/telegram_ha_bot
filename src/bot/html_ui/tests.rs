@@ -1207,6 +1207,160 @@ async fn pagination_is_read_only_and_read_does_not_repeat_an_action() -> Result<
 }
 
 #[tokio::test]
+async fn acknowledged_widget_page_survives_rate_limiting_and_refresh() -> Result<()> {
+    use crate::bot::{router::control_tests::mock_telegram_edits, State};
+    use std::time::Duration;
+
+    let (mut config, ha) = config().await?;
+    Arc::get_mut(&mut config)
+        .unwrap()
+        .telegram_retry_after_extra_delay_s = 0;
+    let fake = FakeTelegram::new().await?;
+    let dialogue = handlers::MyDialogue::new(
+        teloxide::dispatching::dialogue::InMemStorage::new(),
+        ChatId(1),
+    );
+    config.active_dialogues.insert(1, dialogue.clone());
+    let mut view = router(
+        Payload::Personal(PersonalPayload::Settings),
+        1,
+        config.clone(),
+    )
+    .await?;
+    view.next_state = Some(State::PersonalQuietHours);
+    view.text.push_str(&"Дополнительные сведения. ".repeat(90));
+    handlers::send_new_view_inner(&fake.bot, ChatId(1), 1, view, config.clone(), None).await?;
+    let original = config.html_ui.sessions.get(&1).unwrap().clone();
+    assert!(original.pages.len() >= 3);
+    assert!(config.published_form_is_current(1));
+
+    let ack = (200, json!({"ok":true,"result":true}));
+    let (bot, initial) = mock_telegram_edits(vec![
+        ack.clone(),
+        (
+            429,
+            json!({"ok":false,"error_code":429,"description":"Too Many Requests",
+            "parameters":{"retry_after":1}}),
+        ),
+    ])
+    .await?;
+    let first_outcome = resolve(&bot, &query(&original, "p1"), &config).await;
+    let initial_calls = tokio::time::timeout(Duration::from_secs(3), initial).await???;
+    let acknowledged: Value = serde_json::from_str(initial_calls[0]["data"].as_str().unwrap())?;
+    assert_eq!(acknowledged["page"]["page"], 2);
+    assert_eq!(
+        config.html_ui.sessions.get(&1).unwrap().index,
+        1,
+        "429 cannot undo the ACK page"
+    );
+    assert!(first_outcome?.is_none());
+    assert_eq!(config.runtime_status.read().await.ui_refresh_queued, 1);
+
+    let (bot, next) = mock_telegram_edits(vec![ack]).await?;
+    assert!(resolve(&bot, &query(&original, "p2"), &config)
+        .await?
+        .is_none());
+    let next_calls = tokio::time::timeout(Duration::from_secs(3), next).await???;
+    let wanted: Value = serde_json::from_str(next_calls[0]["data"].as_str().unwrap())?;
+    assert_eq!(wanted["page"]["page"], 3);
+    assert_eq!(config.html_ui.sessions.get(&1).unwrap().index, 2);
+
+    let (bot, refreshed) =
+        mock_telegram_edits(vec![(200, json!({"ok":true,"result":true}))]).await?;
+    let (events, input) = tokio::sync::mpsc::channel(1);
+    let stop = CancellationToken::new();
+    let worker =
+        crate::core::spawn_notification_processor(input, bot, config.clone(), stop.clone());
+    let calls = tokio::time::timeout(Duration::from_secs(5), refreshed).await???;
+    stop.cancel();
+    drop(events);
+    tokio::time::timeout(Duration::from_secs(3), worker).await??;
+    assert!(calls[0]["method"]
+        .as_str()
+        .unwrap()
+        .contains("editMessageWidgetData"));
+    assert_eq!(calls[0]["message_id"], original.message);
+    let pushed: Value = serde_json::from_str(calls[0]["chat_data"].as_str().unwrap())?;
+    assert_eq!(pushed, wanted["page"]);
+    assert_eq!(config.html_ui.sessions.get(&1).unwrap().index, 2);
+    assert!(config.published_form_is_current(1));
+    assert!(matches!(
+        dialogue.get().await?,
+        Some(State::PersonalQuietHours)
+    ));
+    assert!(ha.calls.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn acknowledged_page_retry_does_not_consume_the_live_view_refresh() -> Result<()> {
+    use crate::bot::router::control_tests::mock_telegram_edits;
+    use std::time::Duration;
+
+    let (config, ha) = config().await?;
+    let fake = FakeTelegram::new().await?;
+    let card = Payload::Control(ControlPayload::DeviceControl { room: 1, device: 1 });
+    let mut view = router(card.clone(), 1, config.clone()).await?;
+    view.html_summary = Some("Дополнительные сведения. ".repeat(90));
+    handlers::send_new_view_inner(&fake.bot, ChatId(1), 1, view, config.clone(), None).await?;
+    let original = config.html_ui.sessions.get(&1).unwrap().clone();
+    assert!(original.pages.len() > 1);
+
+    let success = (200, json!({"ok":true,"result":true}));
+    let (bot, initial) = mock_telegram_edits(vec![
+        success.clone(),
+        (
+            429,
+            json!({"ok":false,"error_code":429,"description":"Too Many Requests",
+            "parameters":{"retry_after":1}}),
+        ),
+    ])
+    .await?;
+    assert!(resolve(&bot, &query(&original, "p1"), &config)
+        .await?
+        .is_none());
+    let initial_calls = tokio::time::timeout(Duration::from_secs(3), initial).await???;
+    let acknowledged: Value = serde_json::from_str(initial_calls[0]["data"].as_str().unwrap())?;
+    config
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .ui_refresh_blocked_until = None;
+    ha.states
+        .lock()
+        .unwrap()
+        .insert("light.living".into(), "on".into());
+
+    let (bot, requests) = mock_telegram_edits(vec![success.clone(), success]).await?;
+    handlers::refresh_current_view(
+        &bot,
+        &config,
+        1,
+        ChatId(1),
+        MessageId(original.message),
+        &card.to_string(),
+    )
+    .await?;
+    let calls = tokio::time::timeout(Duration::from_secs(3), requests).await???;
+    let pages = calls
+        .iter()
+        .map(|call| {
+            assert!(call["method"]
+                .as_str()
+                .unwrap()
+                .contains("editMessageWidgetData"));
+            assert_eq!(call["message_id"], original.message);
+            serde_json::from_str::<Value>(call["chat_data"].as_str().unwrap())
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert_eq!(pages[0], acknowledged["page"]);
+    assert_ne!(pages[1]["rev"], pages[0]["rev"]);
+    assert!(pages[1]["seq"].as_u64().unwrap() > pages[0]["seq"].as_u64().unwrap());
+    assert!(ha.calls.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn regrant_and_changed_resource_identity_invalidate_old_cards() -> Result<()> {
     let (config, _) = config().await?;
     let fake = FakeTelegram::new().await?;
