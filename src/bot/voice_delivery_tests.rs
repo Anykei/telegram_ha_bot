@@ -681,8 +681,19 @@ async fn cancel_voice_fixture_via_schema(config: &Arc<AppConfig>, user: u64) -> 
 
 #[tokio::test]
 async fn voice_cancel_after_conversation_post_delivers_the_accepted_receipt() -> Result<()> {
+    assert!(voice_receipt_after_conversation(false).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn voice_access_revoked_after_conversation_post_suppresses_the_receipt() -> Result<()> {
+    assert!(!voice_receipt_after_conversation(true).await?);
+    Ok(())
+}
+
+async fn voice_receipt_after_conversation(revoke_voice: bool) -> Result<bool> {
     let mut config = crate::test_support::config().await;
-    let user = config.root_user;
+    let user = 8_700_007;
     db::add_user(user, &config.db).await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let options = Arc::get_mut(&mut config).unwrap();
@@ -743,22 +754,25 @@ async fn voice_cancel_after_conversation_post_delivers_the_accepted_receipt() ->
             result = &mut ha => anyhow::bail!("HA fixture stopped before the Conversation POST: {:?}", result?),
         }
     }).await.context("Waiting for the Conversation POST")??;
-    cancel_voice_fixture_via_schema(&config, user).await?;
-    assert!(token.is_cancelled());
+    if revoke_voice {
+        assert!(!db::access::toggle_user_voice_access(user, &config.db).await?);
+        assert!(!token.is_cancelled());
+    } else {
+        cancel_voice_fixture_via_schema(&config, user).await?;
+        assert!(token.is_cancelled());
+    }
     assert!(!voice.is_finished());
     release.notify_one();
     tokio::time::timeout(StdDuration::from_secs(5), voice).await???;
-    assert!(
-        std::iter::from_fn(|| requests.try_recv().ok()).any(|request| {
-            request["chat_id"] == user
-                && request["text"]
-                    .as_str()
-                    .is_some_and(|text| text.contains("ACCEPTEDVOICERESULT"))
-        })
-    );
+    let received = std::iter::from_fn(|| requests.try_recv().ok()).any(|request| {
+        request["chat_id"] == user
+            && request["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("ACCEPTEDVOICERESULT"))
+    });
     ha.await??;
     telegram.abort();
-    Ok(())
+    Ok(received)
 }
 
 #[tokio::test]

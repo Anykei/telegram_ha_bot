@@ -655,9 +655,16 @@ async fn handle_voice_message_inner(
         if dispatch.attempted() && matches!(execution, CommandExecution::Done { .. }) {
             // The receipt belongs to the accepted request, even if navigation
             // cancelled this worker's view token while HA was responding.
-            if apply_command_execution(bot, chat_id, user_id, execution, config.clone())
-                .await
-                .is_err()
+            if deliver_command_execution(
+                bot,
+                chat_id,
+                user_id,
+                execution,
+                config.clone(),
+                CommandDelivery::AcceptedVoice,
+            )
+            .await
+            .is_err()
             {
                 log::warn!("Voice command receipt delivery failed for {user_id}");
             }
@@ -725,8 +732,15 @@ async fn finish_voice_execution(
         result = db::access::can_use_voice(user_id, user_id == config.root_user, &config.db) => result?,
     };
     if allowed {
-        apply_command_execution_cancellable(bot, chat_id, user_id, execution, config, Some(token))
-            .await?;
+        deliver_command_execution(
+            bot,
+            chat_id,
+            user_id,
+            execution,
+            config,
+            CommandDelivery::Interactive(Some(token)),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -762,19 +776,35 @@ async fn apply_command_execution(
     execution: CommandExecution,
     config: Arc<AppConfig>,
 ) -> Result<()> {
-    apply_command_execution_cancellable(bot, chat_id, user_id, execution, config, None).await
+    deliver_command_execution(
+        bot,
+        chat_id,
+        user_id,
+        execution,
+        config,
+        CommandDelivery::Interactive(None),
+    )
+    .await
 }
 
-/// The action has already completed. Cancellation here only suppresses its
-/// obsolete presentation; never cancel or replay the accepted HA operation.
-async fn apply_command_execution_cancellable(
+enum CommandDelivery<'a> {
+    Interactive(Option<&'a tokio_util::sync::CancellationToken>),
+    AcceptedVoice,
+}
+
+/// Cancellation here suppresses obsolete presentation after the action.
+async fn deliver_command_execution(
     bot: &Bot,
     chat_id: ChatId,
     user_id: u64,
     execution: CommandExecution,
     config: Arc<AppConfig>,
-    cancellation: Option<&tokio_util::sync::CancellationToken>,
+    delivery: CommandDelivery<'_>,
 ) -> Result<()> {
+    let cancellation = match delivery {
+        CommandDelivery::Interactive(cancellation) => cancellation,
+        CommandDelivery::AcceptedVoice => None,
+    };
     if cancellation.is_some_and(|token| token.is_cancelled()) {
         return Ok(());
     }
@@ -787,11 +817,25 @@ async fn apply_command_execution_cancellable(
             if chat_id.0 == user_id as i64
                 && super::view_access::sources_allowed(&displayed_resources, user_id, &config)
                     .await?
-                && db::user::admission_is_current(user_id, &admission_generation, &config.db)
-                    .await?
-                && !cancellation.is_some_and(|token| token.is_cancelled())
             {
-                bot.send_message(chat_id, message).await?;
+                let allowed = match delivery {
+                    CommandDelivery::Interactive(_) => {
+                        db::user::admission_is_current(user_id, &admission_generation, &config.db)
+                            .await?
+                    }
+                    CommandDelivery::AcceptedVoice => {
+                        db::access::can_receive_voice_result(
+                            user_id,
+                            user_id == config.root_user,
+                            &admission_generation,
+                            &config.db,
+                        )
+                        .await?
+                    }
+                };
+                if allowed && !cancellation.is_some_and(|token| token.is_cancelled()) {
+                    bot.send_message(chat_id, message).await?;
+                }
             }
         }
         CommandExecution::NeedsConfirmation { pending_id, .. } => {
@@ -1566,13 +1610,13 @@ async fn handle_command_callback(
                 return send_saved_command_receipt(bot, chat_id, user_id, id, generation, config)
                     .await;
             }
-            apply_command_execution_cancellable(
+            deliver_command_execution(
                 bot,
                 chat_id,
                 user_id,
                 execution,
                 config,
-                Some(token),
+                CommandDelivery::Interactive(Some(token)),
             )
             .await?;
         }
@@ -1591,13 +1635,13 @@ async fn handle_command_callback(
             match crate::core::commands::choose_target(user_id, id, target, &config).await {
                 Ok(execution) => {
                     if !token.is_cancelled() {
-                        apply_command_execution_cancellable(
+                        deliver_command_execution(
                             bot,
                             chat_id,
                             user_id,
                             execution,
                             config,
-                            Some(token),
+                            CommandDelivery::Interactive(Some(token)),
                         )
                         .await?;
                     }

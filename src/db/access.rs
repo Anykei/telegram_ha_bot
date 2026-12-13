@@ -76,6 +76,26 @@ pub async fn can_use_voice(user_id: u64, is_admin: bool, pool: &SqlitePool) -> R
     Ok(value.unwrap_or(1) != 0)
 }
 
+pub(crate) async fn can_receive_voice_result(
+    user_id: u64,
+    is_admin: bool,
+    admission: &str,
+    pool: &SqlitePool,
+) -> Result<bool> {
+    if !super::user::request_admission_matches(user_id, admission) {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM users u LEFT JOIN user_profiles p ON p.user_id = u.id
+         WHERE u.id = ?1 AND u.admission_generation = ?2 AND (?3 OR COALESCE(p.can_use_voice, 1) != 0))",
+    )
+    .bind(user_id as i64)
+    .bind(admission)
+    .bind(is_admin)
+    .fetch_one(pool)
+    .await?)
+}
+
 pub async fn toggle_user_voice_access(user_id: u64, pool: &SqlitePool) -> Result<bool> {
     sqlx::query(
         r#"
