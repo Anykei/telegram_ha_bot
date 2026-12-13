@@ -245,8 +245,8 @@ impl AppOptions {
             "event_refresh_min_interval_s must be greater than 0"
         );
         ensure!(
-            options.session_ttl_hours > 0,
-            "session_ttl_hours must be greater than 0"
+            session_expiration_cutoff(chrono::Utc::now(), options.session_ttl_hours).is_some(),
+            "session_ttl_hours must be positive and produce a representable expiration cutoff"
         );
         ensure!(
             options.telegram_retry_after_extra_delay_s <= 60,
@@ -318,6 +318,14 @@ fn default_background_maintenance_interval_s() -> u64 {
 
 fn default_event_refresh_min_interval_s() -> u64 {
     5
+}
+
+pub(crate) fn session_expiration_cutoff(
+    now: chrono::DateTime<chrono::Utc>,
+    ttl_hours: u64,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let hours = i64::try_from(ttl_hours).ok().filter(|&hours| hours > 0)?;
+    now.checked_sub_signed(chrono::TimeDelta::try_hours(hours)?)
 }
 
 fn default_session_ttl_hours() -> u64 {
@@ -404,6 +412,25 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_ttl_rejects_the_first_unrepresentable_expiration() {
+        let now = chrono::Utc::now();
+        let maximum = (now - chrono::DateTime::<chrono::Utc>::MIN_UTC).num_hours() as u64;
+        let options = |hours| {
+            AppOptions::from_json(
+                &serde_json::json!({"bot_token":"token", "root_user":42, "session_ttl_hours": hours})
+                    .to_string(),
+            )
+        };
+        assert_eq!(options(maximum).unwrap().session_ttl_hours, maximum);
+        for invalid in [0, maximum + 1, u64::MAX] {
+            assert!(options(invalid)
+                .unwrap_err()
+                .to_string()
+                .contains("session_ttl_hours"));
+        }
+    }
 
     #[test]
     fn extra_options_override_defaults_and_preserve_typed_values() {

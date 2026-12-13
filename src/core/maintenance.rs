@@ -201,8 +201,15 @@ async fn refresh_entities(
 }
 
 pub(crate) async fn cleanup_expired_sessions(config: &Arc<AppConfig>) {
-    let ttl_hours = i64::try_from(config.session_ttl_hours).unwrap_or(i64::MAX);
-    let cutoff = Utc::now() - ChronoDuration::hours(ttl_hours);
+    let Some(cutoff) =
+        crate::options::session_expiration_cutoff(Utc::now(), config.session_ttl_hours)
+    else {
+        error!(
+            "Cannot calculate session expiration cutoff for TTL {}h",
+            config.session_ttl_hours
+        );
+        return;
+    };
 
     let expired_user_ids: Vec<u64> = config
         .sessions
