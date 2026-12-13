@@ -171,6 +171,46 @@ async fn archive_delivery_reports_partial_success_and_keeps_source_files() -> Re
 }
 
 #[tokio::test]
+async fn failed_recording_compression_reports_a_localized_notice_without_paths() -> Result<()> {
+    let _pool_test = crate::core::cameras::NATIVE_POOL_TEST_LOCK.lock().await;
+    let config = camera_config(0).await?;
+    for (lang, expected) in [
+        (crate::i18n::Language::Ru, "Не удалось подготовить запись"),
+        (crate::i18n::Language::En, "Could not prepare the recording"),
+    ] {
+        db::set_user_language(42, lang, &config.db).await?;
+        let owner = crate::core::cameras::TemporaryMedia::new()?;
+        let path = owner.path();
+        std::fs::File::create(&path)?.set_len(TELEGRAM_STANDARD_UPLOAD_LIMIT_BYTES + 1)?;
+        let access = CameraDeliveryAccess::new(ChatId(42), 42, 1, &config).await?;
+        let (bot, server) =
+            crate::bot::router::control_tests::mock_telegram_edits(vec![(200, message(701))])
+                .await?;
+        assert!(
+            !send_camera_video_file(
+                &bot,
+                ChatId(42),
+                VideoSource::Temporary(owner),
+                "Recording",
+                None,
+                &access
+            )
+            .await?
+        );
+        let requests = tokio::time::timeout(StdDuration::from_secs(5), server).await???;
+        assert!(requests[0]["method"]
+            .as_str()
+            .unwrap()
+            .contains("SendMessage"));
+        let notice = requests[0]["text"].as_str().unwrap();
+        assert!(notice.starts_with(expected), "{notice}");
+        assert!(!notice.contains(path.to_string_lossy().as_ref()));
+        assert!(!notice.contains(".mp4"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn archive_video_stays_on_disk_until_telegram_request_finishes() -> Result<()> {
     let storage = crate::core::cameras::TemporaryMedia::new()?;
     let root = storage.path().parent().unwrap().to_path_buf();

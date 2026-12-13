@@ -3119,6 +3119,22 @@ async fn send_recording_all(
     Ok(outcome)
 }
 
+async fn send_video_upload_problem(
+    bot: &Bot,
+    chat_id: ChatId,
+    access: &CameraDeliveryAccess,
+    ru: &str,
+    en: &str,
+) -> Result<bool> {
+    let lang = db::get_user_language(access.user_id, &access.config.db)
+        .await?
+        .unwrap_or(access.config.default_language);
+    access.check().await?;
+    bot.send_message(chat_id, super::personal::words(lang, ru, en))
+        .await?;
+    Ok(false)
+}
+
 async fn send_camera_video_file(
     bot: &Bot,
     chat_id: ChatId,
@@ -3168,33 +3184,16 @@ async fn send_camera_video_file(
     let (send_path, send_size, media_owner) = if size > TELEGRAM_STANDARD_UPLOAD_LIMIT_BYTES {
         match prepare_telegram_compressed_video(source.clone()).await {
             Ok(Some((owner, size))) => (owner.path(), size, Some(owner)),
-            Ok(None) => {
-                access.check().await?;
-                bot.send_message(
-                    chat_id,
-                    format!(
-                        "Не могу отправить {}: файл {} больше лимита Telegram Bot API 50 MB, а сжатая копия тоже не поместилась.\n\nПуть: `{}`\n\nМожно уменьшить Max segment seconds или использовать локальный Telegram Bot API server.",
-                        caption,
-                        crate::bot::format::decimal_mb(size),
-                        path.display()
-                    ),
-                )
-                .await?;
-                return Ok(false);
-            }
+            Ok(None) => (path.clone(), size, None),
             Err(error) => {
-                access.check().await?;
-                bot.send_message(
-                    chat_id,
-                    format!(
-                        "Не удалось сжать {} для Telegram: {}\n\nИсходный файл: `{}`",
-                        caption,
-                        error,
-                        path.display()
-                    ),
-                )
-                .await?;
-                return Ok(false);
+                let diagnostic = crate::core::cameras::sanitize_camera_error(&error)
+                    .replace(path.to_string_lossy().as_ref(), "[recording]");
+                log::warn!("operation=recording_upload camera={} stage=compression result=failed reason={}", access.camera_id, db::sanitize_error(&diagnostic));
+                return send_video_upload_problem(
+                    bot, chat_id, access,
+                    "Не удалось подготовить запись для отправки. Выберите более короткую часть или обратитесь к администратору.",
+                    "Could not prepare the recording for upload. Choose a shorter part or contact the administrator.",
+                ).await;
             }
         }
     } else {
@@ -3202,18 +3201,18 @@ async fn send_camera_video_file(
     };
 
     if send_size > TELEGRAM_STANDARD_UPLOAD_LIMIT_BYTES {
-        access.check().await?;
-        bot.send_message(
+        log::info!(
+            "operation=recording_upload camera={} result=above_telegram_limit size={send_size}",
+            access.camera_id
+        );
+        return send_video_upload_problem(
+            bot,
             chat_id,
-            format!(
-                "Не могу отправить {}: файл {} больше лимита Telegram Bot API 50 MB.\n\nПуть: `{}`",
-                caption,
-                crate::bot::format::decimal_mb(send_size),
-                send_path.display()
-            ),
+            access,
+            "Запись превышает лимит Telegram в 50 МБ. Выберите более короткую часть записи.",
+            "The recording exceeds Telegram's 50 MB limit. Choose a shorter part of the recording.",
         )
-        .await?;
-        return Ok(false);
+        .await;
     }
 
     let caption = if media_owner.is_some() {
