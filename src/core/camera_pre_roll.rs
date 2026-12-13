@@ -3,6 +3,7 @@ use crate::models::AppConfig;
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dashmap::DashMap;
+use ffmpeg::packet::{Mut as _, Ref as _};
 use ffmpeg::{codec, encoder, format, media, Dictionary, Rational};
 use ffmpeg_next as ffmpeg;
 use log::{debug, error, info, warn};
@@ -55,7 +56,7 @@ struct PreRollBufferInner {
     parameters: Option<SharedCodecParameters>,
     input_time_base: Option<Rational>,
     fallback_packet_duration: i64,
-    packets: VecDeque<BufferedPacket>,
+    packets: VecDeque<Arc<BufferedPacket>>,
     bytes: usize,
     last_packet_at: Option<Instant>,
     last_error: Option<String>,
@@ -125,12 +126,22 @@ impl PreRollWriter {
         buffer.last_packet_at = None;
     }
 
-    fn push_packet(&self, packet: ffmpeg::Packet) {
+    fn push_packet(&self, mut packet: ffmpeg::Packet) -> Result<()> {
+        // Demuxed packets normally already have a reference-counted buffer.
+        // Normalize any borrowed payload on the native owner before locking.
+        let ptr = packet.as_mut_ptr();
+        if unsafe { (*ptr).buf.is_null() } {
+            let result = unsafe { ffmpeg::ffi::av_packet_make_refcounted(ptr) };
+            if result < 0 {
+                return Err(ffmpeg::Error::from(result))
+                    .context("Could not retain pre-roll packet");
+            }
+        }
         let Ok(mut buffer) = self.inner.lock() else {
-            return;
+            return Ok(());
         };
         if !buffer.active || packet.size() > buffer.max_bytes {
-            return;
+            return Ok(());
         }
         let now = Instant::now();
         let size = packet.size();
@@ -144,15 +155,16 @@ impl PreRollWriter {
             }
         }
         buffer.bytes += size;
-        buffer.packets.push_back(BufferedPacket {
+        buffer.packets.push_back(Arc::new(BufferedPacket {
             packet,
             captured_at: now,
             captured_wall_at: Utc::now(),
             size,
-        });
+        }));
         buffer.last_packet_at = Some(now);
         buffer.last_error = None;
         prune_buffer(&mut buffer, now);
+        Ok(())
     }
 
     fn mark_error(&self, error: &str) {
@@ -163,12 +175,6 @@ impl PreRollWriter {
             buffer.last_error = Some(error.to_owned());
         }
     }
-}
-
-struct SelectedPacket {
-    packet: ffmpeg::Packet,
-    captured_at: Instant,
-    captured_wall_at: DateTime<Utc>,
 }
 
 struct PreRollOwner {
@@ -407,7 +413,7 @@ impl CameraPreRollRegistry {
             self.archive_attempts
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
-        // Copy the selected packets before waiting for native capacity.
+        // Retain references to the selected packets before waiting for native capacity.
         // Buffer eviction or owner replacement cannot discard this accepted head.
         let (parameters, input_time_base, fallback_duration, packets, partial_from_cache) =
             self.select_packets(camera_id, seconds, trigger_at, end_at)?;
@@ -463,7 +469,7 @@ impl CameraPreRollRegistry {
         SharedCodecParameters,
         Rational,
         i64,
-        Vec<SelectedPacket>,
+        Vec<Arc<BufferedPacket>>,
         bool,
     )> {
         let buffer = self
@@ -505,11 +511,7 @@ impl CameraPreRollRegistry {
         let partial = first.captured_wall_at > requested_start_at;
         let packets = window
             .skip_while(|(index, _)| *index < start_index)
-            .map(|(_, packet)| SelectedPacket {
-                packet: packet.packet.clone(),
-                captured_at: packet.captured_at,
-                captured_wall_at: packet.captured_wall_at,
-            })
+            .map(|(_, packet)| Arc::clone(packet))
             .collect();
 
         Ok((
@@ -749,7 +751,7 @@ fn run_pre_roll_owner_once(
         if packet.stream() != input_stream_index {
             continue;
         }
-        writer.push_packet(packet);
+        writer.push_packet(packet)?;
     }
 
     Err(anyhow!("pre-roll owner stream ended"))
@@ -802,6 +804,18 @@ fn copy_codec_parameters(source: &codec::Parameters, target: &mut codec::Paramet
     Ok(())
 }
 
+fn reference_buffered_packet(source: &ffmpeg::Packet) -> Result<ffmpeg::Packet> {
+    let mut packet = ffmpeg::Packet::empty();
+    // The destination owns its header and side data. An AVBufferRef retains
+    // the same immutable payload so the ring and mux can outlive one another.
+    let result = unsafe { ffmpeg::ffi::av_packet_ref(packet.as_mut_ptr(), source.as_ptr()) };
+    if result < 0 {
+        return Err(ffmpeg::Error::from(result))
+            .context("Could not reference buffered pre-roll packet");
+    }
+    Ok(packet)
+}
+
 struct PacketWriteResult {
     duration_s: i64,
     packet_count: usize,
@@ -814,7 +828,7 @@ fn write_packets_to_mp4(
     parameters: SharedCodecParameters,
     input_time_base: Rational,
     fallback_packet_duration: i64,
-    packets: Vec<SelectedPacket>,
+    packets: Vec<Arc<BufferedPacket>>,
 ) -> Result<PacketWriteResult> {
     if packets.is_empty() {
         return Err(anyhow!("pre-roll packet list is empty"));
@@ -863,7 +877,7 @@ fn write_packets_to_mp4(
 
     for selected in packets {
         crate::core::cameras::check_native_cancelled()?;
-        let mut packet = selected.packet;
+        let mut packet = reference_buffered_packet(&selected.packet)?;
         if let Some(pts) = packet.pts() {
             packet.set_pts(Some(pts.saturating_sub(base_ts).max(0)));
         }
@@ -1010,12 +1024,12 @@ pub(crate) fn prepared_history_for_test(
             packet.set_dts(Some(index));
             packet.set_duration(1);
             let size = packet.size();
-            buffer.packets.push_back(BufferedPacket {
+            buffer.packets.push_back(Arc::new(BufferedPacket {
                 packet,
                 size,
                 captured_at: Instant::now() - Duration::from_secs((seconds - index) as u64),
                 captured_wall_at: trigger - ChronoDuration::seconds(seconds - index),
-            });
+            }));
             buffer.bytes += size;
         }
     }
@@ -1058,12 +1072,12 @@ mod tests {
                 if key {
                     packet.set_flags(ffmpeg::packet::Flags::KEY);
                 }
-                buffer.packets.push_back(BufferedPacket {
+                buffer.packets.push_back(Arc::new(BufferedPacket {
                     packet,
                     captured_at: clock + Duration::from_secs(index as u64),
                     captured_wall_at: wall + ChronoDuration::seconds(offset),
                     size: 1,
-                });
+                }));
                 buffer.bytes += 1;
             }
         }
@@ -1085,19 +1099,52 @@ mod tests {
     }
 
     #[test]
+    fn selected_packet_keeps_payload_and_has_its_own_mux_header() -> Result<()> {
+        let registry = buffered_jpeg_registry()?;
+        let now = Utc::now();
+        let (_, _, _, selected, _) = registry.select_packets(1, 1, now, now)?;
+        let first = &selected[0];
+        assert!(Arc::ptr_eq(
+            first,
+            registry
+                .buffers
+                .get(&1)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .packets
+                .front()
+                .unwrap()
+        ));
+
+        registry.new_writer(1)?;
+        assert_eq!(registry.stats().total_packets, 0);
+        let mut mux_packet = reference_buffered_packet(&first.packet)?;
+        assert_eq!(
+            mux_packet.data().unwrap().as_ptr(),
+            first.packet.data().unwrap().as_ptr()
+        );
+        assert_ne!(mux_packet.as_ptr(), first.packet.as_ptr());
+        mux_packet.set_pts(Some(1234));
+        mux_packet.set_dts(Some(1234));
+        assert_eq!((first.packet.pts(), first.packet.dts()), (Some(0), Some(0)));
+        Ok(())
+    }
+
+    #[test]
     fn live_quotas_shrink_existing_buffers_without_replacing_owners() -> Result<()> {
         let registry = CameraPreRollRegistry::new();
         registry.apply_limits(&[(1, 15)], 8 * MIB, 8 * MIB)?;
         let one = registry.new_writer(1)?;
         for _ in 0..8 {
-            one.push_packet(packet(MIB));
+            one.push_packet(packet(MIB))?;
         }
         assert_eq!(registry.stats().total_bytes, 8 * MIB);
         registry.apply_limits(&[(1, 15), (2, 15)], 8 * MIB, 8 * MIB)?;
         assert_eq!(one.limits().1, 4 * MIB);
         let two = registry.new_writer(2)?;
         for _ in 0..8 {
-            two.push_packet(packet(MIB));
+            two.push_packet(packet(MIB))?;
         }
         assert_eq!(registry.stats().total_bytes, 8 * MIB);
         registry.apply_limits(&[(1, 30), (2, 30)], 4 * MIB, 8 * MIB)?;
@@ -1105,9 +1152,9 @@ mod tests {
         assert_eq!(one.limits(), (35, 2 * MIB));
         one.configure(codec::Parameters::new(), Rational::new(1, 90000), 3000);
         assert_eq!(one.limits(), (35, 2 * MIB));
-        one.push_packet(packet(3 * MIB));
+        one.push_packet(packet(3 * MIB))?;
         assert_eq!(one.inner.lock().unwrap().bytes, 0);
-        one.push_packet(packet(MIB));
+        one.push_packet(packet(MIB))?;
         assert_eq!(one.inner.lock().unwrap().bytes, MIB);
         Ok(())
     }
@@ -1119,8 +1166,8 @@ mod tests {
         registry.apply_limits(&[(1, 15), (2, 15)], 2, 10)?;
         let one = registry.new_writer(1)?;
         let two = registry.new_writer(2)?;
-        one.push_packet(packet(1));
-        two.push_packet(packet(1));
+        one.push_packet(packet(1))?;
+        two.push_packet(packet(1))?;
         for total in [0, 1] {
             assert!(registry
                 .apply_limits(&[(1, 15), (2, 15), (3, 15)], total, 10)
@@ -1137,15 +1184,15 @@ mod tests {
         let registry = CameraPreRollRegistry::new();
         registry.apply_limits(&[(1, 15)], MIB, MIB)?;
         let old = registry.new_writer(1)?;
-        old.push_packet(packet(MIB));
+        old.push_packet(packet(MIB))?;
         let replacement = registry.new_writer(1)?;
         old.configure(codec::Parameters::new(), Rational::new(1, 1), 1);
-        old.push_packet(packet(MIB));
+        old.push_packet(packet(MIB))?;
         old.mark_error("old owner");
         assert_eq!(old.inner.lock().unwrap().bytes, 0);
         assert!(replacement.inner.lock().unwrap().last_error.is_none());
         registry.apply_limits(&[], MIB, MIB)?;
-        replacement.push_packet(packet(MIB));
+        replacement.push_packet(packet(MIB))?;
         assert_eq!(registry.stats().buffers, 0);
         assert_eq!(replacement.inner.lock().unwrap().bytes, 0);
         assert!(registry.new_writer(1).is_err());
@@ -1162,7 +1209,7 @@ mod tests {
             .map(|writer| {
                 thread::spawn(move || {
                     for _ in 0..1000 {
-                        writer.push_packet(packet(4096));
+                        writer.push_packet(packet(4096)).unwrap();
                     }
                 })
             })
@@ -1212,7 +1259,7 @@ mod tests {
             packet.set_pts(Some(index));
             packet.set_dts(Some(index));
             packet.set_duration(1);
-            writer.push_packet(packet);
+            writer.push_packet(packet)?;
         }
         Ok(registry)
     }
@@ -1240,7 +1287,7 @@ mod tests {
             let video = configure_pre_roll_input(&input, &writer)?;
             while let Some(packet) = cameras::read_packet(&mut input)? {
                 if packet.stream() == video {
-                    writer.push_packet(packet);
+                    writer.push_packet(packet)?;
                 }
             }
             drop(input);
@@ -1303,6 +1350,10 @@ mod tests {
             count, 3,
             "queued packet references must survive buffer replacement"
         );
+        drop(input);
+        let preview = crate::core::cameras::extract_owned_video_preview(queued_output).await?;
+        let image = image::load_from_memory(&preview)?;
+        assert_eq!((image.width(), image.height()), (16, 16));
         Ok(())
     }
 }
