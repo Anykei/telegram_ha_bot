@@ -5,6 +5,7 @@ use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 use super::models::View;
 use super::router::{AdminPayload, ControlPayload, DeviceCmd, Payload, RenderContext};
 use crate::core::action_results::{ActionResult, Outcome, TargetKind, TargetResult};
+use crate::core::climate_control::TemperatureDispatchUnknown;
 use crate::core::devices::DeviceDispatchAuthorization;
 use crate::db::{self, action_groups::ActionGroupCommand, ui_confirmations as pending};
 use crate::i18n::t;
@@ -668,12 +669,7 @@ async fn perform(
                     .await
                 {
                     Ok(Ok(_)) => Outcome::Sent,
-                    Ok(Err(error))
-                        if error.is::<crate::core::devices::CriticalConsentRequired>()
-                            || error.is::<crate::core::devices::DeviceTargetChanged>() =>
-                    {
-                        Outcome::Failed
-                    }
+                    Ok(Err(error)) if !error.is::<TemperatureDispatchUnknown>() => Outcome::Failed,
                     _ => Outcome::Unknown,
                 }
             } else {

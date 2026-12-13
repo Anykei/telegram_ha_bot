@@ -15,6 +15,7 @@ struct FakeHa {
     fail_read: AtomicBool,
     empty_history: AtomicBool,
     fail_write: AtomicBool,
+    next_write_error: Mutex<Option<anyhow::Error>>,
     fail_entity: Mutex<Option<String>>,
     stale_temperature: AtomicBool,
     pause_next_read: AtomicBool,
@@ -100,6 +101,9 @@ impl HomeAssistantClient for FakeHa {
         if self.pause_next_write.swap(false, Ordering::SeqCst) {
             self.write_started.notify_one();
             self.release_write.notified().await;
+        }
+        if let Some(error) = self.next_write_error.lock().unwrap().take() {
+            return Err(error);
         }
         anyhow::ensure!(
             !self.fail_write.load(Ordering::SeqCst)
