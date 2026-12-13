@@ -5,10 +5,10 @@ use crate::models::{AppConfig, NotificationData};
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use image::codecs::jpeg::JpegEncoder;
-use image::ColorType;
+use image::{ColorType, ImageFormat, ImageReader, Limits};
 use log::{debug, error, info, warn};
 use std::collections::{HashMap, HashSet};
-use std::io::ErrorKind;
+use std::io::{Cursor, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
@@ -1882,7 +1882,7 @@ async fn resolve_recording_path(config: &AppConfig, relative: &Path) -> Result<P
     Ok(parent.join(path.file_name().context("Recording path has no filename")?))
 }
 
-async fn read_recording_derivative(path: &Path) -> Result<Vec<u8>> {
+async fn read_recording_derivative(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
     use tokio::io::AsyncReadExt;
 
     let metadata = tokio::fs::symlink_metadata(path).await?;
@@ -1892,7 +1892,7 @@ async fn read_recording_derivative(path: &Path) -> Result<Vec<u8>> {
     );
     let file = tokio::fs::File::open(path).await?;
     let mut bytes = Vec::new();
-    file.take(crate::core::cameras::TELEGRAM_PHOTO_UPLOAD_LIMIT_BYTES as u64 + 1)
+    file.take(max_bytes as u64 + 1)
         .read_to_end(&mut bytes)
         .await?;
     Ok(bytes)
@@ -1901,15 +1901,20 @@ async fn read_recording_derivative(path: &Path) -> Result<Vec<u8>> {
 pub(crate) async fn recording_preview(config: &AppConfig, file_path: &str) -> Result<Vec<u8>> {
     let relative = preview_path_for_video(Path::new(file_path));
     let preview_path = resolve_recording_path(config, &relative).await?;
-    let writer =
-        match get_derivative_or_writer(config, file_path, "preview", &preview_path, |bytes| {
-            crate::core::cameras::check_telegram_photo(bytes).is_ok()
-        })
-        .await?
-        {
-            CachedDerivative::Bytes(bytes) => return Ok(bytes),
-            CachedDerivative::Writer(writer) => writer,
-        };
+    let writer = match get_derivative_or_writer(config, file_path, "preview", || async {
+        Ok(read_recording_derivative(
+            &preview_path,
+            crate::core::cameras::TELEGRAM_PHOTO_UPLOAD_LIMIT_BYTES,
+        )
+        .await
+        .ok()
+        .filter(|bytes| crate::core::cameras::check_telegram_photo(bytes).is_ok()))
+    })
+    .await?
+    {
+        CachedDerivative::Bytes(bytes) => return Ok(bytes),
+        CachedDerivative::Writer(writer) => writer,
+    };
     let result = FILE_WRITER
         .scope(writer.clone(), async {
             let (video_path, _) = recording_file_info(config, file_path).await?;
@@ -1937,20 +1942,16 @@ enum CachedDerivative {
     Writer(WriterLease),
 }
 
-async fn get_derivative_or_writer(
+async fn get_derivative_or_writer<ReadFuture>(
     config: &AppConfig,
     file_path: &str,
     kind: &str,
-    cache_path: &Path,
-    is_usable: impl Fn(&[u8]) -> bool,
-) -> Result<CachedDerivative> {
-    let read_cache = async || {
-        read_recording_derivative(cache_path)
-            .await
-            .ok()
-            .filter(|bytes| is_usable(bytes))
-    };
-    if let Some(bytes) = read_cache().await {
+    read_cache: impl Fn() -> ReadFuture + Send + Sync,
+) -> Result<CachedDerivative>
+where
+    ReadFuture: std::future::Future<Output = Result<Option<Vec<u8>>>> + Send,
+{
+    if let Some(bytes) = read_cache().await? {
         return Ok(CachedDerivative::Bytes(bytes));
     }
 
@@ -1958,7 +1959,7 @@ async fn get_derivative_or_writer(
         Ok(writer) => {
             // A previous writer may have published and released between our
             // cache miss and the database granting this lease.
-            if let Some(bytes) = read_cache().await {
+            if let Some(bytes) = read_cache().await? {
                 writer.finish().await?;
                 return Ok(CachedDerivative::Bytes(bytes));
             }
@@ -1969,14 +1970,14 @@ async fn get_derivative_or_writer(
             // producer can satisfy this request without another writer.
             tokio::time::timeout(StdDuration::from_secs(2), async {
                 loop {
-                    if let Some(bytes) = read_cache().await {
-                        return CachedDerivative::Bytes(bytes);
+                    if let Some(bytes) = read_cache().await? {
+                        return Ok(CachedDerivative::Bytes(bytes));
                     }
                     tokio::time::sleep(StdDuration::from_millis(50)).await;
                 }
             })
             .await
-            .map_err(|_| error)
+            .map_err(|_| error)?
         }
         Err(error) => Err(error),
     }
@@ -2015,7 +2016,11 @@ pub(crate) async fn cached_recording_preview(
     let relative = preview_path_for_video(Path::new(file_path));
     let read = async {
         let preview_path = resolve_recording_path(config, &relative).await?;
-        read_recording_derivative(&preview_path).await
+        read_recording_derivative(
+            &preview_path,
+            crate::core::cameras::TELEGRAM_PHOTO_UPLOAD_LIMIT_BYTES,
+        )
+        .await
     };
     match read.await {
         Ok(bytes) if crate::core::cameras::check_telegram_photo(&bytes).is_ok() => Ok(Some(bytes)),
@@ -2036,22 +2041,13 @@ pub(crate) async fn cached_recording_preview(
 pub(crate) async fn recording_thumbnail(config: &AppConfig, file_path: &str) -> Result<Vec<u8>> {
     let relative = thumbnail_path_for_video(Path::new(file_path));
     let thumbnail_path = resolve_recording_path(config, &relative).await?;
-    if let Ok(bytes) = read_recording_derivative(&thumbnail_path).await {
-        if is_usable_telegram_thumbnail(&bytes) {
-            return Ok(bytes);
-        }
+    let read_cache = || read_cached_recording_thumbnail(&thumbnail_path);
+    if let Some(bytes) = read_cache().await? {
+        return Ok(bytes);
     }
 
     let preview = recording_preview(config, file_path).await?;
-    let writer = match get_derivative_or_writer(
-        config,
-        file_path,
-        "thumbnail",
-        &thumbnail_path,
-        is_usable_telegram_thumbnail,
-    )
-    .await?
-    {
+    let writer = match get_derivative_or_writer(config, file_path, "thumbnail", read_cache).await? {
         CachedDerivative::Bytes(bytes) => return Ok(bytes),
         CachedDerivative::Writer(writer) => writer,
     };
@@ -2075,6 +2071,29 @@ pub(crate) async fn recording_thumbnail(config: &AppConfig, file_path: &str) -> 
         .await;
     writer.finish().await?;
     result
+}
+
+async fn read_cached_recording_thumbnail(path: &Path) -> Result<Option<Vec<u8>>> {
+    let Ok(bytes) = read_recording_derivative(path, TELEGRAM_THUMBNAIL_MAX_BYTES).await else {
+        return Ok(None);
+    };
+    if !is_telegram_thumbnail_size(&bytes)
+        || !bytes.starts_with(&[0xff, 0xd8])
+        || !bytes.ends_with(&[0xff, 0xd9])
+    {
+        return Ok(None);
+    }
+    crate::core::cameras::run_local_media_job(move || {
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(TELEGRAM_THUMBNAIL_MAX_SIDE);
+        limits.max_image_height = Some(TELEGRAM_THUMBNAIL_MAX_SIDE);
+        limits.max_alloc = Some(2 * 1024 * 1024);
+        let mut reader = ImageReader::with_format(Cursor::new(&bytes), ImageFormat::Jpeg);
+        reader.limits(limits);
+        let valid = reader.decode().is_ok();
+        Ok(valid.then_some(bytes))
+    })
+    .await
 }
 
 pub(crate) async fn first_cached_recording_preview(
@@ -2286,14 +2305,14 @@ fn encode_telegram_thumbnail(preview: &[u8]) -> Result<Vec<u8>> {
         )
         .context("failed to encode Telegram thumbnail")?;
     ensure!(
-        is_usable_telegram_thumbnail(&bytes),
+        is_telegram_thumbnail_size(&bytes),
         "Telegram thumbnail is too large: {} bytes",
         bytes.len()
     );
     Ok(bytes)
 }
 
-pub(crate) fn is_usable_telegram_thumbnail(bytes: &[u8]) -> bool {
+fn is_telegram_thumbnail_size(bytes: &[u8]) -> bool {
     !bytes.is_empty() && bytes.len() <= TELEGRAM_THUMBNAIL_MAX_BYTES
 }
 
@@ -2939,12 +2958,12 @@ mod tests {
 
     #[test]
     fn telegram_thumbnail_size_limits_are_enforced() {
-        assert!(!is_usable_telegram_thumbnail(&[]));
-        assert!(is_usable_telegram_thumbnail(&vec![
+        assert!(!is_telegram_thumbnail_size(&[]));
+        assert!(is_telegram_thumbnail_size(&vec![
             1;
             TELEGRAM_THUMBNAIL_MAX_BYTES
         ]));
-        assert!(!is_usable_telegram_thumbnail(&vec![
+        assert!(!is_telegram_thumbnail_size(&vec![
             1;
             TELEGRAM_THUMBNAIL_MAX_BYTES
                 + 1
@@ -4489,6 +4508,42 @@ mod ownership_tests {
             cached_recording_preview(&config, source).await?,
             Some(preview)
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn archive_thumbnail_replaces_corrupt_or_oversized_cached_jpeg() -> Result<()> {
+        let _pool_test = crate::core::cameras::NATIVE_POOL_TEST_LOCK.lock().await;
+        let (config, _owner, _session, _segment) = fixture(true).await?;
+        let source = "segment.mp4";
+        let mut preview = Vec::new();
+        JpegEncoder::new(&mut preview).encode(
+            &[80; 480 * 160 * 3],
+            480,
+            160,
+            ColorType::Rgb8.into(),
+        )?;
+        tokio::fs::write(recording_preview_path(&config, source), &preview).await?;
+        let thumbnail_path = recording_file_path(
+            &config,
+            thumbnail_path_for_video(Path::new(source))
+                .to_str()
+                .unwrap(),
+        );
+
+        for invalid in [vec![0xff, 0xd8, 0xff, 0xd9], preview] {
+            assert!(is_telegram_thumbnail_size(&invalid));
+            tokio::fs::write(&thumbnail_path, &invalid).await?;
+            assert!(read_cached_recording_thumbnail(&thumbnail_path)
+                .await?
+                .is_none());
+
+            let repaired = recording_thumbnail(&config, source).await?;
+            let image = image::load_from_memory_with_format(&repaired, ImageFormat::Jpeg)?;
+            assert!(image.width() <= 320 && image.height() <= 320);
+            assert_eq!(tokio::fs::read(&thumbnail_path).await?, repaired);
+            assert_eq!(recording_thumbnail(&config, source).await?, repaired);
+        }
         Ok(())
     }
 

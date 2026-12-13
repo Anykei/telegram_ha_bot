@@ -3254,17 +3254,7 @@ async fn send_camera_video_file(
 
 async fn recording_video_thumbnail(config: &Arc<AppConfig>, file_path: &str) -> Option<Vec<u8>> {
     match crate::core::camera_recording::recording_thumbnail(config, file_path).await {
-        Ok(bytes) if crate::core::camera_recording::is_usable_telegram_thumbnail(&bytes) => {
-            Some(bytes)
-        }
-        Ok(bytes) => {
-            log::debug!(
-                "Recording thumbnail skipped: path={}, size={} bytes",
-                file_path,
-                bytes.len()
-            );
-            None
-        }
+        Ok(bytes) => Some(bytes),
         Err(error) => {
             log::debug!(
                 "Recording thumbnail unavailable: path={}, error={:#}",
