@@ -21,6 +21,7 @@ pub struct RecordingSegment {
     pub created_at: DateTime<Utc>,
 }
 
+#[cfg(test)]
 pub async fn create_segment(
     session_id: i64,
     camera_id: i64,
@@ -28,7 +29,38 @@ pub async fn create_segment(
     duration_s: i64,
     pool: &SqlitePool,
 ) -> Result<i64> {
-    create_segment_inner(session_id, camera_id, segment_index, duration_s, None, pool).await
+    create_segment_inner(
+        session_id,
+        camera_id,
+        segment_index,
+        duration_s,
+        None,
+        false,
+        pool,
+    )
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("Recording session is no longer active"))
+}
+
+/// A live capture is admitted at this insert. A stop that wins the write
+/// boundary prevents a new part without revoking an already admitted writer.
+pub(crate) async fn create_live_segment(
+    session_id: i64,
+    camera_id: i64,
+    segment_index: i64,
+    duration_s: i64,
+    pool: &SqlitePool,
+) -> Result<Option<i64>> {
+    create_segment_inner(
+        session_id,
+        camera_id,
+        segment_index,
+        duration_s,
+        None,
+        true,
+        pool,
+    )
+    .await
 }
 
 pub(crate) async fn create_manual_segment(
@@ -44,9 +76,11 @@ pub(crate) async fn create_manual_segment(
         1,
         duration_s,
         Some(expected_size),
+        false,
         pool,
     )
-    .await
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("Recording session is no longer active"))
 }
 
 async fn create_segment_inner(
@@ -55,8 +89,9 @@ async fn create_segment_inner(
     segment_index: i64,
     duration_s: i64,
     expected_size: Option<i64>,
+    live: bool,
     pool: &SqlitePool,
-) -> Result<i64> {
+) -> Result<Option<i64>> {
     // A merge may extend retention while a writer waits for the pool. Read the
     // canonical deadline in the INSERT instead of trusting its earlier snapshot.
     let query = sqlx::query(
@@ -67,6 +102,8 @@ async fn create_segment_inner(
         SELECT id, ?, ?, ?, ?, 'recording', ?, expires_at
         FROM camera_recording_sessions
         WHERE id=? AND deleted_at IS NULL AND status IN ('queued','recording')
+          AND (? = 0 OR (status = 'recording' AND stop_requested = 0
+                         AND julianday(stop_after_at) > julianday('now')))
         "#,
     )
     .bind(camera_id)
@@ -74,18 +111,15 @@ async fn create_segment_inner(
     .bind(duration_s)
     .bind(expected_size)
     .bind(Utc::now())
-    .bind(session_id);
+    .bind(session_id)
+    .bind(live);
     let result = crate::db::log_slow_operation(
         "camera_recording_segments.create_segment",
         query.execute(pool),
     )
     .await?;
 
-    anyhow::ensure!(
-        result.rows_affected() == 1,
-        "Recording session is no longer active"
-    );
-    Ok(result.last_insert_rowid())
+    Ok((result.rows_affected() == 1).then(|| result.last_insert_rowid()))
 }
 
 #[derive(sqlx::FromRow)]

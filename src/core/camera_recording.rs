@@ -989,6 +989,12 @@ async fn run_recording_job(
         return Ok(());
     }
 
+    if !db::camera_recording_sessions::mark_recording(session.id, &config.db).await? {
+        db::camera_recording_sessions::mark_ready_if_due(session.id, Utc::now(), &config.db)
+            .await?;
+        return Ok(());
+    }
+
     let rule_id = session.rule_id.context("recording rule not found")?;
     let rule = db::camera_recording_rules::get_rule(rule_id, &config.db)
         .await?
@@ -1001,8 +1007,6 @@ async fn run_recording_job(
         "Camera recording session {} started: camera={} {}, rule={}, trigger={}",
         session.id, camera.id, camera.name, rule.id, session.trigger_summary
     );
-    db::camera_recording_sessions::mark_recording(session.id, &config.db).await?;
-
     *pre_roll_task = Some(spawn_pre_roll_attachment(
         config.clone(),
         camera.clone(),
@@ -1030,7 +1034,7 @@ async fn run_recording_job(
         }
 
         let now = Utc::now();
-        if current.stop_after_at <= now {
+        if current.stop_requested || current.stop_after_at <= now {
             // The transaction also checks that the newest pre-roll request
             // has completed an attempt and no native writer remains active.
             if db::camera_recording_sessions::mark_ready_if_due(session.id, Utc::now(), &config.db)
@@ -1050,14 +1054,17 @@ async fn run_recording_job(
             .max(1)
             .try_into()
             .unwrap_or(u32::MAX);
-        let segment_id = db::camera_recording_segments::create_segment(
+        let Some(segment_id) = db::camera_recording_segments::create_live_segment(
             session.id,
             session.camera_id,
             segment_index,
             i64::from(segment_duration),
             &config.db,
         )
-        .await?;
+        .await?
+        else {
+            continue;
+        };
 
         info!(
             "Camera recording segment {} started: session={}, camera={} {}, index={}, duration={}s",

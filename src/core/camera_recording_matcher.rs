@@ -230,6 +230,13 @@ async fn process_rule(
                 trigger_summary
             );
         }
+        db::camera_recording_sessions::SessionAction::SkippedStopping => {
+            log::debug!(
+                "Camera recording rule {} matched while camera {} was stopping",
+                rule.id,
+                rule.camera_id
+            );
+        }
     }
     Ok(())
 }
@@ -631,6 +638,108 @@ mod tests {
             .iter()
             .any(|session| session.error.as_deref() == Some("recording queue is closed")));
         assert_eq!(config.runtime_status.read().await.ha_rule_failures, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stopped_recording_keeps_its_admitted_part_without_accepting_another_event(
+    ) -> Result<()> {
+        use crate::db::{
+            camera_recording_segments as segments, camera_recording_sessions as sessions,
+        };
+
+        let (config, _, mut jobs) = matcher_config(false).await;
+        let (_, camera) = candidate(&config, "stopping", None).await?;
+        let mut next = event("off", "on");
+        process_event(config.clone(), &next).await?;
+        let job = jobs.try_recv()?;
+        assert!(sessions::mark_recording(job.session_id, &config.db).await?);
+        let part = segments::create_live_segment(job.session_id, camera, 1, 5, &config.db)
+            .await?
+            .unwrap();
+        segments::register_paths(part, &["recording.mp4".into()], &config.db).await?;
+        let writer = segments::begin_writer(part, "capture", &config.db).await?;
+        let original = sessions::get_session(job.session_id, &config.db)
+            .await?
+            .unwrap();
+
+        sessions::request_stop(job.session_id, &config.db).await?;
+        let stopped = sessions::get_session(job.session_id, &config.db)
+            .await?
+            .unwrap();
+        next.received_at += chrono::Duration::seconds(1);
+        process_event(config.clone(), &next).await?;
+        sessions::request_stop(job.session_id, &config.db).await?;
+        let unchanged = sessions::get_session(job.session_id, &config.db)
+            .await?
+            .unwrap();
+        assert!(jobs.try_recv().is_err());
+        assert!(unchanged.stop_requested);
+        assert_eq!(unchanged.last_event_at, original.last_event_at);
+        assert_eq!(unchanged.expires_at, original.expires_at);
+        assert_eq!(unchanged.trigger_summary, original.trigger_summary);
+        assert_eq!(unchanged.stop_after_at, stopped.stop_after_at);
+        assert!(
+            segments::create_live_segment(job.session_id, camera, 2, 5, &config.db)
+                .await?
+                .is_none()
+        );
+
+        segments::mark_ready(part, "recording.mp4", 1024, next.received_at, &config.db).await?;
+        sessions::mark_pre_roll_failure(job.session_id, 15, "no preceding history", &config.db)
+            .await?;
+        let rolled_back = stopped.stop_after_at - chrono::Duration::seconds(1);
+        assert!(!sessions::mark_ready_if_due(job.session_id, rolled_back, &config.db).await?);
+        segments::finish_writer(writer, &config.db).await?;
+        assert!(sessions::mark_ready_if_due(job.session_id, rolled_back, &config.db).await?);
+        let finished = sessions::get_session(job.session_id, &config.db)
+            .await?
+            .unwrap();
+        assert_eq!(finished.status, "ready");
+        let parts = segments::list_session_segments(job.session_id, &config.db).await?;
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].status, "ready");
+        assert_eq!(parts[0].size_bytes, Some(1024));
+
+        process_event(config.clone(), &next).await?;
+        assert_ne!(jobs.try_recv()?.session_id, job.session_id);
+        assert!(jobs.try_recv().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stopped_queued_recording_does_not_start_a_capture() -> Result<()> {
+        use crate::db::{
+            camera_recording_segments as segments, camera_recording_sessions as sessions,
+        };
+
+        let (config, _, mut jobs) = matcher_config(false).await;
+        let (_, camera) = candidate(&config, "stopped before start", None).await?;
+        let mut next = event("off", "on");
+        process_event(config.clone(), &next).await?;
+        let job = jobs.try_recv()?;
+        sessions::request_stop(job.session_id, &config.db).await?;
+        next.received_at += chrono::Duration::seconds(1);
+        process_event(config.clone(), &next).await?;
+        assert!(jobs.try_recv().is_err());
+        assert!(!sessions::mark_recording(job.session_id, &config.db).await?);
+        assert!(
+            segments::create_live_segment(job.session_id, camera, 1, 5, &config.db)
+                .await?
+                .is_none()
+        );
+        assert!(sessions::mark_ready_if_due(job.session_id, Utc::now(), &config.db).await?);
+        let finished = sessions::get_session(job.session_id, &config.db)
+            .await?
+            .unwrap();
+        assert_eq!(finished.status, "failed");
+        assert!(finished.started_at.is_none());
+        assert!(segments::list_session_segments(job.session_id, &config.db)
+            .await?
+            .is_empty());
+
+        process_event(config.clone(), &next).await?;
+        assert_ne!(jobs.try_recv()?.session_id, job.session_id);
         Ok(())
     }
 

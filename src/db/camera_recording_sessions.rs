@@ -543,6 +543,7 @@ pub enum SessionAction {
     Created(i64),
     Extended(i64),
     SkippedCooldown,
+    SkippedStopping,
     Dropped(i64),
 }
 
@@ -560,6 +561,7 @@ pub struct RecordingSession {
     pub first_event_at: DateTime<Utc>,
     pub last_event_at: DateTime<Utc>,
     pub stop_after_at: DateTime<Utc>,
+    pub stop_requested: bool,
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
     pub expires_at: DateTime<Utc>,
@@ -666,7 +668,7 @@ async fn start_or_extend_session_inner(
     let active = sqlx::query_as::<_, RecordingSession>(
         r#"
         SELECT id, event_group_id, rule_id, camera_id, extended_by_rule_ids, trigger_summary,
-               status, error, first_event_at, last_event_at, stop_after_at, started_at,
+               status, error, first_event_at, last_event_at, stop_after_at, stop_requested, started_at,
                completed_at, expires_at, notification_sent_at, deleted_at, created_at,
                pinned_at, pinned_by, pin_note, pre_roll_from, pre_roll_seconds,
                pre_roll_partial, pre_roll_warning, pre_roll_attempted_seconds, pre_roll_actual_seconds
@@ -686,6 +688,10 @@ async fn start_or_extend_session_inner(
     let stop_after_at = now + Duration::seconds(rule.tail_seconds);
 
     if let Some(active) = active {
+        if active.stop_requested {
+            tx.commit().await?;
+            return Ok(SessionAction::SkippedStopping);
+        }
         let stop_after_at = active.stop_after_at.max(stop_after_at);
         let expires_at = active
             .expires_at
@@ -796,7 +802,7 @@ pub async fn get_session(session_id: i64, pool: &SqlitePool) -> Result<Option<Re
     Ok(sqlx::query_as::<_, RecordingSession>(
         r#"
         SELECT id, event_group_id, rule_id, camera_id, extended_by_rule_ids, trigger_summary,
-               status, error, first_event_at, last_event_at, stop_after_at, started_at,
+               status, error, first_event_at, last_event_at, stop_after_at, stop_requested, started_at,
                completed_at, expires_at, notification_sent_at, deleted_at, created_at,
                pinned_at, pinned_by, pin_note, pre_roll_from, pre_roll_seconds,
                pre_roll_partial, pre_roll_warning, pre_roll_attempted_seconds, pre_roll_actual_seconds
@@ -828,7 +834,7 @@ pub async fn list_camera_sessions_filtered(
     let mut query = QueryBuilder::<Sqlite>::new(
         r#"
         SELECT id, event_group_id, rule_id, camera_id, extended_by_rule_ids, trigger_summary,
-               status, error, first_event_at, last_event_at, stop_after_at, started_at,
+               status, error, first_event_at, last_event_at, stop_after_at, stop_requested, started_at,
                completed_at, expires_at, notification_sent_at, deleted_at, created_at,
                pinned_at, pinned_by, pin_note, pre_roll_from, pre_roll_seconds,
                pre_roll_partial, pre_roll_warning, pre_roll_attempted_seconds, pre_roll_actual_seconds
@@ -919,7 +925,7 @@ pub async fn get_active_camera_session(
     Ok(sqlx::query_as::<_, RecordingSession>(
         r#"
         SELECT id, event_group_id, rule_id, camera_id, extended_by_rule_ids, trigger_summary,
-               status, error, first_event_at, last_event_at, stop_after_at, started_at,
+               status, error, first_event_at, last_event_at, stop_after_at, stop_requested, started_at,
                completed_at, expires_at, notification_sent_at, deleted_at, created_at,
                pinned_at, pinned_by, pin_note, pre_roll_from, pre_roll_seconds,
                pre_roll_partial, pre_roll_warning, pre_roll_attempted_seconds, pre_roll_actual_seconds
@@ -948,7 +954,7 @@ pub async fn list_active_sessions_for_cameras(
     let mut query = QueryBuilder::<Sqlite>::new(
         r#"
         SELECT id, event_group_id, rule_id, camera_id, extended_by_rule_ids, trigger_summary,
-               status, error, first_event_at, last_event_at, stop_after_at, started_at,
+               status, error, first_event_at, last_event_at, stop_after_at, stop_requested, started_at,
                completed_at, expires_at, notification_sent_at, deleted_at, created_at,
                pinned_at, pinned_by, pin_note, pre_roll_from, pre_roll_seconds,
                pre_roll_partial, pre_roll_warning, pre_roll_attempted_seconds, pre_roll_actual_seconds
@@ -979,7 +985,7 @@ pub async fn get_last_rule_session(
     Ok(sqlx::query_as::<_, RecordingSession>(
         r#"
         SELECT id, event_group_id, rule_id, camera_id, extended_by_rule_ids, trigger_summary,
-               status, error, first_event_at, last_event_at, stop_after_at, started_at,
+               status, error, first_event_at, last_event_at, stop_after_at, stop_requested, started_at,
                completed_at, expires_at, notification_sent_at, deleted_at, created_at,
                pinned_at, pinned_by, pin_note, pre_roll_from, pre_roll_seconds,
                pre_roll_partial, pre_roll_warning, pre_roll_attempted_seconds, pre_roll_actual_seconds
@@ -1045,12 +1051,13 @@ pub async fn count_failed_sessions_since(since: DateTime<Utc>, pool: &SqlitePool
     .await?)
 }
 
-pub async fn mark_recording(session_id: i64, pool: &SqlitePool) -> Result<()> {
+pub async fn mark_recording(session_id: i64, pool: &SqlitePool) -> Result<bool> {
     let query = sqlx::query(
         r#"
         UPDATE camera_recording_sessions
         SET status = 'recording', started_at = COALESCE(started_at, ?), error = CASE WHEN julianday('now')-julianday(first_event_at)>2.0/86400 THEN 'Recording started late; requested interval is only partially covered' ELSE NULL END
-        WHERE id = ? AND deleted_at IS NULL AND status IN ('queued','recording')
+        WHERE id = ? AND deleted_at IS NULL
+          AND (status = 'recording' OR (status = 'queued' AND stop_requested = 0))
         "#,
     )
     .bind(Utc::now())
@@ -1060,20 +1067,17 @@ pub async fn mark_recording(session_id: i64, pool: &SqlitePool) -> Result<()> {
         query.execute(pool),
     )
     .await?;
-    anyhow::ensure!(
-        result.rows_affected() == 1,
-        "Recording session no longer active"
-    );
-    Ok(())
+    Ok(result.rows_affected() == 1)
 }
 
 pub async fn request_stop(session_id: i64, pool: &SqlitePool) -> Result<()> {
     let query = sqlx::query(
         r#"
         UPDATE camera_recording_sessions
-        SET stop_after_at = ?
+        SET stop_after_at = MIN(stop_after_at, ?), stop_requested = 1
         WHERE id = ?
           AND deleted_at IS NULL
+          AND rule_id IS NOT NULL
           AND status IN ('queued', 'recording')
         "#,
     )
@@ -1111,9 +1115,10 @@ async fn mark_ready_if_due_inner(
         r#"
         UPDATE camera_recording_sessions
         SET status = CASE WHEN EXISTS(SELECT 1 FROM camera_recording_segments s WHERE s.session_id=camera_recording_sessions.id AND s.status='ready' AND s.deleted_at IS NULL) THEN 'ready' ELSE 'failed' END, completed_at = ?1, error = CASE WHEN EXISTS(SELECT 1 FROM camera_recording_segments s WHERE s.session_id=camera_recording_sessions.id AND s.status='ready' AND s.deleted_at IS NULL) THEN error ELSE 'recording interval expired without material' END
-        WHERE id = ?2 AND deleted_at IS NULL AND status = 'recording'
-          AND stop_after_at <= ?1
-          AND pre_roll_attempted_seconds >= pre_roll_seconds
+        WHERE id = ?2 AND deleted_at IS NULL
+          AND ((status = 'recording' AND (stop_requested != 0 OR stop_after_at <= ?1)
+                                    AND pre_roll_attempted_seconds >= pre_roll_seconds)
+               OR (status = 'queued' AND stop_requested != 0))
           AND NOT EXISTS(SELECT 1 FROM recording_writers w WHERE w.session_id=camera_recording_sessions.id)
         RETURNING id
         "#,
