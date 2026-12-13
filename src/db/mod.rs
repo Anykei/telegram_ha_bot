@@ -55,7 +55,16 @@ pub async fn init(db_path: &Path, migrations_dir: &Path) -> Result<SqlitePool> {
         migrations_dir.display()
     );
 
-    prepare_db_dir(db_path).context("Error preparing db dir")?;
+    // SQLite still treats a leading `file:` or the special name `:memory:`
+    // as a connection directive when SQLx is given a relative filename.
+    let db_path = if db_path.is_absolute() {
+        db_path.to_owned()
+    } else {
+        std::env::current_dir()
+            .context("Error resolving the database path")?
+            .join(db_path)
+    };
+    prepare_db_dir(&db_path).context("Error preparing db dir")?;
 
     let opts = SqliteConnectOptions::new()
         .filename(db_path)
@@ -234,17 +243,46 @@ mod tests {
 
     #[tokio::test]
     async fn database_reopens_literal_filenames_with_url_punctuation() -> Result<()> {
-        let root = std::env::temp_dir().join(format!(
-            "ha-literal-database-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap()
-        ));
-        for (index, name) in ["bot.db", "дом%20архив.db", "дом?архив.db"]
-            .into_iter()
-            .enumerate()
-        {
-            let path = root.join(name);
-            let pool = init(&path, Path::new("migrations")).await?;
+        const CHILD: &str = "TELEGRAM_HA_LITERAL_DATABASE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let root = std::env::temp_dir().join(format!(
+                "ha-literal-database-{}-{}",
+                std::process::id(),
+                chrono::Utc::now().timestamp_nanos_opt().unwrap()
+            ));
+            std::fs::create_dir(&root)?;
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "db::tests::database_reopens_literal_filenames_with_url_punctuation",
+                    "--nocapture",
+                ])
+                .current_dir(&root)
+                .env(CHILD, "1")
+                .output();
+            let cleanup = std::fs::remove_dir_all(&root);
+            let output = output?;
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            cleanup?;
+            return Ok(());
+        }
+
+        let migrations = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        let names = [
+            "bot.db",
+            "дом%20архив.db",
+            "дом?архив.db",
+            "file:configured.db",
+            ":memory:",
+        ];
+        for (index, name) in names.into_iter().enumerate() {
+            let path = Path::new(name);
+            let pool = init(path, &migrations).await?;
             let user = index as u64 + 42;
             add_user(user, &pool).await?;
             assert_eq!(
@@ -255,12 +293,11 @@ mod tests {
             );
             pool.close().await;
             assert!(path.is_file(), "Expected {}", path.display());
-            let reopened = init(&path, Path::new("migrations")).await?;
+            let reopened = init(path, &migrations).await?;
             assert!(user_exists(user, &reopened).await);
             reopened.close().await;
         }
-        assert_eq!(std::fs::read_dir(&root)?.count(), 3);
-        std::fs::remove_dir_all(root)?;
+        assert_eq!(std::fs::read_dir(".")?.count(), names.len());
         Ok(())
     }
 
