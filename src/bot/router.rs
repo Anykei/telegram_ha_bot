@@ -6516,15 +6516,9 @@ mod tests {
             .validate()
             .context("Error checking env variables.")?;
 
-        let db_pool = db::init(
-            &paths.db_url(),
-            paths
-                .migrations
-                .to_str()
-                .context("Путь к миграциям не валиден")?,
-        )
-        .await
-        .context("Error initializing database pool.")?;
+        let db_pool = db::init(&paths.database, &paths.migrations)
+            .await
+            .context("Error initializing database pool.")?;
 
         let ha_client: Arc<dyn ha::HomeAssistantClient> =
             Arc::new(ha::init(paths.ha_url.clone(), paths.ha_token.clone()));

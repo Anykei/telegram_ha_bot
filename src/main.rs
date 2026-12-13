@@ -89,7 +89,7 @@ async fn main() -> Result<()> {
     .context("Error checking env variables.")?;
     info!(
         "Startup config: db={}, migrations={}, ha_mock={}, default_language={:?}, voice_enabled={}, html_widgets_enabled={}, recording_storage={}, recording_parallel_jobs={}",
-        paths.db_url(),
+        paths.database.display(),
         paths.migrations.display(),
         options.ha_mock_enabled,
         options.default_language,
@@ -99,15 +99,9 @@ async fn main() -> Result<()> {
         options.camera_recording_max_parallel_jobs
     );
 
-    let db_pool = db::init(
-        &paths.db_url(),
-        paths
-            .migrations
-            .to_str()
-            .context("Путь к миграциям не валиден")?,
-    )
-    .await
-    .context("Error initializing database pool.")?;
+    let db_pool = db::init(&paths.database, &paths.migrations)
+        .await
+        .context("Error initializing database pool.")?;
     let new_root = !db::user_exists(options.root_user, &db_pool).await;
     db::add_user(options.root_user, &db_pool)
         .await

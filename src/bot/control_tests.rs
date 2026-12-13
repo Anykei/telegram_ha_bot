@@ -1606,7 +1606,7 @@ async fn concurrent_group_membership_toggles_record_both_transitions() -> anyhow
         std::process::id(),
         Utc::now().timestamp_nanos_opt().unwrap()
     ));
-    let pool = db::init(&format!("sqlite://{}", path.display()), "migrations").await?;
+    let pool = db::init(&path, std::path::Path::new("migrations")).await?;
     let mut config = crate::test_support::config().await;
     Arc::get_mut(&mut config).unwrap().db = pool.clone();
     db::add_user(1, &pool).await?;

@@ -845,8 +845,7 @@ async fn text_cannot_execute_during_a_form_transition() -> Result<()> {
     use super::telegram_message_tests;
 
     let path = telegram_message_tests::temporary_database();
-    let url = format!("sqlite://{}", path.display());
-    let config = telegram_message_tests::runtime(&url).await?;
+    let config = telegram_message_tests::runtime(&path).await?;
     let storage = InMemStorage::new();
     let user = config.root_user;
     db::add_user(user, &config.db).await?;

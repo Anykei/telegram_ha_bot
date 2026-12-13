@@ -1,7 +1,7 @@
 use super::*;
 use anyhow::Result;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const LAMP: &str = "light.floor_lamp";
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -14,8 +14,8 @@ pub(super) fn temporary_database() -> PathBuf {
     ))
 }
 
-pub(super) async fn runtime(url: &str) -> Result<Arc<AppConfig>> {
-    let pool = db::init(url, "migrations").await?;
+pub(super) async fn runtime(path: &Path) -> Result<Arc<AppConfig>> {
+    let pool = db::init(path, Path::new("migrations")).await?;
     let (events, _) = tokio::sync::mpsc::channel(16);
     let ha = Arc::new(crate::ha::mock::MockHa::open(pool.clone(), events).await?);
     ha.seed_inventory().await?;
@@ -92,8 +92,7 @@ pub(super) async fn reject_replay(
 #[tokio::test]
 async fn text_delivery_is_consumed_across_reopen_even_with_another_update_id() -> Result<()> {
     let path = temporary_database();
-    let url = format!("sqlite://{}", path.display());
-    let config = runtime(&url).await?;
+    let config = runtime(&path).await?;
     let storage = InMemStorage::new();
     assert_eq!(lamp_state(&config).await?, "off");
     dispatch_toggle(&config, &storage, toggle(41, 5)).await?;
@@ -104,7 +103,7 @@ async fn text_delivery_is_consumed_across_reopen_even_with_another_update_id() -
     config.finish_view_update(config.root_user, &view_token);
     config.db.close().await;
 
-    let config = runtime(&url).await?;
+    let config = runtime(&path).await?;
     let storage = InMemStorage::new();
     let admission = db::admission_generation(config.root_user, &config.db).await?;
     db::delete_user(config.root_user, &config.db).await?;
@@ -125,8 +124,7 @@ async fn text_delivery_is_consumed_across_reopen_even_with_another_update_id() -
 #[tokio::test]
 async fn interrupted_text_delivery_does_not_repeat_the_action_after_reopen() -> Result<()> {
     let path = temporary_database();
-    let url = format!("sqlite://{}", path.display());
-    let config = runtime(&url).await?;
+    let config = runtime(&path).await?;
     let started = Arc::new(tokio::sync::Notify::new());
     let (bot, server) = router::control_tests::mock_telegram_responses(
         vec![telegram_success()],
@@ -145,7 +143,7 @@ async fn interrupted_text_delivery_does_not_repeat_the_action_after_reopen() -> 
     server.abort();
     config.db.close().await;
 
-    let config = runtime(&url).await?;
+    let config = runtime(&path).await?;
     reject_replay(&config, &InMemStorage::new(), toggle(44, 8)).await?;
     assert_eq!(lamp_state(&config).await?, "on");
     config.db.close().await;

@@ -3,11 +3,12 @@ use crate::bot::router::{ControlPayload, DeviceCmd, Payload};
 use crate::models::UiMessageMode;
 use anyhow::Result;
 use serde_json::json;
+use std::path::Path;
 
 const THERMOSTAT: &str = "climate.bedroom";
 
-async fn runtime(url: &str) -> Result<(Arc<AppConfig>, Payload)> {
-    let pool = db::init(url, "migrations").await?;
+async fn runtime(path: &Path) -> Result<(Arc<AppConfig>, Payload)> {
+    let pool = db::init(path, Path::new("migrations")).await?;
     let (events, _) = tokio::sync::mpsc::channel(16);
     let ha = Arc::new(crate::ha::mock::MockHa::open(pool.clone(), events).await?);
     ha.seed_inventory().await?;
@@ -92,8 +93,7 @@ async fn redelivered_temperature_step_never_reaches_ha_twice_even_after_reopen()
         std::process::id(),
         chrono::Utc::now().timestamp_nanos_opt().unwrap()
     ));
-    let url = format!("sqlite://{}", path.display());
-    let (config, action) = runtime(&url).await?;
+    let (config, action) = runtime(&path).await?;
     let storage = InMemStorage::new();
     assert_eq!(target(&config).await?, 22.0);
     press(&config, &storage, &action, 17, "original-tap", true).await?;
@@ -105,7 +105,7 @@ async fn redelivered_temperature_step_never_reaches_ha_twice_even_after_reopen()
     config.climate_controls.shutdown().await?;
     config.db.close().await;
 
-    let (reopened, action) = runtime(&url).await?;
+    let (reopened, action) = runtime(&path).await?;
     let storage = InMemStorage::new();
     press(&reopened, &storage, &action, 17, "original-tap", false).await?;
     assert_eq!(target(&reopened).await?, 22.5);
@@ -121,8 +121,7 @@ async fn redelivered_temperature_step_never_reaches_ha_twice_even_after_reopen()
 async fn full_admission_tracker_rejects_before_claim_and_keeps_accepted_climate_receipt(
 ) -> Result<()> {
     let path = super::telegram_message_tests::temporary_database();
-    let url = format!("sqlite://{}", path.display());
-    let (config, action) = runtime(&url).await?;
+    let (config, action) = runtime(&path).await?;
     let storage = InMemStorage::new();
     db::user::with_test_admission_capacity(1, async {
         let occupied = db::user::reserve_admission_task().unwrap();

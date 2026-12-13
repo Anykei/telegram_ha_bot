@@ -13,7 +13,7 @@ async fn schedule_planner_skips_reserved_minutes_while_another_writer_is_active(
         std::process::id(),
         Utc::now().timestamp_nanos_opt().unwrap()
     ));
-    let pool = super::init(&format!("sqlite://{}", path.display()), "migrations").await?;
+    let pool = super::init(&path, std::path::Path::new("migrations")).await?;
     let mut config = crate::test_support::config().await;
     std::sync::Arc::get_mut(&mut config).unwrap().db = pool.clone();
     let full = action_groups::create_action_group("Lights", &pool).await?;

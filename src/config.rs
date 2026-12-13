@@ -66,10 +66,6 @@ impl EnvPaths {
 
         Ok(self)
     }
-
-    pub fn db_url(&self) -> String {
-        format!("sqlite://{}", self.database.to_string_lossy())
-    }
 }
 
 pub(crate) fn validate_migrations_directory(path: &Path) -> Result<()> {

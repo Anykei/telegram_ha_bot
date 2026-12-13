@@ -279,8 +279,7 @@ mod tests {
             std::process::id(),
             chrono::Utc::now().timestamp_nanos_opt().unwrap()
         ));
-        let url = format!("sqlite://{}", path.display());
-        let pool = crate::db::init(&url, "migrations").await?;
+        let pool = crate::db::init(&path, std::path::Path::new("migrations")).await?;
         crate::db::add_user(42, &pool).await?;
         let admission = crate::db::admission_generation(42, &pool).await?.unwrap();
         let (first, duplicate) = tokio::join!(
@@ -297,7 +296,7 @@ mod tests {
         assert!(!claim_telegram_callback(42, &admission, "new-after-revoke", &pool).await?);
         pool.close().await;
 
-        let reopened = crate::db::init(&url, "migrations").await?;
+        let reopened = crate::db::init(&path, std::path::Path::new("migrations")).await?;
         assert!(!claim_telegram_callback(42, &current, "same-delivery", &reopened).await?);
         assert!(claim_telegram_callback(42, &current, "new-after-revoke", &reopened).await?);
         let writer = reopened.begin_with("BEGIN IMMEDIATE").await?;

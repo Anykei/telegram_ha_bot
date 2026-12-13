@@ -109,8 +109,7 @@ async fn voice_replay_is_stopped_before_get_file() -> Result<()> {
     use crate::bot::{published_form_tests, telegram_message_tests};
 
     let path = telegram_message_tests::temporary_database();
-    let url = format!("sqlite://{}", path.display());
-    let config = telegram_message_tests::runtime(&url).await?;
+    let config = telegram_message_tests::runtime(&path).await?;
     let update = json!({
         "update_id": 45,
         "message": {
@@ -166,7 +165,7 @@ async fn voice_replay_is_stopped_before_get_file() -> Result<()> {
     server.abort();
     config.db.close().await;
 
-    let config = telegram_message_tests::runtime(&url).await?;
+    let config = telegram_message_tests::runtime(&path).await?;
     telegram_message_tests::reject_replay(&config, &InMemStorage::new(), update)
         .await
         .context("Replayed voice dispatch after reopen")?;
@@ -558,8 +557,7 @@ async fn voice_cancel_during_telegram_wait_prevents_dispatch() -> Result<()> {
     use crate::bot::telegram_message_tests;
     for show_transcript in [false, true] {
         let database = telegram_message_tests::temporary_database();
-        let url = format!("sqlite://{}", database.display());
-        let mut config = telegram_message_tests::runtime(&url).await?;
+        let mut config = telegram_message_tests::runtime(&database).await?;
         let user = config.root_user;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let options = Arc::get_mut(&mut config).unwrap();
@@ -911,8 +909,7 @@ async fn slash_cancel_disarms_a_published_voice_confirmation_before_its_claim() 
     use teloxide::types::InlineKeyboardButtonKind;
 
     let database = telegram_message_tests::temporary_database();
-    let config =
-        telegram_message_tests::runtime(&format!("sqlite://{}", database.display())).await?;
+    let config = telegram_message_tests::runtime(&database).await?;
     let user = config.root_user;
     let chat = ChatId(user as i64);
     db::add_user(user, &config.db).await?;
