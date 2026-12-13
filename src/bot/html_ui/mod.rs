@@ -135,6 +135,17 @@ impl HtmlUi {
         self.sessions.remove(&user);
         self.ranges.remove(&user);
     }
+    pub(crate) fn clear_menu(&self, user: u64, message: i32, generation: &str) {
+        if self
+            .sessions
+            .remove_if(&user, |_, session| {
+                session.message == message && session.generation == generation
+            })
+            .is_some()
+        {
+            self.ranges.remove(&user);
+        }
+    }
     pub fn clear(&self, user: u64) {
         self.clear_view(user);
         self.pending.clear(user);

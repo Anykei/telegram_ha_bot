@@ -91,8 +91,9 @@ pub async fn handle_command(
 ) -> Result<()> {
     let user_id = msg.from.as_ref().context("User missing")?.id.0;
     let chat_id = msg.chat.id;
-    let _form_transition = config.begin_form_transition(user_id, None, false);
-    config.cancel_view_update(user_id);
+    let form_transition = config.begin_form_transition(user_id, None, false);
+    let update = TrackedViewUpdate::new(&config, user_id, form_transition);
+    let token = &update.token;
     let cancelled_state = if matches!(cmd, Command::Cancel) {
         let generation = config
             .dialogue_generations
@@ -130,7 +131,7 @@ pub async fn handle_command(
 
     log::info!("Processing command {:?} for user {}", cmd, user_id);
 
-    match cmd {
+    let view = match cmd {
         Command::Ui | Command::Classic | Command::Html => {
             let mut payload = Payload::Personal(super::personal::PersonalPayload::Interface);
             let unavailable = matches!(cmd, Command::Html) && !config.html_ui.available();
@@ -166,67 +167,116 @@ pub async fn handle_command(
                     .into(),
                 );
             }
-            let message = config
-                .sessions
-                .get(&user_id)
-                .map(|s| MessageId(s.last_menu_id));
-            if let Some(message) = message {
-                update_view(&bot, chat_id, message, user_id, view, config.clone()).await?;
-            } else {
-                send_new_view(&bot, chat_id, user_id, view, config.clone()).await?;
-            }
+            view
         }
-        Command::Help => {
-            let view = router(Payload::Help, user_id, config.clone()).await?;
-            let message_id = config
-                .sessions
-                .get(&user_id)
-                .map(|s| MessageId(s.last_menu_id));
-            if let Some(message_id) = message_id {
-                update_view(&bot, chat_id, message_id, user_id, view, config.clone()).await?;
-            } else {
-                send_new_view(&bot, chat_id, user_id, view, config.clone()).await?;
-            }
-        }
+        Command::Help => router(Payload::Help, user_id, config.clone()).await?,
         Command::Cancel => {
             let payload = cancel_input_payload(&cancelled_state, user_id, &config).await?;
             db::command_choices::cancel_all(user_id, &config.db).await?;
             let mut view = router(payload, user_id, config.clone()).await?;
             view.next_state = None;
-            let message_id = config
-                .sessions
-                .get(&user_id)
-                .map(|s| MessageId(s.last_menu_id));
-            if let Some(message_id) = message_id {
-                update_view(&bot, chat_id, message_id, user_id, view, config.clone()).await?;
-            } else {
-                send_new_view(&bot, chat_id, user_id, view, config.clone()).await?;
-            }
+            view
         }
         Command::Start => {
             db::command_choices::cancel_all(user_id, &config.db).await?;
             {
                 let ui_lock = config.ui_lock_for(user_id);
-                let _guard = ui_lock.lock().await;
+                let _guard = tokio::select! {
+                    biased;
+                    _ = token.cancelled() => return Ok(()),
+                    guard = ui_lock.lock() => guard,
+                };
                 let generation = db::admission_generation(user_id, &config.db).await?;
-                let message = config
+                let anchor = config
                     .sessions
                     .get(&user_id)
-                    .map(|s| MessageId(s.last_menu_id));
-                if let (Some(generation), Some(message)) = (generation, message) {
+                    .filter(|s| s.last_menu_id > 0)
+                    .map(|s| (MessageId(s.last_menu_id), s.current_context.clone()));
+                if let (Some(generation), Some((message, context))) = (generation, anchor) {
                     let form = FormDelivery::capture(&config, user_id, &generation, Some(message));
+                    if token.is_cancelled() {
+                        return Ok(());
+                    }
+                    // Finish observing an issued delete even if newer navigation takes over.
                     let deleted = bot.delete_message(chat_id, message).await;
-                    form.observe(&deleted).await;
+                    // A lost response can leave the old menu gone as well.
+                    if deleted
+                        .as_ref()
+                        .err()
+                        .is_none_or(telegram_may_have_changed_view)
+                    {
+                        form.invalidate().await;
+                        retire_deleted_menu(&config, user_id, message, &context, &generation).await;
+                    }
                 }
             }
 
-            let view = router(Payload::Home, user_id, config.clone()).await?;
-            send_new_view(&bot, chat_id, user_id, view, config).await?;
+            if token.is_cancelled() {
+                return Ok(());
+            }
+            router(Payload::Home, user_id, config.clone()).await?
         }
+    };
+    let message = if matches!(cmd, Command::Start) {
+        None
+    } else {
+        config
+            .sessions
+            .get(&user_id)
+            .filter(|s| s.last_menu_id > 0)
+            .map(|s| MessageId(s.last_menu_id))
+    };
+    if let Some(message) = message {
+        update_view_cancellable(&bot, chat_id, message, user_id, view, config, Some(token)).await?;
+    } else {
+        send_new_view_cancellable(&bot, chat_id, user_id, view, config, Some(token)).await?;
     }
+    drop(update);
 
     let _ = bot.delete_message(chat_id, msg.id).await;
     Ok(())
+}
+
+// The caller holds the user's UI lock through the delete and this retirement.
+async fn retire_deleted_menu(
+    config: &AppConfig,
+    user_id: u64,
+    message: MessageId,
+    context: &str,
+    generation: &str,
+) {
+    let _lifecycle = config.admission_lifecycle.lock().await;
+    match db::user::admission_is_current(user_id, generation, &config.db).await {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            log::warn!("Could not recheck deleted menu admission for user {user_id}: {error}");
+            if !config
+                .dialogue_generations
+                .get(&user_id)
+                .is_some_and(|admission| admission.generation == generation)
+            {
+                return;
+            }
+        }
+    }
+    {
+        let Some(mut session) = config.sessions.get_mut(&user_id) else {
+            return;
+        };
+        if session.last_menu_id != message.0 || session.current_context != context {
+            return;
+        }
+        session.last_menu_id = -1;
+        session.current_context.clear();
+        session.ui_message_mode = UiMessageMode::Unknown;
+    }
+    config.html_ui.clear_menu(user_id, message.0, generation);
+    if let Err(error) =
+        db::user::retire_menu(user_id, message.0, context, generation, &config.db).await
+    {
+        log::warn!("Could not persist deleted menu retirement for user {user_id}: {error}");
+    }
 }
 
 fn mode_switch_payload(payload: Payload) -> Payload {
@@ -3324,7 +3374,7 @@ async fn refresh_current_view_inner(
     context: &str,
     token: &tokio_util::sync::CancellationToken,
 ) -> Result<RefreshDisposition> {
-    if !is_current_session(config, user_id, message_id, context) {
+    if message_id.0 <= 0 || !is_current_session(config, user_id, message_id, context) {
         log::debug!(
             "Skip stale refresh before render for user {} context {}",
             user_id,
@@ -3820,6 +3870,7 @@ async fn publish_form(
     Ok(())
 }
 
+#[cfg(test)]
 pub async fn update_view(
     bot: &Bot,
     chat_id: ChatId,
@@ -3931,6 +3982,17 @@ async fn update_view_observed(
             .get(&user_id)
             .map(|session| MessageId(session.last_menu_id))
             .unwrap_or(message_id);
+        // Navigation can have deleted the previous menu during the lock wait.
+        if message_id.0 <= 0 {
+            let sent =
+                send_new_view_inner(bot, chat_id, user_id, view, config, cancellation).await?;
+            if sent {
+                if let Some(delivered) = delivered.as_deref_mut() {
+                    *delivered = true;
+                }
+            }
+            return Ok(());
+        }
         // Some persisted routes only reveal their input state after rendering.
         let _form_transition =
             config.begin_form_transition(user_id, Some(message_id.0), view.next_state.is_some());
@@ -4523,6 +4585,7 @@ fn non_empty_image_or_placeholder(image: Option<&[u8]>, source: &str) -> Vec<u8>
     }
 }
 
+#[cfg(test)]
 async fn send_new_view(
     bot: &Bot,
     chat_id: ChatId,

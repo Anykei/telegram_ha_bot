@@ -226,9 +226,11 @@ async fn enqueue_refresh(
         };
         let now = Utc::now();
         let Some(target) = config.sessions.get(&user_id).and_then(|session| {
-            if expected.is_some_and(|(message_id, context)| {
-                session.last_menu_id != message_id.0 || session.current_context != context
-            }) {
+            if session.last_menu_id <= 0
+                || expected.is_some_and(|(message_id, context)| {
+                    session.last_menu_id != message_id.0 || session.current_context != context
+                })
+            {
                 return None;
             }
             Some(RefreshTarget {
@@ -811,6 +813,169 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(3), worker).await??;
         assert!(server.await??.is_empty());
         assert_eq!(refreshes.len(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queued_ha_refresh_waits_for_slash_start_and_discards_the_deleted_anchor(
+    ) -> anyhow::Result<()> {
+        use serde_json::json;
+
+        check_slash_start_retirement(json!({"ok":true,"result":true})).await?;
+        // Simulate an ambiguous response after Telegram accepted the request.
+        check_slash_start_retirement(json!({"ok":true,"result":{"unexpected":true}})).await
+    }
+
+    async fn check_slash_start_retirement(
+        delete_response: serde_json::Value,
+    ) -> anyhow::Result<()> {
+        use crate::bot::handlers::{handle_command, Command, MyDialogue};
+        use crate::bot::router::control_tests::mock_telegram_responses;
+        use crate::bot::State;
+        use crate::models::UiMessageMode;
+        use serde_json::json;
+        use teloxide::dispatching::dialogue::InMemStorage;
+        use tokio::sync::Notify;
+
+        let config = crate::test_support::config().await;
+        let last_seen = Utc::now();
+        for (user, mode) in [(42, UiMessageMode::Unknown), (43, UiMessageMode::Photo)] {
+            db::add_user(user, &config.db).await?;
+            let generation = db::admission_generation(user, &config.db).await?.unwrap();
+            let mut session = session_for(Payload::Home);
+            session.last_menu_id = user as i32;
+            session.ui_message_mode = mode;
+            session.last_seen_at = last_seen;
+            db::save_user_session(
+                user,
+                session.last_menu_id,
+                &session.current_context,
+                mode,
+                last_seen,
+                &generation,
+                &config.db,
+            )
+            .await?;
+            config.sessions.insert(user, session);
+        }
+        let generation = db::admission_generation(42, &config.db).await?.unwrap();
+        let delete_started = Arc::new(Notify::new());
+        let delete_release = Arc::new(Notify::new());
+        let (bot, start_requests) = mock_telegram_responses(
+            vec![
+                (200, delete_response),
+                (
+                    400,
+                    json!({"ok":false,"error_code":400,"description":"Bad Request: can't parse entities"}),
+                ),
+            ],
+            Some((delete_started.clone(), delete_release.clone())),
+        )
+        .await?;
+        let msg = serde_json::from_value(json!({"message_id":44,"date":1,
+            "from":{"id":42,"is_bot":false,"first_name":"Owner"},
+            "chat":{"id":42,"type":"private"},"text":"/start"}))?;
+        let dialogue = MyDialogue::new(InMemStorage::<State>::new(), ChatId(42));
+        let start = tokio::spawn(handle_command(
+            bot,
+            msg,
+            Command::Start,
+            config.clone(),
+            dialogue,
+        ));
+        tokio::time::timeout(Duration::from_secs(3), delete_started.notified()).await?;
+        let refreshes = &config.notification_delivery.refreshes;
+        assert!(enqueue_current_refresh(&config, 42).await?);
+        assert!(enqueue_current_refresh(&config, 43).await?);
+
+        let other_started = Arc::new(Notify::new());
+        let other_release = Arc::new(Notify::new());
+        let (bot, refresh_requests) = mock_telegram_responses(
+            vec![(
+                200,
+                json!({"ok":true,"result":{"message_id":43,"date":1,
+                "chat":{"id":43,"type":"private"},"photo":[{"file_id":"image",
+                    "file_unique_id":"image","width":1,"height":1}]}}),
+            )],
+            Some((other_started.clone(), other_release.clone())),
+        )
+        .await?;
+        let worker = tokio::spawn({
+            let config = config.clone();
+            async move { process_refreshes(bot, &config).await }
+        });
+        tokio::time::timeout(Duration::from_secs(3), other_started.notified()).await?;
+        let deferred_during_delete = refreshes.len();
+        other_release.notify_one();
+        delete_release.notify_one();
+        assert!(tokio::time::timeout(Duration::from_secs(3), start)
+            .await??
+            .is_err());
+        let nav_calls = tokio::time::timeout(Duration::from_secs(3), start_requests).await???;
+        assert!(nav_calls[0]["method"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("deletemessage"));
+        assert_eq!(nav_calls[0]["message_id"], 42);
+        assert!(nav_calls[1]["method"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("sendphoto"));
+        let refresh_calls =
+            tokio::time::timeout(Duration::from_secs(3), refresh_requests).await???;
+        assert!(refresh_calls[0]["multipart"]
+            .as_str()
+            .unwrap()
+            .contains("\r\n\r\n43\r\n"));
+
+        assert_eq!(
+            deferred_during_delete, 1,
+            "old Home refresh must wait for /start"
+        );
+        assert!(!enqueue_current_refresh(&config, 42).await?);
+        assert!(!db::get_all_active_sessions(&config.db)
+            .await?
+            .iter()
+            .any(|session| session.user_id == 42));
+        assert_eq!(
+            db::user_activity_at(42, &generation, &config.db).await?,
+            Some(last_seen)
+        );
+        refreshes.close();
+        tokio::time::timeout(Duration::from_secs(3), worker).await??;
+
+        // Navigation can select an anchor before its UI-lock wait and then
+        // encounter the retired menu. Its first request must create a new card.
+        let (bot, recovery) = mock_telegram_responses(
+            vec![(
+                200,
+                json!({"ok":true,"result":{"message_id":51,"date":1,
+                "chat":{"id":42,"type":"private"},"photo":[{"file_id":"image",
+                    "file_unique_id":"image","width":1,"height":1}]}}),
+            )],
+            None,
+        )
+        .await?;
+        let help = crate::bot::router::router(Payload::Help, 42, config.clone()).await?;
+        crate::bot::handlers::update_view_cancellable(
+            &bot,
+            ChatId(42),
+            MessageId(42),
+            42,
+            help,
+            config.clone(),
+            None,
+        )
+        .await?;
+        let calls = tokio::time::timeout(Duration::from_secs(3), recovery).await???;
+        assert!(calls[0]["method"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("sendphoto"));
+        assert_eq!(config.sessions.get(&42).unwrap().last_menu_id, 51);
         Ok(())
     }
 

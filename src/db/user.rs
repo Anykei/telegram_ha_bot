@@ -530,6 +530,26 @@ pub async fn admission_is_current(
     Ok(admission_generation(user_id, pool).await?.as_deref() == Some(generation))
 }
 
+pub(crate) async fn retire_menu(
+    user_id: u64,
+    message: i32,
+    context: &str,
+    generation: &str,
+    pool: &SqlitePool,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE users SET last_menu_id = -1, current_context = '', ui_message_mode = NULL
+         WHERE id = ? AND admission_generation = ? AND last_menu_id = ? AND current_context = ?",
+    )
+    .bind(user_id as i64)
+    .bind(generation)
+    .bind(message)
+    .bind(context)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 pub async fn clear_user_session(user_id: u64, pool: &SqlitePool) -> Result<()> {
     sqlx::query(
         "UPDATE users SET last_menu_id = -1, current_context = '', ui_message_mode = NULL, last_seen_at = NULL WHERE id = ?",
