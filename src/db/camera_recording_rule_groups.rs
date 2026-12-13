@@ -491,20 +491,22 @@ pub async fn list_rule_group_ids(rule_id: i64, pool: &SqlitePool) -> Result<Vec<
     .await?)
 }
 
-pub async fn rule_groups_enabled(rule_id: i64, pool: &SqlitePool) -> Result<bool> {
-    let disabled_count: i64 = sqlx::query_scalar(
+pub async fn rule_groups_enabled<'e>(
+    rule_id: i64,
+    executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
         r#"
-        SELECT COUNT(*)
+        SELECT NOT EXISTS (
+        SELECT 1
         FROM camera_recording_rule_group_items i
         JOIN camera_recording_rule_groups g ON g.id = i.group_id
-        WHERE i.rule_id = ? AND g.enabled = 0
+        WHERE i.rule_id = ? AND g.enabled = 0)
         "#,
     )
     .bind(rule_id)
-    .fetch_one(pool)
-    .await?;
-
-    Ok(disabled_count == 0)
+    .fetch_one(executor)
+    .await?)
 }
 
 #[cfg(test)]

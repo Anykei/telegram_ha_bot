@@ -92,7 +92,7 @@ async fn process_rule(
 
     if !db::camera_recording_rule_groups::rule_groups_enabled(rule.id, &config.db).await? {
         log::debug!(
-            "Camera recording rule {} skipped: all assigned groups are disabled",
+            "Camera recording rule {} skipped: an assigned group is disabled",
             rule.id
         );
         return Ok(());
@@ -235,6 +235,12 @@ async fn process_rule(
                 "Camera recording rule {} matched while camera {} was stopping",
                 rule.id,
                 rule.camera_id
+            );
+        }
+        db::camera_recording_sessions::SessionAction::SkippedDisabled => {
+            log::debug!(
+                "Camera recording rule {} skipped: current camera, rule or assigned group does not allow recording",
+                rule.id
             );
         }
     }
@@ -740,6 +746,114 @@ mod tests {
 
         process_event(config.clone(), &next).await?;
         assert_ne!(jobs.try_recv()?.session_id, job.session_id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disabled_camera_never_reaches_context_or_queue() -> Result<()> {
+        let (config, ha, mut jobs) = matcher_config(false).await;
+        let (_, disabled) = candidate(&config, "disabled", Some("binary_sensor.context")).await?;
+        let (_, enabled) = candidate(&config, "enabled", None).await?;
+        db::cameras::disable_camera(disabled, &config.db).await?;
+
+        process_event(config.clone(), &event("off", "on")).await?;
+
+        assert_eq!(jobs.try_recv()?.camera_id, enabled);
+        assert!(jobs.try_recv().is_err());
+        assert!(ha.reads.lock().unwrap().is_empty());
+        assert!(
+            db::camera_recording_sessions::list_camera_sessions(disabled, 10, &config.db)
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disabling_recording_during_context_blocks_creation_and_extension() -> Result<()> {
+        use crate::db::camera_recording_sessions as sessions;
+        use crate::db::{camera_recording_rule_groups as groups, camera_recording_rules as rules};
+
+        for change in [
+            "camera",
+            "rule",
+            "deleted rule",
+            "group",
+            "group membership",
+        ] {
+            for extending in [false, true] {
+                let (config, ha, mut jobs) = matcher_config(true).await;
+                let (rule_id, camera) =
+                    candidate(&config, "changing", Some("binary_sensor.context")).await?;
+                let (_, independent) = candidate(&config, "independent", None).await?;
+                let allowed_group = groups::create_group("still enabled", &config.db).await?;
+                let changed_group = groups::create_group("changed", &config.db).await?;
+                groups::add_rule_to_group(rule_id, allowed_group, &config.db).await?;
+                if change == "group" {
+                    groups::add_rule_to_group(rule_id, changed_group, &config.db).await?;
+                }
+                let trigger = event("off", "on");
+                let original = if extending {
+                    let rule = rules::get_rule(rule_id, &config.db).await?.unwrap();
+                    let sessions::SessionAction::Created(id) = sessions::start_or_extend_session(
+                        &rule,
+                        "existing",
+                        "existing",
+                        trigger.received_at - chrono::Duration::seconds(1),
+                        &config.db,
+                    )
+                    .await?
+                    else {
+                        panic!("expected a current session before {change}");
+                    };
+                    sessions::get_session(id, &config.db).await?
+                } else {
+                    None
+                };
+
+                let matcher = process_event(config.clone(), &trigger);
+                tokio::pin!(matcher);
+                tokio::select! {
+                    result = &mut matcher => panic!("context barrier bypassed for {change}: {result:?}"),
+                    _ = ha.started.notified() => {}
+                }
+                match change {
+                    "camera" => db::cameras::disable_camera(camera, &config.db).await?,
+                    "rule" => assert!(!rules::toggle_rule_enabled(rule_id, &config.db).await?),
+                    "deleted rule" => rules::soft_delete_rule(rule_id, &config.db).await?,
+                    "group" | "group membership" => {
+                        sqlx::query("UPDATE camera_recording_rule_groups SET enabled=0 WHERE id=?")
+                            .bind(changed_group)
+                            .execute(&config.db)
+                            .await?;
+                        if change == "group membership" {
+                            groups::add_rule_to_group(rule_id, changed_group, &config.db).await?;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                ha.release.notify_one();
+                matcher.await?;
+
+                assert_eq!(jobs.try_recv()?.camera_id, independent, "{change}");
+                assert!(jobs.try_recv().is_err(), "{change}");
+                let rows = sessions::list_camera_sessions(camera, 10, &config.db).await?;
+                if let Some(original) = original {
+                    assert_eq!(rows.len(), 1, "{change}");
+                    assert_eq!(rows[0].id, original.id);
+                    assert_eq!(rows[0].last_event_at, original.last_event_at, "{change}");
+                    assert_eq!(rows[0].stop_after_at, original.stop_after_at, "{change}");
+                    assert_eq!(rows[0].expires_at, original.expires_at, "{change}");
+                    assert_eq!(
+                        rows[0].trigger_summary, original.trigger_summary,
+                        "{change}"
+                    );
+                } else {
+                    assert!(rows.is_empty(), "{change}");
+                }
+                assert_eq!(config.runtime_status.read().await.ha_rule_failures, 0);
+            }
+        }
         Ok(())
     }
 

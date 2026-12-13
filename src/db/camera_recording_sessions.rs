@@ -544,6 +544,7 @@ pub enum SessionAction {
     Extended(i64),
     SkippedCooldown,
     SkippedStopping,
+    SkippedDisabled,
     Dropped(i64),
 }
 
@@ -664,6 +665,25 @@ async fn start_or_extend_session_inner(
     // Acquire the writer lock before reading the active session. A deferred
     // read transaction can otherwise fail to upgrade if finalization races it.
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+
+    // The condition snapshot may have been evaluated using HA state while
+    // the camera, rule or one of its assigned groups changed in SQLite.
+    let enabled: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM camera_recording_rules r
+         JOIN cameras c ON c.id = r.camera_id
+         WHERE r.id = ? AND r.camera_id = ? AND r.enabled != 0
+           AND r.deleted_at IS NULL AND c.enabled != 0)",
+    )
+    .bind(rule.id)
+    .bind(rule.camera_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !enabled
+        || !super::camera_recording_rule_groups::rule_groups_enabled(rule.id, &mut *tx).await?
+    {
+        tx.commit().await?;
+        return Ok(SessionAction::SkippedDisabled);
+    }
 
     let active = sqlx::query_as::<_, RecordingSession>(
         r#"
