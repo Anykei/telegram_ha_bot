@@ -200,7 +200,7 @@ pub async fn execute_action_group(
     actor: ActionActor,
     config: Arc<AppConfig>,
 ) -> Result<ActionExecutionResult> {
-    execute_action_group_with_targets(group_id, command, actor, config, None, None).await
+    execute_action_group_with_targets(group_id, command, actor, config, None, &[], None).await
 }
 
 pub(crate) async fn execute_action_group_with_targets(
@@ -209,6 +209,7 @@ pub(crate) async fn execute_action_group_with_targets(
     actor: ActionActor,
     config: Arc<AppConfig>,
     approved_targets: Option<&[i64]>,
+    approved_identities: &[(i64, String)],
     approved_critical_targets: Option<&[super::devices::CriticalConsent]>,
 ) -> Result<ActionExecutionResult> {
     // Interactive callers must explicitly carry the approved critical targets.
@@ -264,6 +265,25 @@ pub(crate) async fn execute_action_group_with_targets(
         ensure!(
             current == approved,
             "Состав группы или права изменились. Откройте группу заново."
+        );
+    }
+
+    // Older persisted reviews may have only device IDs. Every execution
+    // captures identities now, and newer reviews also bind the reviewed entities.
+    if !approved_identities.is_empty() {
+        let mut current = targets
+            .iter()
+            .map(|target| (target.device_id, target.entity_id.as_str()))
+            .collect::<Vec<_>>();
+        let mut approved = approved_identities
+            .iter()
+            .map(|(id, entity)| (*id, entity.as_str()))
+            .collect::<Vec<_>>();
+        current.sort_unstable();
+        approved.sort_unstable();
+        ensure!(
+            current == approved,
+            "Устройства группы изменились. Откройте группу заново."
         );
     }
 
@@ -346,14 +366,15 @@ pub(crate) async fn execute_action_group_with_targets(
                 continue;
             }
         }
-        // A group's policy may change while a previous member or Toggle's
-        // state read is awaiting HA. Keep this check at the dispatch boundary.
-        if !group_dispatch_allowed(group_id, is_admin, &config.db).await? {
+        // A previous HA request may outlast edits to the selected targets.
+        if !db::action_groups::member_dispatch_allowed(group_id, is_admin, target, &config.db)
+            .await?
+        {
             let outcome = TargetResult::new(
                 TargetKind::Device,
                 target.device_id,
                 Outcome::Failed,
-                Some("Group removed, paused or access revoked / Группа удалена, приостановлена или доступ отозван"),
+                Some("Group membership, access or device changed / Группа, доступ или устройство изменились"),
             );
             failed.push(outcome.clone());
             outcomes.push(outcome);

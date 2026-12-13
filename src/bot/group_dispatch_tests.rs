@@ -42,6 +42,223 @@ async fn barrier(notification: &tokio::sync::Notify) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn add_group_test_light(
+    config: &AppConfig,
+    ha: &FakeHa,
+    entity_id: &str,
+) -> anyhow::Result<i64> {
+    db::devices::sync_device(entity_id, "bedroom", entity_id, "light", &config.db).await?;
+    db::subscriptions::toggle_hidden(entity_id, &config.db).await?;
+    ha.states.lock().unwrap().push(entity(entity_id, "off"));
+    Ok(
+        sqlx::query_scalar("SELECT id FROM devices WHERE entity_id=?")
+            .bind(entity_id)
+            .fetch_one(&config.db)
+            .await?,
+    )
+}
+
+fn group_callback_replies(user: u64) -> Vec<(u16, serde_json::Value)> {
+    use serde_json::json;
+    vec![
+        (200, json!({"ok":true,"result":true})),
+        (
+            200,
+            json!({"ok":true,"result":{"message_id":7,"date":1,
+            "chat":{"id":user,"type":"private"},"text":"OK"}}),
+        ),
+    ]
+}
+
+async fn dispatch_group_callback(
+    config: &Arc<AppConfig>,
+    bot: &teloxide::Bot,
+    storage: &Arc<teloxide::dispatching::dialogue::InMemStorage<crate::bot::State>>,
+    user: u64,
+    update: u32,
+    action: Payload,
+) -> anyhow::Result<()> {
+    let update = serde_json::json!({"update_id":update,"callback_query":{
+        "id":format!("group-{update}"),"from":{"id":user,"is_bot":false,"first_name":"Owner"},
+        "chat_instance":"private","data":action.to_string(),
+        "message":{"message_id":7,"date":1,"chat":{"id":user,"type":"private"},"text":"Group"}
+    }});
+    assert!(crate::bot::published_form_tests::dispatch(config, bot, storage, update).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn classic_group_dispatch_skips_a_removed_member_and_keeps_the_approved_set(
+) -> anyhow::Result<()> {
+    use crate::db::action_groups::{self, ActionGroupItemsFilter};
+    use crate::models::UiMessageMode;
+    use teloxide::dispatching::dialogue::InMemStorage;
+
+    db::user::with_test_admission_capacity(8, async {
+        let (config, ha, group) = group_fixture().await?;
+        let third = add_group_test_light(&config, &ha, "light.third").await?;
+        let outsider = add_group_test_light(&config, &ha, "light.outside").await?;
+        action_groups::toggle_action_group_item(group, third, &config.db).await?;
+        let approved = action_groups::list_action_group_items(group, &config.db).await?;
+        assert_eq!(approved.len(), 3);
+        let user = 42;
+        let admin = config.root_user;
+        let view = open(&config, ControlPayload::ActionGroupDetail { group }).await?;
+        let action = generated_group_buttons(&view).remove(0);
+        let Payload::Control(ControlPayload::ConfirmAction { id }) = action else {
+            panic!("expected a persisted group action");
+        };
+        let action = Payload::Control(ControlPayload::ConfirmAction { id });
+        let admin_route = Payload::Admin(AdminPayload::ActionGroupItems {
+            group,
+            page: 0,
+            filter: ActionGroupItemsFilter::All,
+        });
+        for (chat, route) in [(user, view.payload), (admin, admin_route)] {
+            crate::core::update_user_state_with_mode(
+                &config,
+                chat,
+                7,
+                &route.to_string(),
+                UiMessageMode::Photo,
+            )
+            .await;
+        }
+
+        ha.pause_next_write.store(true, Ordering::SeqCst);
+        let storage = InMemStorage::new();
+        let (bot, receipt) = mock_telegram_edits(group_callback_replies(user)).await?;
+        dispatch_group_callback(&config, &bot, &storage, user, 101, action.clone()).await?;
+        barrier(&ha.write_started).await?;
+        assert_eq!(ha.calls.lock().unwrap()[0].1, approved[0].entity_id);
+
+        for (update, device) in [(102, approved[1].device_id), (103, outsider)] {
+            let (bot, edit) = mock_telegram_edits(group_callback_replies(admin)).await?;
+            dispatch_group_callback(
+                &config,
+                &bot,
+                &storage,
+                admin,
+                update,
+                Payload::Admin(AdminPayload::ToggleActionGroupItem {
+                    group,
+                    device,
+                    page: 0,
+                    filter: ActionGroupItemsFilter::All,
+                }),
+            )
+            .await?;
+            tokio::time::timeout(std::time::Duration::from_secs(5), edit).await???;
+        }
+        let now_selected = action_groups::list_action_group_items(group, &config.db).await?;
+        assert!(!now_selected
+            .iter()
+            .any(|target| target.device_id == approved[1].device_id));
+        assert!(now_selected
+            .iter()
+            .any(|target| target.device_id == outsider));
+
+        ha.release_write.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), receipt).await???;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            db::user::wait_admission_tasks(),
+        )
+        .await?;
+        let record = db::ui_confirmations::get(id, user, &config.db)
+            .await?
+            .unwrap();
+        let result: ActionResult = serde_json::from_str(&record.result_json.unwrap())?;
+        assert_eq!(result.outcome, Outcome::Partial);
+        assert_eq!(
+            result
+                .targets
+                .iter()
+                .map(|target| (target.id, target.outcome))
+                .collect::<Vec<_>>(),
+            vec![
+                (approved[0].device_id, Outcome::Sent),
+                (approved[1].device_id, Outcome::Failed),
+                (approved[2].device_id, Outcome::Sent),
+            ]
+        );
+        let (bot, replay) = mock_telegram_edits(group_callback_replies(user)).await?;
+        dispatch_group_callback(&config, &bot, &storage, user, 104, action).await?;
+        tokio::time::timeout(std::time::Duration::from_secs(5), replay).await???;
+        assert_eq!(
+            ha.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|call| call.1.clone())
+                .collect::<Vec<_>>(),
+            [approved[0].entity_id.clone(), approved[2].entity_id.clone()]
+        );
+        anyhow::Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn group_review_stays_bound_to_the_device_it_showed() -> anyhow::Result<()> {
+    let (config, ha, group) = group_fixture().await?;
+    let group_route = ControlPayload::ActionGroupDetail { group };
+    let original = generated_group_buttons(&open(&config, group_route.clone()).await?);
+    let Payload::Control(ControlPayload::ConfirmAction { id }) = original[0] else {
+        panic!("expected a persisted group action");
+    };
+    let stored = db::ui_confirmations::get(id, 42, &config.db)
+        .await?
+        .unwrap();
+    sqlx::query("UPDATE devices SET entity_id='light.replacement' WHERE id=4")
+        .execute(&config.db)
+        .await?;
+    ha.states
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .find(|state| state.entity_id == "light.second")
+        .unwrap()
+        .entity_id = "light.replacement".into();
+
+    let current = generated_group_buttons(&open(&config, group_route).await?);
+    assert!(original.iter().all(|button| !current.contains(button)));
+    let untouched = db::ui_confirmations::get(id, 42, &config.db)
+        .await?
+        .unwrap();
+    assert_eq!(untouched.action_json, stored.action_json);
+    router(original[0].clone(), 42, config.clone()).await?;
+    let outcome = db::ui_confirmations::get(id, 42, &config.db)
+        .await?
+        .unwrap();
+    let result: ActionResult = serde_json::from_str(outcome.result_json.as_deref().unwrap())?;
+    assert_eq!(result.outcome, Outcome::Failed);
+    assert!(ha.calls.lock().unwrap().is_empty());
+
+    let Payload::Control(ControlPayload::ConfirmAction { id }) = current[0] else {
+        panic!("expected a new bound group action");
+    };
+    let fresh = db::ui_confirmations::get(id, 42, &config.db)
+        .await?
+        .unwrap();
+    let mut legacy: serde_json::Value = serde_json::from_str(&fresh.action_json)?;
+    legacy.as_object_mut().unwrap().remove("displayed_devices");
+    let legacy_id = db::ui_confirmations::create(42, &legacy.to_string(), &config.db).await?;
+    router(
+        Payload::Control(ControlPayload::ConfirmAction { id: legacy_id }),
+        42,
+        config.clone(),
+    )
+    .await?;
+    let receipt = db::ui_confirmations::get(legacy_id, 42, &config.db)
+        .await?
+        .unwrap();
+    let result: ActionResult = serde_json::from_str(receipt.result_json.as_deref().unwrap())?;
+    assert_eq!(result.outcome, Outcome::Sent);
+    assert_eq!(ha.calls.lock().unwrap().len(), 2);
+    Ok(())
+}
+
 #[tokio::test]
 async fn group_button_stops_after_policy_revocation_and_preserves_partial_receipt(
 ) -> anyhow::Result<()> {

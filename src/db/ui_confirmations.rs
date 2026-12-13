@@ -116,6 +116,8 @@ fn reuse_key(action: &str) -> Result<String> {
     let critical = proposal
         .get("critical_targets")
         .and_then(serde_json::Value::as_array);
+    let action = proposal.get("action").unwrap_or(&proposal);
+    let binds_group = action.get("Group").is_some();
     let mut bindings = std::collections::BTreeSet::new();
     if let Some(sources) = proposal
         .get("displayed_devices")
@@ -131,13 +133,15 @@ fn reuse_key(action: &str) -> Result<String> {
             let Some(entity) = pair.get(1).and_then(serde_json::Value::as_str) else {
                 continue;
             };
-            if critical.is_some_and(|ids| ids.iter().any(|target| target.as_i64() == Some(id))) {
+            if binds_group
+                || critical.is_some_and(|ids| ids.iter().any(|target| target.as_i64() == Some(id)))
+            {
                 bindings.insert((id, entity));
             }
         }
     }
     Ok(serde_json::to_string(&serde_json::json!({
-        "action": proposal.get("action").unwrap_or(&proposal),
+        "action": action,
         "critical_targets": proposal.get("critical_targets").cloned().unwrap_or_else(|| serde_json::json!([])),
         "critical_bindings": bindings,
     }))?)

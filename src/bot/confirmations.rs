@@ -715,6 +715,7 @@ async fn perform(
                 crate::core::action_groups::ActionActor::User(ctx.user_id),
                 ctx.config.clone(),
                 Some(&targets),
+                displayed_devices,
                 Some(&consents),
             )
             .await?;

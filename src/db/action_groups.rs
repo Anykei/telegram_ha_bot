@@ -394,6 +394,27 @@ pub async fn list_action_group_items(
     .await?)
 }
 
+pub(crate) async fn member_dispatch_allowed(
+    group_id: i64,
+    is_admin: bool,
+    target: &ActionGroupDevice,
+    pool: &SqlitePool,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM action_groups g
+            JOIN action_group_items i ON i.group_id = g.id
+            JOIN devices d ON d.id = i.device_id
+            WHERE g.id = ?1 AND g.enabled = 1 AND (?2 OR g.access_scope = 'all_users')
+              AND d.id = ?3 AND d.entity_id = ?4 AND d.room_id IS ?5 AND COALESCE(d.archived, 0) = 0
+              AND COALESCE(NULLIF(TRIM(d.device_domain), ''),
+                  CASE WHEN instr(d.entity_id, '.') > 0 THEN substr(d.entity_id, 1, instr(d.entity_id, '.') - 1) ELSE '' END
+              ) = ?6
+        )",
+    ).bind(group_id).bind(is_admin).bind(target.device_id).bind(&target.entity_id)
+        .bind(target.room_id).bind(&target.device_domain).fetch_one(pool).await?)
+}
+
 pub async fn list_action_group_device_candidates(
     group_id: i64,
     pool: &SqlitePool,
