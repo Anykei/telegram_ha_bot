@@ -3745,26 +3745,37 @@ mod ownership_tests {
             "failed"
         );
         assert!(recovery.pending.is_empty());
-        let resumed = tokio::spawn(process_recording_job(bot, config.clone(), next.clone()));
-        let next_parts = tokio::time::timeout(StdDuration::from_secs(4), async {
-            loop {
-                let ready = segments::list_ready_segments(next.session_id, &config.db).await?;
-                if !ready.is_empty() {
-                    return Ok::<_, anyhow::Error>(ready);
-                }
-                tokio::time::sleep(StdDuration::from_millis(5)).await;
-            }
-        })
+        // Stop the fixture on the first resumed publication. The stop takes
+        // effect in that transaction, before the worker can admit another part.
+        // SQLite triggers cannot bind parameters. The catalog ID is an i64.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            r#"
+            CREATE TRIGGER stop_resumed_recording AFTER UPDATE OF status ON camera_recording_segments
+            WHEN NEW.session_id = {} AND NEW.segment_index > 0
+              AND OLD.status = 'recording' AND NEW.status = 'ready'
+            BEGIN
+                UPDATE camera_recording_sessions SET stop_requested = 1 WHERE id = NEW.session_id;
+            END
+            "#,
+            next.session_id
+        )))
+        .execute(&config.db)
+        .await?;
+        let next_id = next.session_id;
+        tokio::time::timeout(
+            StdDuration::from_secs(5),
+            process_recording_job(bot, config.clone(), next),
+        )
         .await??;
-        sqlx::query("UPDATE camera_recording_sessions SET stop_after_at=? WHERE id=?")
-            .bind(Utc::now())
-            .bind(next.session_id)
-            .execute(&config.db)
-            .await?;
-        tokio::time::timeout(StdDuration::from_secs(5), resumed).await???;
-        assert!(
-            recording_file_path(&config, next_parts[0].file_path.as_deref().unwrap()).is_file()
-        );
+
+        let resumed = sessions::get_session(next_id, &config.db).await?.unwrap();
+        assert!(resumed.stop_requested);
+        assert_eq!(resumed.status, "ready");
+        let next_parts = segments::list_ready_segments(next_id, &config.db).await?;
+        assert_eq!(next_parts.len(), 1);
+        let next_path = next_parts[0].file_path.as_deref().unwrap();
+        assert!(recording_file_path(&config, next_path).is_file());
+        wait_for_derivatives(next_path).await?;
         assert!(retry_pending_recording_deletes(&config).await?);
         assert_eq!(tokio::fs::read(&file).await?, captured);
         assert_eq!(
