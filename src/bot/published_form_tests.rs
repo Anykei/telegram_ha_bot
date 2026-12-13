@@ -304,6 +304,129 @@ async fn rejected_replacement_keeps_the_form_and_uncertain_replacement_suspends_
     Ok(())
 }
 
+#[tokio::test]
+async fn rejected_slash_cancel_disarms_the_visible_temperature_form() -> Result<()> {
+    let (config, storage, form) = temperature_menu().await?;
+    open_temperature_form(&config, &storage, 8751, form.clone()).await?;
+    let rejected = (
+        400,
+        json!({"ok":false,"error_code":400,"description":"Bad Request: can't parse entities"}),
+    );
+    let edit_started = Arc::new(tokio::sync::Notify::new());
+    let release_edit = Arc::new(tokio::sync::Notify::new());
+    let (bot, cancelled) = router::control_tests::mock_telegram_responses(
+        vec![rejected.clone(), rejected],
+        Some((edit_started.clone(), release_edit.clone())),
+    )
+    .await?;
+    let cancel = dispatch(&config, &bot, &storage, text(8752, "/cancel"));
+    tokio::pin!(cancel);
+    tokio::select! {
+        outcome = &mut cancel => anyhow::bail!("Cancel did not reach Telegram: {outcome:?}"),
+        started = tokio::time::timeout(Duration::from_secs(5), edit_started.notified()) => started?,
+    }
+    let closed_before_reply = !config.published_form_is_current(config.root_user);
+    release_edit.notify_one();
+    assert!(cancel.await.is_err());
+
+    let requests = tokio::time::timeout(Duration::from_secs(5), cancelled).await???;
+    assert!(requests[0]["method"]
+        .as_str()
+        .unwrap()
+        .to_ascii_lowercase()
+        .contains("editmessage"));
+    assert!(requests[1]["method"]
+        .as_str()
+        .unwrap()
+        .to_ascii_lowercase()
+        .contains("sendphoto"));
+    assert_eq!(
+        config
+            .sessions
+            .get(&config.root_user)
+            .unwrap()
+            .current_context,
+        form.to_string()
+    );
+
+    let (bot, input) =
+        router::control_tests::mock_telegram_edits(vec![temperature_card_reply()]).await?;
+    let routed = dispatch(&config, &bot, &storage, text(8753, "23")).await?;
+    wait_for_publication(&config).await?;
+    let temperature = bedroom_temperature(&config).await?;
+    input.abort();
+    config.climate_controls.shutdown().await?;
+    assert_eq!(
+        (closed_before_reply, routed, temperature),
+        (true, false, Some(22.0)),
+        "a rejected redraw cannot rearm the old form",
+    );
+    open_temperature_form(&config, &storage, 8754, form).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_slash_cancel_preserves_the_schedule_draft_for_explicit_resume() -> Result<()> {
+    use crate::bot::schedule_drafts::SchedulePayload;
+    use crate::db::action_groups::{ActionScheduleCommand, ActionTargetRef};
+
+    let (config, storage, _) = temperature_menu().await?;
+    let user = config.root_user;
+    let group = db::action_groups::create_action_group("Evening", &config.db).await?;
+    let start = Payload::Schedule(SchedulePayload::Start {
+        target: ActionTargetRef::BotGroup(group),
+        command: ActionScheduleCommand::TurnOn,
+    });
+    let (bot, publication) = router::control_tests::mock_telegram_edits(vec![
+        (200, json!({"ok":true,"result":true})),
+        temperature_card_reply(),
+    ])
+    .await?;
+    assert!(dispatch(&config, &bot, &storage, callback(8761, start)).await?);
+    tokio::time::timeout(Duration::from_secs(5), publication).await???;
+    wait_for_publication(&config).await?;
+    let dialogue = handlers::MyDialogue::new(storage.clone(), ChatId(1));
+    let Some(State::ScheduleDraftTime { id, revision }) = dialogue.get().await? else {
+        anyhow::bail!("Schedule time input was not opened");
+    };
+    let before = db::ui_drafts::load(id, user, db::schedule_drafts::KIND, &config.db)
+        .await?
+        .expect("existing schedule draft");
+    let bad = (
+        400,
+        json!({"ok":false,"error_code":400,"description":"Bad Request: can't parse entities"}),
+    );
+    let (bot, cancelled) =
+        router::control_tests::mock_telegram_edits(vec![bad.clone(), bad]).await?;
+    assert!(dispatch(&config, &bot, &storage, text(8762, "/cancel"))
+        .await
+        .is_err());
+    tokio::time::timeout(Duration::from_secs(5), cancelled).await???;
+    let after = db::ui_drafts::load(id, user, db::schedule_drafts::KIND, &config.db)
+        .await?
+        .expect("cancelled input must retain the schedule draft");
+    assert_eq!(before.status, after.status);
+    assert_eq!(before.revision, after.revision);
+    assert_eq!(before.payload, after.payload);
+    assert!(dialogue.get().await?.is_none());
+
+    let resume = Payload::Schedule(SchedulePayload::Time { id, revision });
+    let (bot, publication) = router::control_tests::mock_telegram_edits(vec![
+        (200, json!({"ok":true,"result":true})),
+        temperature_card_reply(),
+    ])
+    .await?;
+    assert!(dispatch(&config, &bot, &storage, callback(8763, resume)).await?);
+    tokio::time::timeout(Duration::from_secs(5), publication).await???;
+    wait_for_publication(&config).await?;
+    assert!(
+        matches!(dialogue.get().await?, Some(State::ScheduleDraftTime {
+        id: resumed_id, revision: resumed_revision,
+    }) if resumed_id == id && resumed_revision == revision)
+    );
+    Ok(())
+}
+
 async fn temperature_menu() -> Result<(Arc<AppConfig>, Arc<InMemStorage<State>>, Payload)> {
     use crate::bot::router::ControlPayload;
 

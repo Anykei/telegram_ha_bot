@@ -93,20 +93,36 @@ pub async fn handle_command(
     let chat_id = msg.chat.id;
     let _form_transition = config.begin_form_transition(user_id, None, false);
     config.cancel_view_update(user_id);
-    if matches!(cmd, Command::Cancel) {
+    let cancelled_state = if matches!(cmd, Command::Cancel) {
+        let generation = config
+            .dialogue_generations
+            .get(&user_id)
+            .filter(|admission| db::user::request_admission_matches(user_id, &admission.generation))
+            .map(|admission| admission.generation.clone());
+        let form = generation
+            .as_deref()
+            .map(|generation| FormDelivery::capture(&config, user_id, generation, None));
         // Resolve the review visible when cancellation began, including a
-        // classic continuation page. Cancel it before waiting on a redraw.
-        let visible = current_input_payload(&config, user_id).await?;
+        // classic continuation page.
+        let visible = current_input_payload(&config, user_id).await;
+        let state = if let Some(form) = form {
+            let Some(state) = form.cancel_input(&dialogue).await? else {
+                return Ok(());
+            };
+            state
+        } else {
+            State::Idle
+        };
         if let Some(Payload::Command(CommandPayload::Result { id })) =
-            visible.map(|payload| payload.for_refresh())
+            visible?.map(|payload| payload.for_refresh())
         {
             if let Some(generation) = db::admission_generation(user_id, &config.db).await? {
                 db::pending_commands::cancel_active_review(id, user_id, &generation, &config.db)
                     .await?;
             }
         }
-    }
-    let cancelled_state = if matches!(cmd, Command::Cancel | Command::Classic | Command::Html) {
+        state
+    } else if matches!(cmd, Command::Classic | Command::Html) {
         dialogue.get().await?.unwrap_or_default()
     } else {
         State::Idle
@@ -3286,24 +3302,12 @@ impl<'a> FormDelivery<'a> {
     }
 
     pub(super) async fn invalidate(self) {
-        let Some(original) = self.original else {
+        let Some(original) = &self.original else {
             return;
         };
         let _lifecycle = self.config.admission_lifecycle.lock().await;
-        {
-            let Some(mut admission) = self.config.dialogue_generations.get_mut(&self.user) else {
-                return;
-            };
-            if admission.generation != self.generation
-                || !admission
-                    .form
-                    .as_ref()
-                    .is_some_and(|form| Arc::ptr_eq(form, &original))
-            {
-                return;
-            }
-            admission.form = None;
-            admission.input_suspended = true;
+        if !self.detach_input(original) {
+            return;
         }
         let dialogue = self
             .config
@@ -3318,6 +3322,41 @@ impl<'a> FormDelivery<'a> {
                 );
             }
         }
+    }
+
+    async fn cancel_input(self, dialogue: &MyDialogue) -> Result<Option<State>> {
+        let Some(original) = &self.original else {
+            return Ok(Some(State::Idle));
+        };
+        let _lifecycle = self.config.admission_lifecycle.lock().await;
+        if !self.detach_input(original) {
+            return Ok(None);
+        }
+        // Hold the original input state for the back route. The binding is
+        // already detached even if dialogue storage cannot be read or cleared.
+        let state = dialogue.get().await?;
+        if state.is_some() {
+            dialogue.exit().await?;
+        }
+        Ok(Some(state.unwrap_or_default()))
+    }
+
+    // Both callers hold admission_lifecycle while detaching and clearing state.
+    fn detach_input(&self, original: &Arc<FormAnchor>) -> bool {
+        let Some(mut admission) = self.config.dialogue_generations.get_mut(&self.user) else {
+            return false;
+        };
+        if admission.generation != self.generation
+            || !admission
+                .form
+                .as_ref()
+                .is_some_and(|form| Arc::ptr_eq(form, original))
+        {
+            return false;
+        }
+        admission.form = None;
+        admission.input_suspended = true;
+        true
     }
 }
 
