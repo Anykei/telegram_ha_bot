@@ -528,14 +528,19 @@ async fn process_and_dispatch(
     }
 
     for (user_id, message_id, context) in refresh_targets {
-        enqueue_refresh(
+        if let Err(error) = enqueue_refresh(
             &config,
             user_id,
             refreshes,
             Some((message_id, &context)),
             RefreshTiming::HaEvent,
         )
-        .await?;
+        .await
+        {
+            warn!(
+                "operation=ui_refresh owner={user_id} stage=enqueue result=failed reason={error}"
+            );
+        }
     }
 
     // let recipients = db::subscriptions::get_subscribers(&config.db, &event.entity_id).await?;
@@ -643,6 +648,47 @@ fn event_ready_at(
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[tokio::test]
+    async fn one_unreadable_admission_leaves_other_refreshes_and_notices_queued(
+    ) -> anyhow::Result<()> {
+        let config = crate::test_support::config().await;
+        db::rooms::sync_rooms_from_ha("hall", "Hall", &config.db).await?;
+        let entity = "light.hall";
+        db::devices::sync_device(entity, "hall", "Light", "light", &config.db).await?;
+        for user in [41, 42, 43] {
+            db::add_user(user, &config.db).await?;
+            db::subscriptions::toggle_subscription(user as i64, entity, &config.db).await?;
+            config.sessions.insert(user, session_for(Payload::Home));
+        }
+        sqlx::query("UPDATE users SET admission_generation=x'80' WHERE id=42")
+            .execute(&config.db)
+            .await?;
+        assert!(db::admission_generation(42, &config.db).await.is_err());
+
+        let _held = super::super::notification_delivery::hold_delivery(&config, 4);
+        let refreshes = LatestRefreshes::default();
+        process_and_dispatch(
+            config.clone(),
+            NotifyEvent {
+                received_at: Utc::now(),
+                entity_id: entity.into(),
+                old_state: "off".into(),
+                new_state: "on".into(),
+                friendly_name: "Light".into(),
+                device_class: None,
+            },
+            &refreshes,
+        )
+        .await?;
+        let recipients: HashSet<_> =
+            std::iter::from_fn(|| refreshes.take(|_| true).map(|(user, _)| user)).collect();
+        assert_eq!(recipients, HashSet::from([41, 43]));
+        let status = config.runtime_status.read().await;
+        assert_eq!(status.notifications_queued, 2);
+        assert_eq!(status.notifications_failed, 1);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn html_state_events_keep_home_status_and_refresh_without_chat_messages(

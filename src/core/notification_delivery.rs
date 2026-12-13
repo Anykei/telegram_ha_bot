@@ -48,9 +48,22 @@ pub(crate) async fn suppress_device_message(
 
 pub async fn enqueue(config: &AppConfig, data: NotificationData) -> anyhow::Result<()> {
     for recipient in data.recipients {
-        let user_id = u64::try_from(recipient)?;
-        let Some(generation) = crate::db::admission_generation(user_id, &config.db).await? else {
-            continue;
+        let admission = async {
+            let user_id = u64::try_from(recipient)?;
+            Ok::<_, anyhow::Error>(
+                crate::db::admission_generation(user_id, &config.db)
+                    .await?
+                    .map(|generation| (user_id, generation)),
+            )
+        };
+        let (user_id, generation) = match admission.await {
+            Ok(Some(admission)) => admission,
+            Ok(None) => continue,
+            Err(error) => {
+                config.runtime_status.write().await.notifications_failed += 1;
+                log::warn!("operation=notification owner={recipient} stage=admission result=failed reason={error}");
+                continue;
+            }
         };
         if suppress_device_message(config, user_id, &data.scope).await {
             continue;
