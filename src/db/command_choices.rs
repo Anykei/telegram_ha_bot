@@ -54,6 +54,28 @@ pub async fn cancel(id: i64, user: u64, pool: &SqlitePool) -> Result<()> {
         .bind(id).bind(user as i64).execute(pool).await?;
     Ok(())
 }
+
+pub(crate) async fn cancel_for_admission(
+    id: i64,
+    user: u64,
+    generation: &str,
+    pool: &SqlitePool,
+) -> Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE command_choices SET status='cancelled'
+         WHERE id=?1 AND user_id=?2 AND status='pending'
+           AND expires_at > CAST(strftime('%s', 'now') AS INTEGER)
+           AND EXISTS (SELECT 1 FROM users WHERE id=?2 AND admission_generation=?3)",
+    )
+    .bind(id)
+    .bind(user as i64)
+    .bind(generation)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
 pub async fn cancel_all(user: u64, pool: &SqlitePool) -> Result<()> {
     sqlx::query(
         "UPDATE command_choices SET status = 'cancelled' WHERE user_id = ? AND status = 'pending'",

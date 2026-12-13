@@ -1230,6 +1230,12 @@ pub async fn handle_callback(
     };
     let msg = q.message.as_ref().context("Message missing")?;
     let CallbackSlots { view: slot, media } = slots;
+    if let Some(cancel) = (!widget)
+        .then(|| CommandCancellation::from_payload(&payload))
+        .flatten()
+    {
+        return handle_classic_command_cancel(bot, &q, config, slot, cancel).await;
+    }
     if callback_exports_chart(&payload) {
         let _slot = slot;
         return super::html_ui::chart_export::send(&bot, &q, &config, &payload).await;
@@ -1537,6 +1543,148 @@ fn start_callback_work(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum CommandCancellation {
+    Confirmation(i64),
+    Choice(i64),
+}
+
+impl CommandCancellation {
+    fn from_payload(payload: &Payload) -> Option<Self> {
+        match payload {
+            Payload::Command(CommandPayload::Cancel { id }) => Some(Self::Confirmation(*id)),
+            Payload::Command(CommandPayload::CancelChoice { id }) => Some(Self::Choice(*id)),
+            _ => None,
+        }
+    }
+
+    fn matches(self, screen: CommandPayload) -> bool {
+        match (self, screen) {
+            (Self::Confirmation(expected), CommandPayload::Result { id })
+            | (Self::Choice(expected), CommandPayload::Choice { id, .. }) => expected == id,
+            _ => false,
+        }
+    }
+
+    async fn destination(self, user: u64, config: &AppConfig) -> Result<Option<Payload>> {
+        match self {
+            Self::Confirmation(id) => Ok(db::pending_commands::get_pending(id, user, &config.db)
+                .await?
+                .filter(|pending| pending.is_active())
+                .map(|_| Payload::Command(CommandPayload::Result { id }))),
+            Self::Choice(id) => Ok(db::command_choices::get(id, user, &config.db)
+                .await?
+                .filter(|choice| {
+                    choice.status == "pending" && choice.expires_at > Utc::now().timestamp()
+                })
+                .map(|choice| command_choice_back(Some(choice)))),
+        }
+    }
+
+    async fn apply(self, user: u64, generation: &str, config: &AppConfig) -> Result<bool> {
+        match self {
+            Self::Confirmation(id) => {
+                db::pending_commands::cancel_active_review(id, user, generation, &config.db).await
+            }
+            Self::Choice(id) => {
+                db::command_choices::cancel_for_admission(id, user, generation, &config.db).await
+            }
+        }
+    }
+}
+
+async fn handle_classic_command_cancel(
+    bot: Bot,
+    query: &CallbackQuery,
+    config: Arc<AppConfig>,
+    slot: db::user::AdmissionTaskSlot,
+    cancel: CommandCancellation,
+) -> Result<()> {
+    let user = query.from.id.0;
+    let message = query.message.as_ref().context("Message missing")?;
+    let (chat, anchor) = (message.chat().id, message.id());
+    let lock = config.ui_lock_for(user);
+    let accepted = async {
+        let _guard = lock.lock().await;
+        if chat.0 != user as i64
+            || config
+                .sessions
+                .get(&user)
+                .is_none_or(|session| session.ui_message_mode == UiMessageMode::Html)
+        {
+            return Ok(None);
+        }
+        let Some(context) =
+            command_screen_context(&config, user, anchor, |screen| cancel.matches(screen)).await?
+        else {
+            return Ok(None);
+        };
+        let Some(generation) = db::admission_generation(user, &config.db).await? else {
+            return Ok(None);
+        };
+        let Some(destination) = cancel.destination(user, &config).await? else {
+            return Ok(None);
+        };
+        if !is_current_session(&config, user, anchor, &context) {
+            return Ok(None);
+        }
+        let transition = config.begin_form_transition(user, Some(anchor.0), false);
+        let update = TrackedViewUpdate::new(&config, user, transition);
+        Ok::<_, anyhow::Error>(Some((context, generation, destination, update)))
+    }
+    .await;
+    let _ = super::html_ui::answer(&bot, query, "").await;
+    let Some((context, generation, destination, update)) = accepted? else {
+        return Ok(());
+    };
+    start_callback_work(Some(slot), async move {
+        let token = &update.token;
+        let result = async {
+            {
+                let _guard = tokio::select! {
+                    biased;
+                    _ = token.cancelled() => return Ok(()),
+                    guard = lock.lock() => guard,
+                };
+                if token.is_cancelled()
+                    || !is_current_session(&config, user, anchor, &context)
+                    || !cancel.apply(user, &generation, &config).await?
+                {
+                    return Ok(());
+                }
+            }
+            let mut view = router(destination.for_refresh(), user, config.clone()).await?;
+            view.admission_generation = Some(generation);
+            update_view_observed(
+                &bot,
+                chat,
+                anchor,
+                user,
+                view,
+                config,
+                ViewUpdateObservation {
+                    cancellation: Some(token),
+                    delivered: None,
+                    expected_context: Some(&context),
+                },
+            )
+            .await
+        }
+        .await;
+        if result.is_err() && !token.is_cancelled() {
+            log::warn!("Command cancellation could not finish for user {user}");
+        }
+    })
+}
+
+fn command_choice_back(choice: Option<db::command_choices::Choice>) -> Payload {
+    choice
+        .and_then(|record| {
+            serde_json::from_str::<crate::core::commands::ChoiceContext>(&record.context_json).ok()
+        })
+        .map_or(Payload::Home, |context| context.back)
+}
+
 async fn handle_command_callback(
     bot: &Bot,
     chat_id: ChatId,
@@ -1669,14 +1817,8 @@ async fn handle_command_callback(
             }
         }
         CommandPayload::CancelChoice { id } => {
-            let back = db::command_choices::get(id, user_id, &config.db)
-                .await?
-                .and_then(|r| {
-                    serde_json::from_str::<crate::core::commands::ChoiceContext>(&r.context_json)
-                        .ok()
-                })
-                .map(|c| c.back)
-                .unwrap_or(Payload::Home);
+            let back =
+                command_choice_back(db::command_choices::get(id, user_id, &config.db).await?);
             db::command_choices::cancel(id, user_id, &config.db).await?;
             let view = router(back.for_refresh(), user_id, config.clone()).await?;
             update_view_cancellable(bot, chat_id, message_id, user_id, view, config, Some(token))
@@ -1705,17 +1847,33 @@ async fn command_result_context(
     message_id: MessageId,
     pending_id: i64,
 ) -> Result<Option<String>> {
+    command_screen_context(
+        config,
+        user_id,
+        message_id,
+        |screen| matches!(screen, CommandPayload::Result { id } if id == pending_id),
+    )
+    .await
+}
+
+async fn command_screen_context(
+    config: &AppConfig,
+    user_id: u64,
+    message_id: MessageId,
+    matches_screen: impl FnOnce(CommandPayload) -> bool,
+) -> Result<Option<String>> {
     let Some(context) = config.sessions.get(&user_id).and_then(|session| {
         (session.last_menu_id == message_id.0).then(|| session.current_context.clone())
     }) else {
         return Ok(None);
     };
-    let matches_command = matches!(
-        current_input_payload(config, user_id)
-            .await?
-            .map(|payload| payload.for_refresh()),
-        Some(Payload::Command(CommandPayload::Result { id })) if id == pending_id
-    );
+    let matches_command = current_input_payload(config, user_id)
+        .await?
+        .map(|payload| payload.for_refresh())
+        .is_some_and(|payload| match payload {
+            Payload::Command(screen) => matches_screen(screen),
+            _ => false,
+        });
     Ok(
         (matches_command && is_current_session(config, user_id, message_id, &context))
             .then_some(context),

@@ -596,6 +596,250 @@ async fn delayed_reviewed_confirmation_preserves_the_new_temperature_form() -> R
     Ok(())
 }
 
+async fn classic_cancel_card(
+    config: &Arc<AppConfig>,
+    choice: bool,
+    paginated: bool,
+) -> Result<(super::models::View, Payload, i64)> {
+    use crate::bot::router::CommandPayload;
+    use crate::core::commands::{
+        self, ChoiceAction, ChoiceContext, CommandExecution, CommandSource,
+    };
+
+    let user = config.root_user;
+    let (screen, cancel, id) = if choice {
+        let context = ChoiceContext {
+            action: ChoiceAction::Snapshot,
+            candidates: Vec::new(),
+            text: "snapshot".into(),
+            source: CommandSource::Text,
+            engine: "local".into(),
+            back: Payload::Home,
+        };
+        let id = db::command_choices::create(user, &serde_json::to_string(&context)?, &config.db)
+            .await?;
+        (
+            CommandPayload::Choice { id, page: 1 },
+            CommandPayload::CancelChoice { id },
+            id,
+        )
+    } else {
+        sqlx::query("UPDATE devices SET critical=1 WHERE entity_id='light.floor_lamp'")
+            .execute(&config.db)
+            .await?;
+        let CommandExecution::NeedsConfirmation { pending_id: id } =
+            commands::execute_text(user, true, CommandSource::Text, "переключи Торшер", config)
+                .await?
+        else {
+            panic!("expected a persisted confirmation")
+        };
+        (
+            CommandPayload::Result { id },
+            CommandPayload::Cancel { id },
+            id,
+        )
+    };
+    let mut view = router::router(Payload::Command(screen), user, config.clone()).await?;
+    if paginated {
+        // Keep the command route behind a real continuation page.
+        view.text.push_str(&"\nRendered target".repeat(400));
+        super::text_pages::prepare_classic(&mut view, user, config).await?;
+        assert!(matches!(view.payload, Payload::TextPage { .. }));
+    }
+    let cancel = Payload::Command(cancel);
+    assert!(view.kb.inline_keyboard.iter().flatten().any(|button| {
+        matches!(&button.kind, teloxide::types::InlineKeyboardButtonKind::CallbackData(data)
+            if *data == cancel.to_string())
+    }));
+    Ok((view, cancel, id))
+}
+
+async fn classic_cancel_status(config: &AppConfig, choice: bool, id: i64) -> Result<String> {
+    let user = config.root_user;
+    Ok(if choice {
+        db::command_choices::get(id, user, &config.db)
+            .await?
+            .unwrap()
+            .status
+    } else {
+        db::pending_commands::get_pending(id, user, &config.db)
+            .await?
+            .unwrap()
+            .status
+    })
+}
+
+#[tokio::test]
+async fn stale_classic_cancellation_cannot_take_over_a_temperature_form() -> Result<()> {
+    use tokio::sync::Notify;
+
+    for choice in [false, true] {
+        db::user::with_test_admission_capacity(8, async {
+            let (config, storage, form) = temperature_menu().await?;
+            let user = config.root_user;
+            let (view, cancel, id) = classic_cancel_card(&config, choice, false).await?;
+            crate::core::update_user_state_with_mode(
+                &config,
+                user,
+                7,
+                &view.payload.to_string(),
+                UiMessageMode::Photo,
+            )
+            .await;
+
+            let edit_started = Arc::new(Notify::new());
+            let edit_release = Arc::new(Notify::new());
+            let (publisher, edit) = router::control_tests::mock_telegram_responses(
+                vec![temperature_card_reply()],
+                Some((edit_started.clone(), edit_release.clone())),
+            )
+            .await?;
+            let input_view = router::router(form.clone(), user, config.clone()).await?;
+            let lock = config.ui_lock_for(user);
+            let test = async {
+                tokio::time::timeout(Duration::from_secs(5), edit_started.notified()).await?;
+                let publication = config.view_updates.get(&user).unwrap().clone();
+                let lock_owners = Arc::strong_count(&lock);
+                let (bot, ack) = router::control_tests::mock_telegram_edits(vec![(
+                    200,
+                    json!({"ok":true,"result":true}),
+                )])
+                .await?;
+                let wait = async {
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while Arc::strong_count(&lock) <= lock_owners && !publication.is_cancelled()
+                        {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await?;
+                    assert!(
+                        !publication.is_cancelled(),
+                        "stale button replaced the publishing token"
+                    );
+                    edit_release.notify_one();
+                    anyhow::Ok(())
+                };
+                let (pressed, ()) = tokio::try_join!(
+                    dispatch(&config, &bot, &storage, callback(8861, cancel.clone())),
+                    wait,
+                )?;
+                assert!(pressed);
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(5), ack).await???[0]["method"]
+                        .as_str()
+                        .unwrap()
+                        .to_ascii_lowercase()
+                        .contains("answercallbackquery")
+                );
+                anyhow::Ok(())
+            };
+            tokio::try_join!(
+                super::handlers::update_view(
+                    &publisher,
+                    ChatId(1),
+                    teloxide::types::MessageId(7),
+                    user,
+                    input_view,
+                    config.clone()
+                ),
+                test,
+            )?;
+            let requests = tokio::time::timeout(Duration::from_secs(5), edit).await???;
+            assert!(requests[0]["method"]
+                .as_str()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("editmessage"));
+            assert!(config.published_form_is_current(user));
+
+            let active = config.begin_view_update(user);
+            let (bot, ack) = router::control_tests::mock_telegram_edits(vec![(
+                200,
+                json!({"ok":true,"result":true}),
+            )])
+            .await?;
+            assert!(dispatch(&config, &bot, &storage, callback(8862, cancel)).await?);
+            tokio::time::timeout(Duration::from_secs(5), ack).await???;
+            assert!(!active.is_cancelled());
+            config.finish_view_update(user, &active);
+            tokio::time::timeout(Duration::from_secs(5), db::user::wait_admission_tasks()).await?;
+            assert_eq!(classic_cancel_status(&config, choice, id).await?, "pending");
+            assert!(config.published_form_is_current(user));
+
+            let (bot, input) =
+                router::control_tests::mock_telegram_edits(vec![temperature_card_reply()]).await?;
+            assert!(dispatch(&config, &bot, &storage, text(8863, "23")).await?);
+            tokio::time::timeout(Duration::from_secs(5), input).await???;
+            assert_eq!(bedroom_temperature(&config).await?, Some(23.0));
+            config.climate_controls.shutdown().await?;
+            anyhow::Ok(())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn classic_cancellation_of_a_paged_card_rechecks_its_origin_after_ack() -> Result<()> {
+    use tokio::sync::Notify;
+
+    for (choice, navigate) in [(false, false), (true, false), (false, true), (true, true)] {
+        db::user::with_test_admission_capacity(8, async {
+            let (config, storage, form) = temperature_menu().await?;
+            let user = config.root_user;
+            let (view, cancel, id) = classic_cancel_card(&config, choice, true).await?;
+            crate::core::update_user_state_with_mode(
+                &config,
+                user,
+                7,
+                &view.payload.to_string(),
+                UiMessageMode::Text,
+            )
+            .await;
+            let ack_started = Arc::new(Notify::new());
+            let ack_release = Arc::new(Notify::new());
+            let mut replies = vec![(200, json!({"ok":true,"result":true}))];
+            if !navigate {
+                replies.push(temperature_card_reply());
+            }
+            let (bot, server) = router::control_tests::mock_telegram_responses(
+                replies,
+                Some((ack_started.clone(), ack_release.clone())),
+            )
+            .await?;
+            let after_ack_started = async {
+                tokio::time::timeout(Duration::from_secs(5), ack_started.notified()).await?;
+                assert_eq!(classic_cancel_status(&config, choice, id).await?, "pending");
+                assert!(config.view_updates.contains_key(&user));
+                if navigate {
+                    open_temperature_form(&config, &storage, 8872, form).await?;
+                }
+                ack_release.notify_one();
+                anyhow::Ok(())
+            };
+            let (pressed, ()) = tokio::try_join!(
+                dispatch(&config, &bot, &storage, callback(8871, cancel)),
+                after_ack_started,
+            )?;
+            assert!(pressed);
+            tokio::time::timeout(Duration::from_secs(5), server).await???;
+            tokio::time::timeout(Duration::from_secs(5), db::user::wait_admission_tasks()).await?;
+            assert_eq!(
+                classic_cancel_status(&config, choice, id).await?,
+                if navigate { "pending" } else { "cancelled" }
+            );
+            if navigate {
+                assert!(config.published_form_is_current(user));
+            }
+            config.climate_controls.shutdown().await?;
+            anyhow::Ok(())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn text_cannot_execute_during_a_form_transition() -> Result<()> {
     use super::telegram_message_tests;

@@ -130,8 +130,8 @@ pub(crate) async fn cancel_active_review(
     user_id: u64,
     generation: &str,
     pool: &SqlitePool,
-) -> Result<()> {
-    sqlx::query(
+) -> Result<bool> {
+    Ok(sqlx::query(
         "UPDATE pending_commands
          SET status = 'cancelled', cancelled_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
          WHERE id = ?1 AND user_id = ?2 AND status = 'pending'
@@ -142,8 +142,9 @@ pub(crate) async fn cancel_active_review(
     .bind(user_id as i64)
     .bind(generation)
     .execute(pool)
-    .await?;
-    Ok(())
+    .await?
+    .rows_affected()
+        == 1)
 }
 
 pub async fn expire_old(pool: &SqlitePool) -> Result<u64> {
