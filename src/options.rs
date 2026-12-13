@@ -2,7 +2,11 @@ use crate::i18n::Language;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Deserializer};
 use std::fs;
+use std::ops::RangeInclusive;
 use std::path::Path;
+
+pub(crate) const VOICE_PCM_SAMPLE_RATE: RangeInclusive<u32> = 8_000..=48_000;
+pub(crate) const VOICE_MAX_DURATION_S: u32 = 120;
 
 /// Настройки приложения.
 /// Соответствует Google Rust Style Guide: использование документационных комментариев и явная типизация.
@@ -90,8 +94,8 @@ pub struct AppOptions {
     #[serde(default = "default_voice_stt_sample_rate")]
     pub voice_stt_sample_rate: u32,
 
-    #[serde(default = "default_true")]
-    pub voice_confirm_dangerous: bool,
+    #[serde(rename = "voice_confirm_dangerous", default = "default_true")]
+    _legacy_voice_confirm_dangerous: bool,
 
     #[serde(default = "default_voice_pending_ttl_s")]
     pub voice_pending_ttl_s: u64,
@@ -241,8 +245,8 @@ impl AppOptions {
             "event_refresh_min_interval_s must be greater than 0"
         );
         ensure!(
-            options.session_ttl_hours > 0,
-            "session_ttl_hours must be greater than 0"
+            session_expiration_cutoff(chrono::Utc::now(), options.session_ttl_hours).is_some(),
+            "session_ttl_hours must be positive and produce a representable expiration cutoff"
         );
         ensure!(
             options.telegram_retry_after_extra_delay_s <= 60,
@@ -288,7 +292,7 @@ impl AppOptions {
             "voice_max_audio_size_mb must be between 1 and 50"
         );
         ensure!(
-            (1..=120).contains(&options.voice_max_audio_duration_s),
+            (1..=VOICE_MAX_DURATION_S).contains(&options.voice_max_audio_duration_s),
             "voice_max_audio_duration_s must be between 1 and 120 seconds"
         );
         ensure!(
@@ -296,8 +300,8 @@ impl AppOptions {
             "voice_stt_timeout_s must be between 5 and 300 seconds"
         );
         ensure!(
-            options.voice_stt_sample_rate >= 8000,
-            "voice_stt_sample_rate must be at least 8000"
+            VOICE_PCM_SAMPLE_RATE.contains(&options.voice_stt_sample_rate),
+            "voice_stt_sample_rate must be between 8000 and 48000"
         );
 
         Ok(options)
@@ -314,6 +318,14 @@ fn default_background_maintenance_interval_s() -> u64 {
 
 fn default_event_refresh_min_interval_s() -> u64 {
     5
+}
+
+pub(crate) fn session_expiration_cutoff(
+    now: chrono::DateTime<chrono::Utc>,
+    ttl_hours: u64,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let hours = i64::try_from(ttl_hours).ok().filter(|&hours| hours > 0)?;
+    now.checked_sub_signed(chrono::TimeDelta::try_hours(hours)?)
 }
 
 fn default_session_ttl_hours() -> u64 {
@@ -400,6 +412,25 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_ttl_rejects_the_first_unrepresentable_expiration() {
+        let now = chrono::Utc::now();
+        let maximum = (now - chrono::DateTime::<chrono::Utc>::MIN_UTC).num_hours() as u64;
+        let options = |hours| {
+            AppOptions::from_json(
+                &serde_json::json!({"bot_token":"token", "root_user":42, "session_ttl_hours": hours})
+                    .to_string(),
+            )
+        };
+        assert_eq!(options(maximum).unwrap().session_ttl_hours, maximum);
+        for invalid in [0, maximum + 1, u64::MAX] {
+            assert!(options(invalid)
+                .unwrap_err()
+                .to_string()
+                .contains("session_ttl_hours"));
+        }
+    }
 
     #[test]
     fn extra_options_override_defaults_and_preserve_typed_values() {
@@ -521,13 +552,21 @@ mod tests {
         );
         assert_eq!(options.voice_ha_pipeline_id, None);
         assert_eq!(options.voice_stt_sample_rate, 16_000);
-        assert!(options.voice_confirm_dangerous);
+        assert!(options._legacy_voice_confirm_dangerous);
         assert_eq!(options.voice_pending_ttl_s, 60);
         assert_eq!(options.voice_max_audio_size_mb, 10);
         assert_eq!(options.voice_max_audio_duration_s, 30);
         assert_eq!(options.voice_stt_timeout_s, 45);
         assert!(options.voice_show_recognized_text);
         assert_eq!(options.voice_response_format, VoiceResponseFormat::Text);
+
+        let legacy: AppOptions = serde_json::from_value(serde_json::json!({
+            "bot_token": "token",
+            "root_user": "42",
+            "voice_confirm_dangerous": false,
+        }))
+        .expect("legacy configuration should parse");
+        assert!(!legacy._legacy_voice_confirm_dangerous);
     }
 
     #[test]

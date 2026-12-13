@@ -212,10 +212,11 @@ async fn camera_navigation_reuses_widget_and_rechecks_camera_access() -> Result<
     Ok(())
 }
 
-#[tokio::test]
-async fn camera_snapshot_action_sends_one_attachment_and_keeps_html_controls() -> Result<()> {
-    let (config, camera) = camera_config().await?;
-    let fake = FakeTelegram::new().await?;
+async fn serve_camera_snapshot(
+    config: &AppConfig,
+    camera: i64,
+    bytes: Vec<u8>,
+) -> Result<tokio::task::JoinHandle<()>> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/snapshot", listener.local_addr()?);
     sqlx::query("UPDATE cameras SET snapshot_url=? WHERE id=?")
@@ -223,7 +224,7 @@ async fn camera_snapshot_action_sends_one_attachment_and_keeps_html_controls() -
         .bind(camera)
         .execute(&config.db)
         .await?;
-    let snapshot_server = tokio::spawn(async move {
+    Ok(tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
         let mut chunk = [0; 1024];
@@ -233,10 +234,21 @@ async fn camera_snapshot_action_sends_one_attachment_and_keeps_html_controls() -
             request.extend_from_slice(&chunk[..count]);
             assert!(request.len() <= 16384, "snapshot request headers too large");
         }
-        let bytes = crate::bot::utils::UI_PLACEHOLDER_BYTES;
         stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).as_bytes()).await.unwrap();
-        stream.write_all(bytes).await.unwrap();
-    });
+        stream.write_all(&bytes).await.unwrap();
+    }))
+}
+
+#[tokio::test]
+async fn camera_snapshot_action_sends_one_attachment_and_keeps_html_controls() -> Result<()> {
+    let (config, camera) = camera_config().await?;
+    let fake = FakeTelegram::new().await?;
+    let snapshot_server = serve_camera_snapshot(
+        &config,
+        camera,
+        crate::bot::utils::UI_PLACEHOLDER_BYTES.to_vec(),
+    )
+    .await?;
     let first = publish(
         &fake,
         &config,
@@ -278,6 +290,54 @@ async fn camera_snapshot_action_sends_one_attachment_and_keeps_html_controls() -
         config.sessions.get(&1).unwrap().ui_message_mode,
         UiMessageMode::Html
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn camera_snapshot_reports_telegram_geometry_limit_without_upload() -> Result<()> {
+    use image::ImageEncoder;
+    let (config, camera) = camera_config().await?;
+    let fake = FakeTelegram::new().await?;
+    let mut image = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut image).write_image(
+        &vec![0; 1024 * 32],
+        1024,
+        32,
+        image::ExtendedColorType::L8,
+    )?;
+    let snapshot_server = serve_camera_snapshot(&config, camera, image).await?;
+    publish(
+        &fake,
+        &config,
+        Payload::Camera(CameraPayload::CameraDetail { id: camera }),
+    )
+    .await?;
+    let dialogue = Dialogue::new(
+        teloxide::dispatching::dialogue::InMemStorage::<crate::bot::State>::new(),
+        ChatId(1),
+    );
+    let query = action_query(
+        &config,
+        &Payload::Camera(CameraPayload::Snapshot { id: camera }),
+    );
+    fake.clear();
+    press(&fake, &config, &dialogue, query).await?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !fake.calls().iter().any(|(method, body)| {
+            method.eq_ignore_ascii_case("sendMessage")
+                && body["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("20:1"))
+        }) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    snapshot_server.await?;
+    assert!(!fake
+        .calls()
+        .iter()
+        .any(|(m, _)| m.eq_ignore_ascii_case("sendPhoto")));
     Ok(())
 }
 

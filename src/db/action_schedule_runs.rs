@@ -104,9 +104,12 @@ pub async fn reserve(
 ) -> Result<bool> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let current = sqlx::query_as::<_, (i64, String, i64, String)>(
-        "SELECT revision, target_type, target_id, command FROM action_schedules
-         WHERE id = ? AND enabled = 1 AND time_minute = ? AND days_mask = ?
-         AND COALESCE(last_run_at, '') != ?",
+        "SELECT s.revision, s.target_type, s.target_id, s.command FROM action_schedules s
+         WHERE s.id = ?1 AND s.enabled = 1 AND s.time_minute = ?2 AND s.days_mask = ?3
+         AND COALESCE(s.last_run_at, '') != ?4
+         AND NOT EXISTS (
+             SELECT 1 FROM action_schedule_runs r WHERE r.schedule_id = s.id AND r.local_run_key = ?4
+         )",
     )
     .bind(schedule.id)
     .bind(schedule.time_minute)

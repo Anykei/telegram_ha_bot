@@ -5,6 +5,8 @@ use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 use super::models::View;
 use super::router::{AdminPayload, ControlPayload, DeviceCmd, Payload, RenderContext};
 use crate::core::action_results::{ActionResult, Outcome, TargetKind, TargetResult};
+use crate::core::climate_control::TemperatureDispatchUnknown;
+use crate::core::devices::DeviceDispatchAuthorization;
 use crate::db::{self, action_groups::ActionGroupCommand, ui_confirmations as pending};
 use crate::i18n::t;
 
@@ -347,7 +349,20 @@ async fn proposal(ctx: &RenderContext, payload: &Payload) -> Result<Option<(Prop
 }
 
 pub async fn intercept(ctx: &RenderContext, payload: &Payload) -> Result<Option<View>> {
-    let Some((proposal, auto_execute)) = proposal(ctx, payload).await? else {
+    // Legacy group actions can execute immediately. The receipt tracks only
+    // the dependencies of the content it actually shows.
+    let proposal_ctx = matches!(
+        payload,
+        Payload::Control(ControlPayload::ExecuteActionGroup { .. })
+            | Payload::Admin(AdminPayload::ExecuteActionGroup { .. })
+    )
+    .then(|| RenderContext {
+        displayed_resources: Default::default(),
+        ..ctx.clone()
+    });
+    let Some((proposal, auto_execute)) =
+        proposal(proposal_ctx.as_ref().unwrap_or(ctx), payload).await?
+    else {
         return Ok(None);
     };
     if ctx.is_admin {
@@ -527,7 +542,7 @@ pub async fn handle(ctx: &RenderContext, id: i64, execute: bool, cancel: bool) -
                 Some("Validation failed / Проверка не пройдена"),
             )])
         });
-        let message = result.display(ctx.user_id, ctx.lang, &ctx.config).await?;
+        let message = result.summary(ctx.lang);
         pending::finish(id, &result, &message, &ctx.config.db).await?;
         let correlation = id.to_string();
         let _ = db::activity_log::log(
@@ -543,7 +558,7 @@ pub async fn handle(ctx: &RenderContext, id: i64, execute: bool, cancel: bool) -
                     Outcome::Failed => "failed",
                     Outcome::Unknown => "unknown",
                 },
-                message: Some(&result.summary(ctx.lang)),
+                message: Some(&message),
             },
             &ctx.config.db,
         )
@@ -574,7 +589,6 @@ async fn refresh_critical_review(ctx: &RenderContext, proposal: &mut Proposal) -
         let device = db::devices::get_device_by_id(*id, &ctx.config.db)
             .await?
             .context("Device removed")?;
-        ctx.track_device(device.id, &device.entity_id);
         displayed_devices.push((device.id, device.entity_id.clone()));
         if db::devices::is_device_critical(&device.entity_id, &ctx.config.db).await? {
             critical.push(*id);
@@ -655,12 +669,7 @@ async fn perform(
                     .await
                 {
                     Ok(Ok(_)) => Outcome::Sent,
-                    Ok(Err(error))
-                        if error.is::<crate::core::devices::CriticalConsentRequired>()
-                            || error.is::<crate::core::devices::DeviceTargetChanged>() =>
-                    {
-                        Outcome::Failed
-                    }
+                    Ok(Err(error)) if !error.is::<TemperatureDispatchUnknown>() => Outcome::Failed,
                     _ => Outcome::Unknown,
                 }
             } else {
@@ -671,11 +680,15 @@ async fn perform(
                     device,
                     cmd.into(),
                     None,
-                    Some(&consent),
+                    DeviceDispatchAuthorization {
+                        consent: Some(&consent),
+                        ..Default::default()
+                    },
                 )
                 .await?
                 {
-                    crate::core::devices::InteractionResult::Processed => Outcome::Sent,
+                    crate::core::devices::InteractionResult::Processed
+                    | crate::core::devices::InteractionResult::ProcessedWithDetail => Outcome::Sent,
                     crate::core::devices::InteractionResult::Error { .. } => Outcome::Unknown,
                     _ => Outcome::Failed,
                 }
@@ -710,6 +723,7 @@ async fn perform(
                 crate::core::action_groups::ActionActor::User(ctx.user_id),
                 ctx.config.clone(),
                 Some(&targets),
+                displayed_devices,
                 Some(&consents),
             )
             .await?;
@@ -734,7 +748,17 @@ async fn render(ctx: &RenderContext, id: i64) -> Result<View> {
         });
     };
     let mut proposal: Proposal = serde_json::from_str(&record.action_json)?;
-    let allowed = proposal_visible(ctx, &proposal.action).await?;
+    let saved = record
+        .result_json
+        .as_deref()
+        .map(serde_json::from_str::<ActionResult>)
+        .transpose()?;
+    let visibility = match proposal_visible(ctx, &proposal.action).await {
+        Ok(allowed) => Some(allowed),
+        Err(_) if saved.is_some() => None,
+        Err(error) => return Err(error),
+    };
+    let mut allowed = visibility == Some(true);
     let active =
         allowed && record.status == "pending" && record.expires_at > chrono::Utc::now().timestamp();
     if active {
@@ -814,20 +838,25 @@ async fn render(ctx: &RenderContext, id: i64) -> Result<View> {
         }
     }
     let mut rows = Vec::new();
-    let saved = match record.result_json.as_deref() {
-        Some(json) => Some(serde_json::from_str::<ActionResult>(json)?),
-        None => None,
-    };
-    let saved_text = match &saved {
-        Some(result) => Some(
-            result
-                .display_tracked(ctx.user_id, ctx.lang, &ctx.config, |source| {
-                    ctx.track_source(source)
-                })
-                .await?,
-        ),
-        None => None,
-    };
+    let mut saved_text = None;
+    if let Some(result) = &saved {
+        let details = if visibility.is_some() {
+            receipt_details(ctx, result).await.ok()
+        } else {
+            None
+        };
+        if let Some((text, target_buttons)) = details {
+            saved_text = Some(text);
+            rows.extend(target_buttons);
+        } else {
+            log::warn!(
+                "Could not resolve confirmation receipt metadata for user {}",
+                ctx.user_id
+            );
+            saved_text = Some(result.summary(ctx.lang));
+            allowed = false;
+        }
+    }
     let status = if active {
         rows.push(vec![
             InlineKeyboardButton::callback(
@@ -857,53 +886,6 @@ async fn render(ctx: &RenderContext, id: i64) -> Result<View> {
             _ => t(ctx.lang, "confirm.expired"),
         }
     };
-    if let Some(result) = &saved {
-        for target in &result.targets {
-            if target.kind == TargetKind::HaNative {
-                if let Some(name) =
-                    crate::core::action_results::target_label(target, ctx.user_id, &ctx.config)
-                        .await?
-                {
-                    rows.push(vec![InlineKeyboardButton::callback(
-                        name,
-                        Payload::Control(ControlPayload::HaNativeActionDetail {
-                            action: target.id,
-                        })
-                        .to_string(),
-                    )]);
-                }
-                continue;
-            }
-            let Some(name) = crate::core::action_results::target_label_tracked(
-                target,
-                ctx.user_id,
-                &ctx.config,
-                |source| ctx.track_source(source),
-            )
-            .await?
-            else {
-                continue;
-            };
-            let Some(device) = db::devices::get_device_by_id(target.id, &ctx.config.db).await?
-            else {
-                continue;
-            };
-            ctx.track_device(device.id, &device.entity_id);
-            let Some(room) =
-                db::devices::get_room_id_by_entity(&device.entity_id, &ctx.config.db).await?
-            else {
-                continue;
-            };
-            rows.push(vec![InlineKeyboardButton::callback(
-                name,
-                Payload::Control(ControlPayload::DeviceControl {
-                    room,
-                    device: target.id,
-                })
-                .to_string(),
-            )]);
-        }
-    }
     let parent = if allowed {
         proposal.back
     } else {
@@ -933,6 +915,61 @@ async fn render(ctx: &RenderContext, id: i64) -> Result<View> {
         lang: ctx.lang,
         ..Default::default()
     })
+}
+
+async fn receipt_details(
+    ctx: &RenderContext,
+    result: &ActionResult,
+) -> Result<(String, Vec<Vec<InlineKeyboardButton>>)> {
+    let mut displayed = Vec::new();
+    let mut rows = Vec::new();
+    let text = result
+        .display_tracked(ctx.user_id, ctx.lang, &ctx.config, |source| {
+            displayed.push(source)
+        })
+        .await?;
+    for target in &result.targets {
+        let Some(name) = crate::core::action_results::target_label_tracked(
+            target,
+            ctx.user_id,
+            &ctx.config,
+            |source| displayed.push(source),
+        )
+        .await?
+        else {
+            continue;
+        };
+        let destination = match target.kind {
+            TargetKind::HaNative => ControlPayload::HaNativeActionDetail { action: target.id },
+            TargetKind::Device => {
+                let Some(device) = db::devices::get_device_by_id(target.id, &ctx.config.db).await?
+                else {
+                    continue;
+                };
+                let Some(room) =
+                    db::devices::get_room_id_by_entity(&device.entity_id, &ctx.config.db).await?
+                else {
+                    continue;
+                };
+                displayed.push(crate::core::types::DisplaySource::Device {
+                    id: device.id,
+                    entity_id: device.entity_id,
+                });
+                ControlPayload::DeviceControl {
+                    room,
+                    device: target.id,
+                }
+            }
+        };
+        rows.push(vec![InlineKeyboardButton::callback(
+            name,
+            Payload::Control(destination).to_string(),
+        )]);
+    }
+    for source in displayed {
+        ctx.track_source(source);
+    }
+    Ok((text, rows))
 }
 
 async fn proposal_visible(ctx: &RenderContext, action: &Action) -> Result<bool> {

@@ -7,12 +7,24 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use super::action_results::definitely_not_sent;
 use super::devices::{validate_critical_consent, CriticalConsent, DeviceAction};
 use crate::models::AppConfig;
 
 const QUEUE_CAPACITY: usize = 32;
 const MAX_CLIMATE_WORKERS: usize = 32;
 const STATE_SETTLE_TIME: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
+pub(crate) struct TemperatureEnqueueExpired;
+
+impl std::fmt::Display for TemperatureEnqueueExpired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Temperature callback expired before queue admission")
+    }
+}
+
+impl std::error::Error for TemperatureEnqueueExpired {}
 
 #[derive(Clone, Copy)]
 pub enum TemperatureCommand {
@@ -21,11 +33,21 @@ pub enum TemperatureCommand {
 }
 
 pub struct TemperatureResult {
+    pub(crate) entity_id: String,
     pub target: f32,
     pub unit: String,
 }
 
 pub type TemperatureReply = oneshot::Receiver<Result<TemperatureResult>>;
+
+#[derive(Debug)]
+pub(crate) struct TemperatureDispatchUnknown;
+
+impl std::fmt::Display for TemperatureDispatchUnknown {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("HA response unavailable / Нет подтверждения HA")
+    }
+}
 
 struct Request {
     user_id: u64,
@@ -100,7 +122,19 @@ impl ClimateControls {
         device_id: i64,
         command: TemperatureCommand,
     ) -> Result<TemperatureReply> {
-        self.enqueue_inner(config, user_id, device_id, command, None)
+        self.enqueue_before(config, user_id, device_id, command, None)
+            .await
+    }
+
+    pub(crate) async fn enqueue_before(
+        &self,
+        config: Arc<AppConfig>,
+        user_id: u64,
+        device_id: i64,
+        command: TemperatureCommand,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<TemperatureReply> {
+        self.enqueue_inner(config, user_id, device_id, command, None, deadline)
             .await
     }
 
@@ -119,6 +153,7 @@ impl ClimateControls {
             device_id,
             TemperatureCommand::Set(target),
             Some(consent),
+            None,
         )
         .await
     }
@@ -130,6 +165,7 @@ impl ClimateControls {
         device_id: i64,
         command: TemperatureCommand,
         consent: Option<CriticalConsent>,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<TemperatureReply> {
         let admission_generation = crate::db::user::admission_generation(user_id, &config.db)
             .await?
@@ -139,6 +175,11 @@ impl ClimateControls {
             .context("Device missing")?
             .entity_id;
         let mut workers = self.workers.lock().unwrap();
+        let deadline_expired =
+            || deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
+        if deadline_expired() {
+            return Err(TemperatureEnqueueExpired.into());
+        }
         anyhow::ensure!(
             !self.stopping.is_cancelled(),
             "Application is stopping; temperature command was not queued"
@@ -156,6 +197,9 @@ impl ClimateControls {
             sender
         });
         let (reply, receiver) = oneshot::channel();
+        if deadline_expired() {
+            return Err(TemperatureEnqueueExpired.into());
+        }
         sender
             .try_send(Request {
                 user_id,
@@ -205,9 +249,11 @@ async fn run_worker(config: Arc<AppConfig>, device_id: i64, mut receiver: mpsc::
                 }
             }
         };
-        let mut uncertain = false;
-        let result = execute(&config, device_id, &request, &mut recent, &mut uncertain).await;
-        if uncertain {
+        let result = execute(&config, device_id, &request, &mut recent).await;
+        if result
+            .as_ref()
+            .is_err_and(|error| error.is::<TemperatureDispatchUnknown>())
+        {
             recent = None;
             // A failed service request may have reached the device. Do not retry
             // it or apply queued relative steps against an uncertain target.
@@ -226,7 +272,6 @@ async fn execute(
     device_id: i64,
     request: &Request,
     recent: &mut Option<RecentTargets>,
-    uncertain: &mut bool,
 ) -> Result<TemperatureResult> {
     anyhow::ensure!(
         !config.climate_controls.stopping.is_cancelled(),
@@ -372,7 +417,6 @@ async fn execute(
             &entity,
             &DeviceAction::SetTemperature(target),
         )?;
-        *uncertain = true;
         let response = config
             .ha_client
             .call_service_with_data(
@@ -382,11 +426,25 @@ async fn execute(
                 serde_json::json!({"temperature": target}),
             )
             .await;
-        if let Some(pending) = pending {
-            pending.finish(config, response.is_ok());
+        match response {
+            Ok(()) => {
+                if let Some(pending) = pending {
+                    pending.finish(config, true);
+                }
+            }
+            Err(error) if definitely_not_sent(&error) => {
+                if let Some(pending) = pending {
+                    pending.discard_unsent(config);
+                }
+                return Err(error);
+            }
+            Err(error) => {
+                if let Some(pending) = pending {
+                    pending.finish(config, false);
+                }
+                return Err(error.context(TemperatureDispatchUnknown));
+            }
         }
-        response?;
-        *uncertain = false;
         let remembered = recent.get_or_insert_with(|| RecentTargets {
             values: VecDeque::from([current]),
             sent_at: Instant::now(),
@@ -399,6 +457,7 @@ async fn execute(
         }
     }
     Ok(TemperatureResult {
+        entity_id: request.entity_id.clone(),
         target,
         unit: entity
             .attributes

@@ -1,6 +1,8 @@
 use crate::options::VoiceCommandEngine;
 use anyhow::Result;
-use sqlx::SqlitePool;
+use sqlx::{Executor, Sqlite, SqliteConnection, SqlitePool};
+
+use super::user::request_admission_generation;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccessRule {
@@ -28,23 +30,32 @@ pub struct AccessSummary {
     pub notifications_disabled: i64,
 }
 
-pub async fn get_user_role(user_id: u64, pool: &SqlitePool) -> Result<String> {
-    if !crate::db::user_exists(user_id, pool).await {
+pub async fn get_user_role<'e>(
+    user_id: u64,
+    executor: impl Executor<'e, Database = Sqlite>,
+) -> Result<String> {
+    let role = sqlx::query_scalar::<_, String>(
+        "SELECT CASE WHEN p.user_id IS NULL THEN 'user' ELSE p.role END FROM users u
+         LEFT JOIN user_profiles p ON p.user_id=u.id WHERE u.id=?",
+    )
+    .bind(user_id as i64)
+    .fetch_optional(executor)
+    .await?;
+    let Some(role) = role else {
         return Ok("revoked".into());
-    }
-    let role = sqlx::query_scalar::<_, String>("SELECT role FROM user_profiles WHERE user_id = ?")
-        .bind(user_id as i64)
-        .fetch_optional(pool)
-        .await?;
+    };
 
-    let role = role.unwrap_or_else(|| "user".to_string());
-    if !matches!(role.as_str(), "user" | "admin" | "child" | "guest") {
+    warn_unknown_role(user_id, &role);
+    Ok(role)
+}
+
+fn warn_unknown_role(user_id: u64, role: &str) {
+    if !matches!(role, "user" | "admin" | "child" | "guest") {
         log::warn!(
             "Unknown access role for user {}; default access denied",
             user_id
         );
     }
-    Ok(role)
 }
 
 // Keep the SQL fallback in rooms/devices/subscriptions consistent with this policy.
@@ -74,6 +85,26 @@ pub async fn can_use_voice(user_id: u64, is_admin: bool, pool: &SqlitePool) -> R
             .await?;
 
     Ok(value.unwrap_or(1) != 0)
+}
+
+pub(crate) async fn can_receive_voice_result(
+    user_id: u64,
+    is_admin: bool,
+    admission: &str,
+    pool: &SqlitePool,
+) -> Result<bool> {
+    if !super::user::request_admission_matches(user_id, admission) {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM users u LEFT JOIN user_profiles p ON p.user_id = u.id
+         WHERE u.id = ?1 AND u.admission_generation = ?2 AND (?3 OR COALESCE(p.can_use_voice, 1) != 0))",
+    )
+    .bind(user_id as i64)
+    .bind(admission)
+    .bind(is_admin)
+    .fetch_one(pool)
+    .await?)
 }
 
 pub async fn toggle_user_voice_access(user_id: u64, pool: &SqlitePool) -> Result<bool> {
@@ -116,6 +147,31 @@ pub async fn get_user_voice_command_engine(
         .unwrap_or(default_engine))
 }
 
+pub(crate) async fn can_delegate_voice_conversation(
+    user_id: u64,
+    is_admin: bool,
+    admission: &str,
+    default_engine: VoiceCommandEngine,
+    pool: &SqlitePool,
+) -> Result<bool> {
+    let profile: Option<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT COALESCE(p.can_use_voice, 1), p.voice_command_engine
+         FROM users u LEFT JOIN user_profiles p ON p.user_id = u.id
+         WHERE u.id = ? AND u.admission_generation = ?",
+    )
+    .bind(user_id as i64)
+    .bind(admission)
+    .fetch_optional(pool)
+    .await?;
+    Ok(profile.is_some_and(|(voice, engine)| {
+        let engine = engine
+            .as_deref()
+            .map(VoiceCommandEngine::from_db)
+            .unwrap_or(default_engine);
+        (is_admin || voice != 0) && engine == VoiceCommandEngine::HaConversationFull
+    }))
+}
+
 pub async fn cycle_user_voice_command_engine(
     user_id: u64,
     default_engine: VoiceCommandEngine,
@@ -140,7 +196,11 @@ pub async fn cycle_user_voice_command_engine(
     Ok(next)
 }
 
-pub async fn set_user_role(user_id: u64, role: &str, pool: &SqlitePool) -> Result<()> {
+pub async fn set_user_role<'e>(
+    user_id: u64,
+    role: &str,
+    executor: impl Executor<'e, Database = Sqlite>,
+) -> Result<()> {
     sqlx::query(
         r#"
         INSERT INTO user_profiles (user_id, role)
@@ -150,32 +210,34 @@ pub async fn set_user_role(user_id: u64, role: &str, pool: &SqlitePool) -> Resul
     )
     .bind(user_id as i64)
     .bind(role)
-    .execute(pool)
+    .execute(executor)
     .await?;
 
     Ok(())
 }
 
 pub async fn cycle_user_role(user_id: u64, pool: &SqlitePool) -> Result<String> {
-    let current = get_user_role(user_id, pool).await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let current = get_user_role(user_id, &mut *tx).await?;
     let next = match current.as_str() {
         "user" => "child",
         "child" => "guest",
         _ => "user",
     };
 
-    set_user_role(user_id, next, pool).await?;
+    set_user_role(user_id, next, &mut *tx).await?;
 
     if matches!(next, "child" | "guest") {
-        deny_all_rooms(user_id, pool).await?;
+        deny_all_rooms(user_id, &mut tx).await?;
     } else {
-        clear_user_access_overrides(user_id, pool).await?;
+        clear_user_access_overrides(user_id, &mut tx).await?;
     }
 
+    tx.commit().await?;
     Ok(next.to_string())
 }
 
-pub async fn deny_all_rooms(user_id: u64, pool: &SqlitePool) -> Result<()> {
+async fn deny_all_rooms(user_id: u64, connection: &mut SqliteConnection) -> Result<()> {
     sqlx::query(
         r#"
         INSERT INTO user_room_access (user_id, room_id, can_view, can_control)
@@ -187,29 +249,35 @@ pub async fn deny_all_rooms(user_id: u64, pool: &SqlitePool) -> Result<()> {
         "#,
     )
     .bind(user_id as i64)
-    .execute(pool)
+    .execute(connection)
     .await?;
 
     Ok(())
 }
 
-pub async fn clear_user_access_overrides(user_id: u64, pool: &SqlitePool) -> Result<()> {
+async fn clear_user_access_overrides(
+    user_id: u64,
+    connection: &mut SqliteConnection,
+) -> Result<()> {
     sqlx::query("DELETE FROM user_device_access WHERE user_id = ?")
         .bind(user_id as i64)
-        .execute(pool)
+        .execute(&mut *connection)
         .await?;
 
     sqlx::query("DELETE FROM user_room_access WHERE user_id = ?")
         .bind(user_id as i64)
-        .execute(pool)
+        .execute(connection)
         .await?;
 
     Ok(())
 }
 
 pub async fn reset_user_access(user_id: u64, pool: &SqlitePool) -> Result<()> {
-    set_user_role(user_id, "user", pool).await?;
-    clear_user_access_overrides(user_id, pool).await
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    set_user_role(user_id, "user", &mut *tx).await?;
+    clear_user_access_overrides(user_id, &mut tx).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 pub async fn get_access_summary(
@@ -497,6 +565,37 @@ pub async fn inherit_device_access(user_id: u64, entity_id: &str, pool: &SqliteP
     Ok(())
 }
 
+// Keep the admission and role in the same SQLite snapshot as the effective ACL.
+macro_rules! user_acl_cte {
+    () => {
+        r#"WITH user_acl AS (
+            SELECT COALESCE(p.role, 'user') AS role
+            FROM users u LEFT JOIN user_profiles p ON p.user_id = u.id
+            WHERE u.id = ?1 AND (?3 IS NULL OR u.admission_generation = ?3)
+        )"#
+    };
+}
+
+macro_rules! device_acl_cte {
+    ($columns:literal, $filter:literal) => {
+        concat!(
+            user_acl_cte!(),
+            ", device_acl AS (SELECT d.id, r.hide AS room_hidden, ",
+            $columns,
+            r#"COALESCE(uda.can_view, ura.can_view, u.role IN ('user', 'admin')) AS can_view,
+                   COALESCE(uda.can_control, ura.can_control, u.role IN ('user', 'admin')) AS can_control
+            FROM user_acl u
+            JOIN devices d
+            JOIN rooms r ON r.id = d.room_id
+            LEFT JOIN user_room_access ura ON ura.room_id = d.room_id AND ura.user_id = ?1
+            LEFT JOIN user_device_access uda ON uda.entity_id = d.entity_id AND uda.user_id = ?1
+            WHERE d.archived = 0 "#,
+            $filter,
+            ") ",
+        )
+    };
+}
+
 pub async fn can_view_room(
     user_id: u64,
     is_admin: bool,
@@ -506,27 +605,25 @@ pub async fn can_view_room(
     if is_admin {
         return Ok(true);
     }
-    if !crate::db::user_exists(user_id, pool).await {
-        return Ok(false);
-    }
-    // Diagnose unknown roles while retaining explicit ACL priority in the SQL.
-    get_user_role(user_id, pool).await?;
-
-    let can_view = sqlx::query_scalar::<_, i64>(
+    let access = sqlx::query_as::<_, (String, bool)>(concat!(
+        user_acl_cte!(),
         r#"
-        SELECT COALESCE(ura.can_view, CASE WHEN COALESCE(up.role, 'user') IN ('user', 'admin') THEN 1 ELSE 0 END)
-        FROM rooms r
+        SELECT u.role, r.id IS NOT NULL AND COALESCE(ura.can_view, u.role IN ('user', 'admin')) != 0
+        FROM user_acl u
+        LEFT JOIN rooms r ON r.id = ?2 AND r.hide = 0
         LEFT JOIN user_room_access ura ON ura.room_id = r.id AND ura.user_id = ?1
-        LEFT JOIN user_profiles up ON up.user_id = ?1
-        WHERE r.id = ?2 AND r.hide = 0
         "#,
-    )
+    ))
     .bind(user_id as i64)
     .bind(room_id)
+    .bind(request_admission_generation(user_id))
     .fetch_optional(pool)
     .await?;
 
-    Ok(can_view.is_some_and(|value| value != 0))
+    Ok(access.is_some_and(|(role, can_view)| {
+        warn_unknown_role(user_id, &role);
+        can_view
+    }))
 }
 
 pub async fn can_view_device(
@@ -559,33 +656,25 @@ pub async fn can_control_device(
 }
 
 pub async fn can_notify_entity(user_id: u64, entity_id: &str, pool: &SqlitePool) -> Result<bool> {
-    if !crate::db::user_exists(user_id, pool).await {
-        return Ok(false);
-    }
-    get_user_role(user_id, pool).await?;
-    let can_notify = sqlx::query_scalar::<_, i64>(
+    let access = sqlx::query_as::<_, (String, bool)>(concat!(
+        device_acl_cte!("d.entity_id, ", "AND d.entity_id = ?2 AND r.hide = 0"),
         r#"
-        SELECT
-            CASE
-                WHEN COALESCE(uda.can_view, ura.can_view, CASE WHEN COALESCE(up.role, 'user') IN ('user', 'admin') THEN 1 ELSE 0 END) = 0 THEN 0
-                ELSE COALESCE(una.can_notify, 1)
-            END
-        FROM devices d
-        JOIN rooms r ON r.id = d.room_id AND r.hide = 0
-        LEFT JOIN user_room_access ura ON ura.room_id = d.room_id AND ura.user_id = ?1
-        LEFT JOIN user_device_access uda ON uda.entity_id = d.entity_id AND uda.user_id = ?2
+        SELECT u.role, COALESCE(d.can_view, 0) != 0 AND COALESCE(una.can_notify, 1) != 0
+        FROM user_acl u
+        LEFT JOIN device_acl d ON TRUE
         LEFT JOIN user_notification_access una ON una.entity_id = d.entity_id AND una.user_id = ?1
-        LEFT JOIN user_profiles up ON up.user_id = ?1
-        WHERE d.entity_id = ?3 AND d.archived = 0
         "#,
-    )
-    .bind(user_id as i64)
+    ))
     .bind(user_id as i64)
     .bind(entity_id)
+    .bind(request_admission_generation(user_id))
     .fetch_optional(pool)
     .await?;
 
-    Ok(can_notify.is_some_and(|value| value != 0))
+    Ok(access.is_some_and(|(role, can_notify)| {
+        warn_unknown_role(user_id, &role);
+        can_notify
+    }))
 }
 
 pub async fn can_notify_entity_for_device_id(
@@ -612,6 +701,41 @@ pub async fn can_notify_entity_for_device_id(
     }
 }
 
+#[derive(sqlx::FromRow, serde::Serialize)]
+pub(crate) struct CommandReviewDevice {
+    pub id: i64,
+    pub entity_id: String,
+    pub alias: Option<String>,
+    pub room_id: i64,
+    pub critical: bool,
+}
+
+pub(crate) async fn command_review_devices(
+    user: u64,
+    admin: bool,
+    admission: &str,
+    ids: &[i64],
+    pool: &SqlitePool,
+) -> Result<Vec<CommandReviewDevice>> {
+    Ok(sqlx::query_as(concat!(
+        device_acl_cte!(
+            "d.entity_id, d.alias, d.room_id, COALESCE(d.critical, 0) AS critical, ",
+            ""
+        ),
+        "SELECT d.id, d.entity_id, d.alias, d.room_id, d.critical
+         FROM json_each(?4) AS requested
+         JOIN device_acl d ON d.id = requested.value
+         WHERE ?2 OR (d.room_hidden = 0 AND d.can_view != 0 AND d.can_control != 0)
+         ORDER BY requested.key"
+    ))
+    .bind(user as i64)
+    .bind(admin)
+    .bind(admission)
+    .bind(serde_json::to_string(ids)?)
+    .fetch_all(pool)
+    .await?)
+}
+
 async fn get_effective_device_rule(
     user_id: u64,
     is_admin: bool,
@@ -624,35 +748,23 @@ async fn get_effective_device_rule(
             can_control: true,
         });
     }
-    if !crate::db::user_exists(user_id, pool).await {
-        return Ok(AccessRule {
-            can_view: false,
-            can_control: false,
-        });
-    }
-    get_user_role(user_id, pool).await?;
-
-    let row = sqlx::query_as::<_, (i64, i64)>(
-        r#"
-        SELECT
-            COALESCE(uda.can_view, ura.can_view, CASE WHEN COALESCE(up.role, 'user') IN ('user', 'admin') THEN 1 ELSE 0 END) AS can_view,
-            COALESCE(uda.can_control, ura.can_control, CASE WHEN COALESCE(up.role, 'user') IN ('user', 'admin') THEN 1 ELSE 0 END) AS can_control
-        FROM devices d
-        JOIN rooms r ON r.id = d.room_id
-        LEFT JOIN user_room_access ura ON ura.room_id = d.room_id AND ura.user_id = ?1
-        LEFT JOIN user_device_access uda ON uda.entity_id = d.entity_id AND uda.user_id = ?2
-        LEFT JOIN user_profiles up ON up.user_id = ?1
-        WHERE d.id = ?3 AND d.archived = 0 AND r.hide = 0
-        "#,
-    )
-    .bind(user_id as i64)
+    let row = sqlx::query_as::<_, (String, i64, i64)>(concat!(
+        device_acl_cte!("", "AND d.id = ?2 AND r.hide = 0"),
+        "SELECT u.role, COALESCE(d.can_view, 0), COALESCE(d.can_control, 0)
+         FROM user_acl u
+         LEFT JOIN device_acl d ON TRUE"
+    ))
     .bind(user_id as i64)
     .bind(device_id)
+    .bind(request_admission_generation(user_id))
     .fetch_optional(pool)
     .await?;
 
     Ok(row
-        .map(|(can_view, can_control)| AccessRule::from_row(can_view, can_control))
+        .map(|(role, can_view, can_control)| {
+            warn_unknown_role(user_id, &role);
+            AccessRule::from_row(can_view, can_control)
+        })
         .unwrap_or(AccessRule {
             can_view: false,
             can_control: false,
@@ -776,7 +888,9 @@ mod tests {
     async fn test_pool() -> Result<SqlitePool> {
         let pool = SqlitePool::connect("sqlite::memory:").await?;
 
-        sqlx::query("CREATE TABLE users (id INTEGER PRIMARY KEY)")
+        sqlx::query(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, admission_generation TEXT NOT NULL DEFAULT '')",
+        )
             .execute(&pool)
             .await?;
         sqlx::query("CREATE TABLE rooms (id INTEGER PRIMARY KEY, hide INTEGER NOT NULL DEFAULT 0)")
@@ -841,6 +955,114 @@ mod tests {
         assert!(can_view_device(10, false, 1, &pool).await?);
         assert!(can_control_device(10, false, 1, &pool).await?);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn acl_reads_require_the_original_admission_after_readmission() -> Result<()> {
+        use crate::db::{self, user};
+
+        let pool = SqlitePool::connect("sqlite::memory:").await?;
+        sqlx::migrate!("./migrations").run(&pool).await?;
+        db::rooms::sync_rooms_from_ha("room", "Room", &pool).await?;
+        db::devices::sync_device("light.test", "room", "Light", "light", &pool).await?;
+        assert!(!can_view_room(42, false, 1, &pool).await?);
+        assert!(!can_control_device(42, false, 1, &pool).await?);
+        assert!(!can_notify_entity(42, "light.test", &pool).await?);
+
+        db::add_user(42, &pool).await?;
+        set_room_access(42, 1, false, false, &pool).await?;
+        set_device_access(42, "light.test", true, true, &pool).await?;
+        let generation = user::admission_generation(42, &pool).await?.unwrap();
+        user::with_admission(
+            user::Admission {
+                user_id: 42,
+                generation,
+            },
+            async {
+                assert!(!can_view_room(42, false, 1, &pool).await?);
+                assert!(can_control_device(42, false, 1, &pool).await?);
+                assert!(can_notify_entity(42, "light.test", &pool).await?);
+                db::delete_user(42, &pool).await?;
+                db::add_user(42, &pool).await?;
+                assert!(!can_view_room(42, false, 1, &pool).await?);
+                assert!(!can_control_device(42, false, 1, &pool).await?);
+                assert!(!can_notify_entity(42, "light.test", &pool).await?);
+                Ok::<_, anyhow::Error>(())
+            },
+        )
+        .await?;
+        assert!(can_view_room(42, false, 1, &pool).await?);
+        assert!(can_control_device(42, false, 1, &pool).await?);
+        assert!(can_notify_entity(42, "light.test", &pool).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn role_and_access_changes_roll_back_together_on_room_acl_failure() -> Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "ha-access-profile-{}-{}.db",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let pool = crate::db::init(&path, std::path::Path::new("migrations")).await?;
+        let user = 42;
+        crate::db::add_user(user, &pool).await?;
+        crate::db::rooms::sync_rooms_from_ha("acl-test", "ACL", &pool).await?;
+        let entity = "light.test";
+        crate::db::devices::sync_device(entity, "acl-test", "Test", "light", &pool).await?;
+        let (device, room): (i64, i64) =
+            sqlx::query_as("SELECT id, room_id FROM devices WHERE entity_id=?")
+                .bind(entity)
+                .fetch_one(&pool)
+                .await?;
+        set_room_access(user, room, true, true, &pool).await?;
+        set_device_access(user, entity, true, true, &pool).await?;
+        assert!(!toggle_user_voice_access(user, &pool).await?);
+        toggle_device_notify_access(user, entity, &pool).await?;
+
+        sqlx::query(
+            "CREATE TRIGGER reject_room_update BEFORE UPDATE ON user_room_access
+             BEGIN SELECT RAISE(ABORT, 'fixture rejected room update'); END",
+        )
+        .execute(&pool)
+        .await?;
+        assert!(cycle_user_role(user, &pool).await.is_err());
+        assert_eq!(get_user_role(user, &pool).await?, "user");
+        assert!(can_view_room(user, false, room, &pool).await?);
+        sqlx::query("DROP TRIGGER reject_room_update")
+            .execute(&pool)
+            .await?;
+        assert_eq!(cycle_user_role(user, &pool).await?, "child");
+        assert!(!can_view_room(user, false, room, &pool).await?);
+        assert!(can_control_device(user, false, device, &pool).await?);
+
+        sqlx::query(
+            "CREATE TRIGGER reject_room_delete BEFORE DELETE ON user_room_access
+             BEGIN SELECT RAISE(ABORT, 'fixture rejected room delete'); END",
+        )
+        .execute(&pool)
+        .await?;
+        assert!(reset_user_access(user, &pool).await.is_err());
+        assert_eq!(get_user_role(user, &pool).await?, "child");
+        assert!(can_control_device(user, false, device, &pool).await?);
+        sqlx::query("DROP TRIGGER reject_room_delete")
+            .execute(&pool)
+            .await?;
+        reset_user_access(user, &pool).await?;
+        assert_eq!(get_user_role(user, &pool).await?, "user");
+        assert!(!can_use_voice(user, false, &pool).await?);
+        assert!(!can_notify_entity(user, entity, &pool).await?);
+        let overrides: i64 = sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM user_device_access WHERE user_id=?1)
+             + (SELECT COUNT(*) FROM user_room_access WHERE user_id=?1)",
+        )
+        .bind(user as i64)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(overrides, 0);
+        pool.close().await;
+        std::fs::remove_file(path)?;
         Ok(())
     }
 

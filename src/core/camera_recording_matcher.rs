@@ -92,7 +92,7 @@ async fn process_rule(
 
     if !db::camera_recording_rule_groups::rule_groups_enabled(rule.id, &config.db).await? {
         log::debug!(
-            "Camera recording rule {} skipped: all assigned groups are disabled",
+            "Camera recording rule {} skipped: an assigned group is disabled",
             rule.id
         );
         return Ok(());
@@ -127,18 +127,36 @@ async fn process_rule(
         event.entity_id, event.old_state, event.new_state
     );
 
-    match db::camera_recording_sessions::start_or_extend_session(
+    config
+        .camera_recording_recovery
+        .repair_before_trigger(config, rule.camera_id)
+        .await?;
+    let permit = config.camera_recording_tx.try_reserve();
+    let queue_error = match &permit {
+        Ok(_) => None,
+        Err(TrySendError::Full(_)) => Some("recording queue is full"),
+        Err(TrySendError::Closed(_)) => Some("recording queue is closed"),
+    };
+    match db::camera_recording_sessions::schedule_recording(
         rule,
         event_group_id,
         &trigger_summary,
         now,
+        queue_error,
         &config.db,
     )
     .await?
     {
         db::camera_recording_sessions::SessionAction::Created(session_id) => {
+            // Publish the job immediately. Activity logging does not own it.
+            permit
+                .expect("new recording requires a reserved queue slot")
+                .send(crate::core::camera_recording::RecordingJob {
+                    session_id,
+                    camera_id: rule.camera_id,
+                });
             log::info!(
-                "Camera recording rule {} matched: created session {}, camera={}, trigger={}",
+                "Camera recording rule {} matched: queued session {}, camera={}, trigger={}",
                 rule.id,
                 session_id,
                 rule.camera_id,
@@ -158,55 +176,30 @@ async fn process_rule(
                 &config.db,
             )
             .await;
-            let job = crate::core::camera_recording::RecordingJob { session_id };
-            match config.camera_recording_tx.try_send(job) {
-                Ok(()) => {
-                    log::info!("Camera recording session {} queued for worker", session_id);
-                }
-                Err(TrySendError::Full(_)) => {
-                    RECORDING_QUEUE_OVERFLOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let id = session_id.to_string();
-                    db::activity_log::log(
-                        db::activity_log::NewActivity {
-                            user_id: None,
-                            kind: "recording",
-                            entity_type: "session",
-                            entity_id: Some(&id),
-                            action: "recording_overflow",
-                            status: "overloaded",
-                            message: Some(
-                                "Bounded recording queue is full; no recording was captured",
-                            ),
-                        },
-                        &config.db,
-                    )
-                    .await?;
-                    db::camera_recording_sessions::mark_failed(
-                        session_id,
-                        "recording queue is full",
-                        &config.db,
-                    )
-                    .await?;
-                    log::warn!(
-                        "Camera recording queue is full, session {} failed",
-                        session_id
-                    );
-                }
-                Err(TrySendError::Closed(_)) => {
-                    db::camera_recording_sessions::mark_failed(
-                        session_id,
-                        "recording queue is closed",
-                        &config.db,
-                    )
-                    .await?;
-                    log::error!(
-                        "Camera recording queue is closed, session {} failed",
-                        session_id
-                    );
-                }
+        }
+        db::camera_recording_sessions::SessionAction::Dropped(session_id) => {
+            let reason = queue_error.expect("dropped recording has a queue error");
+            log::warn!("Camera recording session {} failed: {}", session_id, reason);
+            if matches!(permit, Err(TrySendError::Full(_))) {
+                RECORDING_QUEUE_OVERFLOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let id = session_id.to_string();
+                let _ = db::activity_log::log(
+                    db::activity_log::NewActivity {
+                        user_id: None,
+                        kind: "recording",
+                        entity_type: "session",
+                        entity_id: Some(&id),
+                        action: "recording_overflow",
+                        status: "overloaded",
+                        message: Some(reason),
+                    },
+                    &config.db,
+                )
+                .await;
             }
         }
         db::camera_recording_sessions::SessionAction::Extended(session_id) => {
+            drop(permit);
             log::info!(
                 "Camera recording rule {} matched: extended session {}, camera={}, trigger={}",
                 rule.id,
@@ -235,6 +228,19 @@ async fn process_rule(
                 rule.id,
                 rule.camera_id,
                 trigger_summary
+            );
+        }
+        db::camera_recording_sessions::SessionAction::SkippedStopping => {
+            log::debug!(
+                "Camera recording rule {} matched while camera {} was stopping",
+                rule.id,
+                rule.camera_id
+            );
+        }
+        db::camera_recording_sessions::SessionAction::SkippedDisabled => {
+            log::debug!(
+                "Camera recording rule {} skipped: current camera, rule or assigned group does not allow recording",
+                rule.id
             );
         }
     }
@@ -592,6 +598,262 @@ mod tests {
             ha.reads.lock().unwrap().as_slice(),
             &[vec!["binary_sensor.broken".to_string()]]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queue_rejections_and_audit_errors_never_leave_work_unowned() -> Result<()> {
+        let (mut config, _, _) = matcher_config(false).await;
+        let (tx, mut jobs) = tokio::sync::mpsc::channel(1);
+        Arc::get_mut(&mut config).unwrap().camera_recording_tx = tx;
+        let (_, active_camera) = candidate(&config, "active", None).await?;
+        sqlx::query("CREATE TRIGGER reject_test_audit BEFORE INSERT ON activity_log BEGIN SELECT RAISE(FAIL, 'injected activity error'); END")
+            .execute(&config.db).await?;
+        let first = event("off", "on");
+        process_event(config.clone(), &first).await?;
+        let (_, rejected_camera) = candidate(&config, "rejected", None).await?;
+        let mut next = first.clone();
+        next.received_at += chrono::Duration::seconds(1);
+        process_event(config.clone(), &next).await?;
+        let accepted = jobs.try_recv()?;
+        let state = db::camera_recording_sessions::get_session(accepted.session_id, &config.db)
+            .await?
+            .unwrap();
+        assert_eq!(state.camera_id, active_camera);
+        assert_eq!(state.last_event_at, next.received_at);
+        assert_eq!(state.status, "queued");
+        let rejected =
+            db::camera_recording_sessions::list_camera_sessions(rejected_camera, 10, &config.db)
+                .await?;
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].status, "failed");
+        assert_eq!(
+            rejected[0].error.as_deref(),
+            Some("recording queue is full")
+        );
+
+        jobs.close();
+        next.received_at += chrono::Duration::seconds(1);
+        process_event(config.clone(), &next).await?;
+        let rejected =
+            db::camera_recording_sessions::list_camera_sessions(rejected_camera, 10, &config.db)
+                .await?;
+        assert_eq!(rejected.len(), 2);
+        assert!(rejected.iter().all(|session| session.status == "failed"));
+        assert!(rejected
+            .iter()
+            .any(|session| session.error.as_deref() == Some("recording queue is closed")));
+        assert_eq!(config.runtime_status.read().await.ha_rule_failures, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stopped_recording_keeps_its_admitted_part_without_accepting_another_event(
+    ) -> Result<()> {
+        use crate::db::{
+            camera_recording_segments as segments, camera_recording_sessions as sessions,
+        };
+
+        let (config, _, mut jobs) = matcher_config(false).await;
+        let (_, camera) = candidate(&config, "stopping", None).await?;
+        let mut next = event("off", "on");
+        process_event(config.clone(), &next).await?;
+        let job = jobs.try_recv()?;
+        assert!(sessions::mark_recording(job.session_id, &config.db).await?);
+        let part = segments::create_live_segment(job.session_id, camera, 1, 5, &config.db)
+            .await?
+            .unwrap();
+        segments::register_paths(part, &["recording.mp4".into()], &config.db).await?;
+        let writer = segments::begin_writer(part, "capture", &config.db).await?;
+        let original = sessions::get_session(job.session_id, &config.db)
+            .await?
+            .unwrap();
+
+        sessions::request_stop(job.session_id, &config.db).await?;
+        let stopped = sessions::get_session(job.session_id, &config.db)
+            .await?
+            .unwrap();
+        next.received_at += chrono::Duration::seconds(1);
+        process_event(config.clone(), &next).await?;
+        sessions::request_stop(job.session_id, &config.db).await?;
+        let unchanged = sessions::get_session(job.session_id, &config.db)
+            .await?
+            .unwrap();
+        assert!(jobs.try_recv().is_err());
+        assert!(unchanged.stop_requested);
+        assert_eq!(unchanged.last_event_at, original.last_event_at);
+        assert_eq!(unchanged.expires_at, original.expires_at);
+        assert_eq!(unchanged.trigger_summary, original.trigger_summary);
+        assert_eq!(unchanged.stop_after_at, stopped.stop_after_at);
+        assert!(
+            segments::create_live_segment(job.session_id, camera, 2, 5, &config.db)
+                .await?
+                .is_none()
+        );
+
+        segments::mark_ready(part, "recording.mp4", 1024, next.received_at, &config.db).await?;
+        sessions::mark_pre_roll_failure(job.session_id, 15, "no preceding history", &config.db)
+            .await?;
+        let rolled_back = stopped.stop_after_at - chrono::Duration::seconds(1);
+        assert!(!sessions::mark_ready_if_due(job.session_id, rolled_back, &config.db).await?);
+        segments::finish_writer(writer, &config.db).await?;
+        assert!(sessions::mark_ready_if_due(job.session_id, rolled_back, &config.db).await?);
+        let finished = sessions::get_session(job.session_id, &config.db)
+            .await?
+            .unwrap();
+        assert_eq!(finished.status, "ready");
+        let parts = segments::list_session_segments(job.session_id, &config.db).await?;
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].status, "ready");
+        assert_eq!(parts[0].size_bytes, Some(1024));
+
+        process_event(config.clone(), &next).await?;
+        assert_ne!(jobs.try_recv()?.session_id, job.session_id);
+        assert!(jobs.try_recv().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stopped_queued_recording_does_not_start_a_capture() -> Result<()> {
+        use crate::db::{
+            camera_recording_segments as segments, camera_recording_sessions as sessions,
+        };
+
+        let (config, _, mut jobs) = matcher_config(false).await;
+        let (_, camera) = candidate(&config, "stopped before start", None).await?;
+        let mut next = event("off", "on");
+        process_event(config.clone(), &next).await?;
+        let job = jobs.try_recv()?;
+        sessions::request_stop(job.session_id, &config.db).await?;
+        next.received_at += chrono::Duration::seconds(1);
+        process_event(config.clone(), &next).await?;
+        assert!(jobs.try_recv().is_err());
+        assert!(!sessions::mark_recording(job.session_id, &config.db).await?);
+        assert!(
+            segments::create_live_segment(job.session_id, camera, 1, 5, &config.db)
+                .await?
+                .is_none()
+        );
+        assert!(sessions::mark_ready_if_due(job.session_id, Utc::now(), &config.db).await?);
+        let finished = sessions::get_session(job.session_id, &config.db)
+            .await?
+            .unwrap();
+        assert_eq!(finished.status, "failed");
+        assert!(finished.started_at.is_none());
+        assert!(segments::list_session_segments(job.session_id, &config.db)
+            .await?
+            .is_empty());
+
+        process_event(config.clone(), &next).await?;
+        assert_ne!(jobs.try_recv()?.session_id, job.session_id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disabled_camera_never_reaches_context_or_queue() -> Result<()> {
+        let (config, ha, mut jobs) = matcher_config(false).await;
+        let (_, disabled) = candidate(&config, "disabled", Some("binary_sensor.context")).await?;
+        let (_, enabled) = candidate(&config, "enabled", None).await?;
+        db::cameras::disable_camera(disabled, &config.db).await?;
+
+        process_event(config.clone(), &event("off", "on")).await?;
+
+        assert_eq!(jobs.try_recv()?.camera_id, enabled);
+        assert!(jobs.try_recv().is_err());
+        assert!(ha.reads.lock().unwrap().is_empty());
+        assert!(
+            db::camera_recording_sessions::list_camera_sessions(disabled, 10, &config.db)
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disabling_recording_during_context_blocks_creation_and_extension() -> Result<()> {
+        use crate::db::camera_recording_sessions as sessions;
+        use crate::db::{camera_recording_rule_groups as groups, camera_recording_rules as rules};
+
+        for change in [
+            "camera",
+            "rule",
+            "deleted rule",
+            "group",
+            "group membership",
+        ] {
+            for extending in [false, true] {
+                let (config, ha, mut jobs) = matcher_config(true).await;
+                let (rule_id, camera) =
+                    candidate(&config, "changing", Some("binary_sensor.context")).await?;
+                let (_, independent) = candidate(&config, "independent", None).await?;
+                let allowed_group = groups::create_group("still enabled", &config.db).await?;
+                let changed_group = groups::create_group("changed", &config.db).await?;
+                groups::add_rule_to_group(rule_id, allowed_group, &config.db).await?;
+                if change == "group" {
+                    groups::add_rule_to_group(rule_id, changed_group, &config.db).await?;
+                }
+                let trigger = event("off", "on");
+                let original = if extending {
+                    let rule = rules::get_rule(rule_id, &config.db).await?.unwrap();
+                    let sessions::SessionAction::Created(id) = sessions::start_or_extend_session(
+                        &rule,
+                        "existing",
+                        "existing",
+                        trigger.received_at - chrono::Duration::seconds(1),
+                        &config.db,
+                    )
+                    .await?
+                    else {
+                        panic!("expected a current session before {change}");
+                    };
+                    sessions::get_session(id, &config.db).await?
+                } else {
+                    None
+                };
+
+                let matcher = process_event(config.clone(), &trigger);
+                tokio::pin!(matcher);
+                tokio::select! {
+                    result = &mut matcher => panic!("context barrier bypassed for {change}: {result:?}"),
+                    _ = ha.started.notified() => {}
+                }
+                match change {
+                    "camera" => db::cameras::disable_camera(camera, &config.db).await?,
+                    "rule" => assert!(!rules::toggle_rule_enabled(rule_id, &config.db).await?),
+                    "deleted rule" => rules::soft_delete_rule(rule_id, &config.db).await?,
+                    "group" | "group membership" => {
+                        sqlx::query("UPDATE camera_recording_rule_groups SET enabled=0 WHERE id=?")
+                            .bind(changed_group)
+                            .execute(&config.db)
+                            .await?;
+                        if change == "group membership" {
+                            groups::add_rule_to_group(rule_id, changed_group, &config.db).await?;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                ha.release.notify_one();
+                matcher.await?;
+
+                assert_eq!(jobs.try_recv()?.camera_id, independent, "{change}");
+                assert!(jobs.try_recv().is_err(), "{change}");
+                let rows = sessions::list_camera_sessions(camera, 10, &config.db).await?;
+                if let Some(original) = original {
+                    assert_eq!(rows.len(), 1, "{change}");
+                    assert_eq!(rows[0].id, original.id);
+                    assert_eq!(rows[0].last_event_at, original.last_event_at, "{change}");
+                    assert_eq!(rows[0].stop_after_at, original.stop_after_at, "{change}");
+                    assert_eq!(rows[0].expires_at, original.expires_at, "{change}");
+                    assert_eq!(
+                        rows[0].trigger_summary, original.trigger_summary,
+                        "{change}"
+                    );
+                } else {
+                    assert!(rows.is_empty(), "{change}");
+                }
+                assert_eq!(config.runtime_status.read().await.ha_rule_failures, 0);
+            }
+        }
         Ok(())
     }
 

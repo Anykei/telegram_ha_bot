@@ -123,7 +123,7 @@ async fn press(
     if dialogue.get().await?.is_none() {
         dialogue.update(crate::bot::State::Idle).await?;
     }
-    handlers::handle_callback(fake.bot.clone(), q, config.clone(), dialogue.clone()).await?;
+    handlers::handle_callback(fake.bot.clone(), q, config.clone(), dialogue.clone(), None).await?;
     wait_idle(config).await
 }
 
@@ -492,6 +492,66 @@ async fn html_temperature_form_keeps_dialogue_on_read_and_uses_regular_input_val
     assert!(current(&config).view.next_state.is_none());
     assert!(dialogue.get().await?.is_none());
     assert!(resolve(&fake.bot, &cancel, &config).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_slash_cancel_disarms_the_visible_html_temperature_form() -> Result<()> {
+    use crate::bot::{published_form_tests::dispatch, router::control_tests, State};
+    use std::time::Duration;
+    use teloxide::dispatching::dialogue::InMemStorage;
+
+    let (config, ha) = mock_config().await?;
+    let fake = FakeTelegram::new().await?;
+    let storage = InMemStorage::<State>::new();
+    let dialogue = Dialogue::new(storage.clone(), ChatId(1));
+    let (room, device) = device(&config, "climate.bedroom").await?;
+    publish(
+        &fake,
+        &config,
+        Payload::Control(ControlPayload::DeviceControl { room, device }),
+    )
+    .await?;
+    let mut legacy = query(&current(&config), "unused");
+    legacy.chat_instance = "legacy".into();
+    legacy.data = Some(Payload::TemperatureInput { room, device }.to_string());
+    press(&fake, &config, &dialogue, legacy).await?;
+    let form = current(&config);
+    assert!(config.published_form_is_current(1));
+    assert_eq!(form.pages[0].kind, "form");
+
+    let bad = (
+        400,
+        json!({"ok":false,"error_code":400,"description":"Bad Request: can't parse entities"}),
+    );
+    let (bot, cancelled) = control_tests::mock_telegram_edits(vec![bad.clone(), bad]).await?;
+    let cancel = json!({"update_id":501,"message":input_message("/cancel")?});
+    assert!(dispatch(&config, &bot, &storage, cancel).await.is_err());
+    let requests = tokio::time::timeout(Duration::from_secs(5), cancelled).await???;
+    assert!(requests[0]["method"]
+        .as_str()
+        .unwrap()
+        .contains("sendWidget"));
+    assert!(requests[1]["method"]
+        .as_str()
+        .unwrap()
+        .to_ascii_lowercase()
+        .contains("sendphoto"));
+    assert_eq!(current(&config).message, form.message);
+
+    let mut input = input_message("23")?;
+    input.id = MessageId(502);
+    let update = json!({"update_id":502,"message":input});
+    let accepted = dispatch(&config, &fake.bot, &storage, update).await?;
+    wait_idle(&config).await?;
+    let temperature = ha.fetch_states_by_ids(&["climate.bedroom".into()]).await?[0]
+        .attributes
+        .temperature;
+    config.climate_controls.shutdown().await?;
+    assert_eq!(
+        (config.published_form_is_current(1), accepted, temperature),
+        (false, false, Some(22.0))
+    );
     Ok(())
 }
 

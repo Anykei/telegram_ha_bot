@@ -770,6 +770,21 @@ export async function checkRelease({root, command, evaluate, until, screenshot, 
   assert.equal(await evaluate(disabled('rooms')), 'true');
   await evaluate(`${get('r-read')}.click()`);
   await until(`${get('r-feedback')}.textContent === '' && ${disabled('rooms')} === 'false'`);
+  // A busy acknowledgement leaves the visible revision active and retryable.
+  await reload('home'); await controlRequests(); await click('rooms');
+  const busyKey = await evaluate(`${win}.__requests.at(-1).value`);
+  await reply({busy:true});
+  await until(`${disabled('rooms')} === 'false'`);
+  assert.equal(await evaluate(`${get('r-title')}.textContent`), 'Мой дом');
+  assert.equal(await evaluate(`${win}.__requests.length`), 1);
+  await click('rooms');
+  assert.equal(await evaluate(`${win}.__requests.at(-1).value`), busyKey);
+
+  await reload('home'); await failAction();
+  await evaluate(`${get('r-read')}.click()`); await reply({busy:true});
+  await until(`${get('r-read')}.disabled.toString() === 'false'`);
+  assert.equal(await evaluate(disabled('rooms')), 'true', 'Busy read preserves an unknown command outcome');
+
   // An ACK without its promised update expires once and never sends an automatic retry.
   await reload('home'); await controlRequests();
   await evaluate(`{

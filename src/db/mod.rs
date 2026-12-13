@@ -22,6 +22,7 @@ pub(crate) mod schedule_drafts;
 pub(crate) mod settings;
 pub(crate) mod state_alias_contexts;
 pub(crate) mod subscriptions;
+pub(crate) mod telegram_message_claims;
 pub(crate) mod ui_confirmations;
 pub(crate) mod ui_drafts;
 pub(crate) mod ui_text_pages;
@@ -29,24 +30,44 @@ pub(crate) mod user;
 pub(crate) mod user_display;
 pub(crate) mod user_notification_schedule;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use log::info;
 use sqlx::migrate::Migrator;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqlitePool};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 pub use user::*;
 
 const SLOW_SQLITE_OPERATION_WARNING: Duration = Duration::from_secs(2);
 
-pub async fn init(db_url: &str, migration_path: &str) -> Result<SqlitePool> {
-    prepare_db_dir(db_url).context("Error preparing db dir")?;
+pub async fn init(db_path: &Path, migrations_dir: &Path) -> Result<SqlitePool> {
+    crate::config::validate_migrations_directory(migrations_dir)?;
+    let migrator = Migrator::new(migrations_dir)
+        .await
+        .with_context(|| format!("Cannot load migrations from {}", migrations_dir.display()))?;
+    anyhow::ensure!(
+        migrator
+            .iter()
+            .any(|migration| migration.migration_type.is_up_migration()),
+        "MIGRATIONS_PATH has no migrations to apply: {}",
+        migrations_dir.display()
+    );
 
-    let opts = SqliteConnectOptions::from_str(db_url)
-        .context("Unsupported format DATABASE_URL")?
+    // SQLite still treats a leading `file:` or the special name `:memory:`
+    // as a connection directive when SQLx is given a relative filename.
+    let db_path = if db_path.is_absolute() {
+        db_path.to_owned()
+    } else {
+        std::env::current_dir()
+            .context("Error resolving the database path")?
+            .join(db_path)
+    };
+    prepare_db_dir(&db_path).context("Error preparing db dir")?;
+
+    let opts = SqliteConnectOptions::new()
+        .filename(db_path)
         .create_if_missing(true)
         .foreign_keys(true)
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
@@ -56,20 +77,11 @@ pub async fn init(db_url: &str, migration_path: &str) -> Result<SqlitePool> {
         .await
         .context("Error connecting to database")?;
 
-    let migrations_dir = Path::new(migration_path);
-    if migrations_dir.exists() {
-        let migrator = Migrator::new(migrations_dir)
-            .await
-            .with_context(|| format!("Error init migration: {:?}", migrations_dir))?;
-
-        migrator
-            .run(&pool)
-            .await
-            .context("Error running migrations")?;
-        info!("Migrations applied.");
-    } else {
-        log::warn!("Migration folder missing {:?}. check env.", migrations_dir);
-    }
+    migrator
+        .run(&pool)
+        .await
+        .context("Error running migrations")?;
+    info!("Migrations applied.");
 
     Ok(pool)
 }
@@ -101,19 +113,13 @@ where
     result
 }
 
-fn prepare_db_dir(uri: &str) -> Result<()> {
-    if let Some(path_str) = uri.strip_prefix("sqlite://") {
-        let path = Path::new(path_str);
-
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                info!("Create DB folder: {:?}", parent);
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("Fail create dir {:?}", parent))?;
-            }
+fn prepare_db_dir(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            info!("Create DB folder: {:?}", parent);
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("Fail create dir {:?}", parent))?;
         }
-    } else {
-        return Err(anyhow!("DATABASE_URL start with 'sqlite://'"));
     }
 
     Ok(())
@@ -147,29 +153,70 @@ async fn count_query(sql: &'static str, pool: &SqlitePool) -> Result<i64> {
 }
 
 pub async fn create_timestamped_backup(pool: &SqlitePool) -> Result<PathBuf> {
-    let backup_dir = PathBuf::from("backups");
-    std::fs::create_dir_all(&backup_dir)
-        .with_context(|| format!("Fail create backup dir {:?}", backup_dir))?;
-
-    let filename = format!(
-        "bot_data_{}.db",
-        chrono::Local::now().format("%Y%m%d_%H%M%S")
+    let mut connection = pool.acquire().await?;
+    let database_file: String =
+        sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
+            .fetch_one(&mut *connection)
+            .await?;
+    anyhow::ensure!(
+        !database_file.is_empty(),
+        "A file-backed SQLite database is required to create a persistent backup"
     );
-    let path = backup_dir.join(filename);
-    create_backup(path.to_string_lossy().as_ref(), pool).await?;
+    let database_dir = Path::new(&database_file)
+        .parent()
+        .context("SQLite database has no parent directory")?;
+    let backup_root = database_dir.join("backups");
+    std::fs::create_dir_all(&backup_root)
+        .with_context(|| format!("Cannot create backup directory {}", backup_root.display()))?;
+
+    let suffix: String = sqlx::query_scalar("SELECT lower(hex(randomblob(16)))")
+        .fetch_one(&mut *connection)
+        .await?;
+    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    let backup_dir = backup_root.join(format!("bot_data_{stamp}_{suffix}"));
+    let mut directory = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directory.mode(0o700);
+    }
+    directory
+        .create(&backup_dir)
+        .with_context(|| format!("Cannot reserve backup directory {}", backup_dir.display()))?;
+
+    let staging = backup_dir.join(".partial.db");
+    let path = backup_dir.join("bot_data.db");
+    let result = async {
+        let mut file = std::fs::OpenOptions::new();
+        file.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            file.mode(0o600);
+        }
+        file.open(&staging)
+            .context("Cannot reserve temporary backup file")?;
+        create_backup(&staging, &mut connection).await?;
+        std::fs::rename(&staging, &path).context("Cannot publish SQLite backup")?;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    if let Err(error) = result {
+        // Only remove the unpublished file in the directory that we reserved.
+        let _ = std::fs::remove_file(&staging);
+        let _ = std::fs::remove_dir(&backup_dir);
+        return Err(error);
+    }
+    info!("SQLite backup created: {}", path.display());
     Ok(path)
 }
 
-pub async fn create_backup(backup_path: &str, pool: &SqlitePool) -> Result<()> {
-    let _ = std::fs::remove_file(backup_path);
-
+async fn create_backup(path: &Path, connection: &mut SqliteConnection) -> Result<()> {
     sqlx::query("VACUUM INTO ?")
-        .bind(backup_path)
-        .execute(pool)
+        .bind(path.to_str().context("SQLite backup path is not UTF-8")?)
+        .execute(connection)
         .await
         .context("DB backup create error")?;
-
-    info!("✅ DB bacup successful: {}", backup_path);
     Ok(())
 }
 
@@ -193,6 +240,103 @@ pub async fn get_state_aliases(pool: &SqlitePool) -> StateMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn database_reopens_literal_filenames_with_url_punctuation() -> Result<()> {
+        const CHILD: &str = "TELEGRAM_HA_LITERAL_DATABASE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let root = std::env::temp_dir().join(format!(
+                "ha-literal-database-{}-{}",
+                std::process::id(),
+                chrono::Utc::now().timestamp_nanos_opt().unwrap()
+            ));
+            std::fs::create_dir(&root)?;
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "db::tests::database_reopens_literal_filenames_with_url_punctuation",
+                    "--nocapture",
+                ])
+                .current_dir(&root)
+                .env(CHILD, "1")
+                .output();
+            let cleanup = std::fs::remove_dir_all(&root);
+            let output = output?;
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            cleanup?;
+            return Ok(());
+        }
+
+        let migrations = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        let names = [
+            "bot.db",
+            "дом%20архив.db",
+            "дом?архив.db",
+            "file:configured.db",
+            ":memory:",
+        ];
+        for (index, name) in names.into_iter().enumerate() {
+            let path = Path::new(name);
+            let pool = init(path, &migrations).await?;
+            let user = index as u64 + 42;
+            add_user(user, &pool).await?;
+            assert_eq!(
+                sqlx::query_scalar::<_, String>("PRAGMA journal_mode")
+                    .fetch_one(&pool)
+                    .await?,
+                "wal"
+            );
+            pool.close().await;
+            assert!(path.is_file(), "Expected {}", path.display());
+            let reopened = init(path, &migrations).await?;
+            assert!(user_exists(user, &reopened).await);
+            reopened.close().await;
+        }
+        assert_eq!(std::fs::read_dir(".")?.count(), names.len());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_migration_source_leaves_new_and_existing_databases_untouched() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "ha-migration-source-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir(&root)?;
+        let missing = root.join("missing");
+        let file = root.join("migration-file.sql");
+        std::fs::write(&file, "SELECT 1;")?;
+        let empty = root.join("empty");
+        std::fs::create_dir(&empty)?;
+        let unreadable = root.join("invalid-encoding");
+        std::fs::create_dir(&unreadable)?;
+        std::fs::write(unreadable.join("1_invalid.sql"), [0xff])?;
+        let new_db_dir = root.join("new");
+        let db_path = new_db_dir.join("bot.sqlite3");
+        for source in [&missing, &file, &empty, &unreadable] {
+            let error = init(&db_path, source).await.unwrap_err();
+            assert!(error.to_string().contains(source.to_str().unwrap()));
+            assert!(!new_db_dir.exists());
+        }
+
+        let pool = init(&db_path, Path::new("migrations")).await?;
+        add_user(42, &pool).await?;
+        pool.close().await;
+        let before = std::fs::read(&db_path)?;
+        assert!(init(&db_path, &missing).await.is_err());
+        assert_eq!(std::fs::read(&db_path)?, before);
+        let reopened = init(&db_path, Path::new("migrations")).await?;
+        assert!(user_exists(42, &reopened).await);
+        reopened.close().await;
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn error_messages_keep_valid_utf8_within_byte_limit() {
@@ -268,7 +412,10 @@ mod tests {
             .bind("Проверка резервной копии")
             .execute(&pool)
             .await?;
-        create_backup(path.to_str().unwrap(), &pool).await?;
+        let mut connection = pool.acquire().await?;
+        create_backup(&path, &mut connection).await?;
+        assert!(create_backup(&path, &mut connection).await.is_err());
+        drop(connection);
         anyhow::ensure!(path.is_file(), "Backup file missing: {}", path.display());
         let backup = SqlitePool::connect_with(
             sqlx::sqlite::SqliteConnectOptions::new()
@@ -284,6 +431,57 @@ mod tests {
         pool.close().await;
         std::fs::remove_file(path)?;
         std::fs::remove_file(source_path)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_admin_backups_are_published_beside_the_wal_database() -> Result<()> {
+        let data = std::env::temp_dir().join(format!(
+            "ha-backup-volume-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir(&data)?;
+        let pool = SqlitePool::connect_with(
+            SqliteConnectOptions::new()
+                .filename(data.join("source.db"))
+                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+                .create_if_missing(true),
+        )
+        .await?;
+        sqlx::query("CREATE TABLE probe (value TEXT NOT NULL)")
+            .execute(&pool)
+            .await?;
+        sqlx::query("INSERT INTO probe VALUES ('persisted')")
+            .execute(&pool)
+            .await?;
+
+        let (first, second) = tokio::try_join!(
+            create_timestamped_backup(&pool),
+            create_timestamped_backup(&pool)
+        )?;
+        assert_ne!(first, second);
+        pool.close().await;
+        let backup_root = data.join("backups").canonicalize()?;
+        for path in [first, second] {
+            assert!(path.canonicalize()?.starts_with(&backup_root));
+            assert!(!path.with_file_name(".partial.db").exists());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o077, 0);
+            }
+            let restored = SqlitePool::connect_with(
+                SqliteConnectOptions::new().filename(path).read_only(true),
+            )
+            .await?;
+            let value: String = sqlx::query_scalar("SELECT value FROM probe")
+                .fetch_one(&restored)
+                .await?;
+            assert_eq!(value, "persisted");
+            restored.close().await;
+        }
+        std::fs::remove_dir_all(&data)?;
         Ok(())
     }
 

@@ -9,15 +9,17 @@ pub async fn process(
     text: &str,
     language: &str,
     timeout_s: u64,
+    before_send: impl FnOnce() -> Result<()>,
 ) -> Result<String> {
     let url = format!("{}/api/conversation/process", ha_url.trim_end_matches('/'));
     let client = Client::builder()
         .timeout(Duration::from_secs(timeout_s.max(5)))
         .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("Не удалось создать HA Conversation HTTP client")?;
 
-    let response = client
+    let request = client
         .post(&url)
         .bearer_auth(ha_token)
         .header(header::CONTENT_TYPE, "application/json")
@@ -25,7 +27,10 @@ pub async fn process(
             "text": text,
             "language": language,
         }))
-        .send()
+        .build()?;
+    before_send()?;
+    let response = client
+        .execute(request)
         .await
         .with_context(|| format!("Не удалось отправить команду в HA Conversation: {}", url))?;
 

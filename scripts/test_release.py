@@ -1,12 +1,15 @@
 import copy
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import tomllib
 import unittest
+from unittest.mock import patch
 
-from release import plan, release_type, render_changelog, semver, stamp, update_store, verify_image
+from release import (plan, publish_image_tag, release_type, render_changelog, reserve, resolve_image_digest,
+                     semver, stamp, update_store, verify_image, verify_latest)
 
 
 class ReleasePlanTest(unittest.TestCase):
@@ -27,6 +30,13 @@ class ReleasePlanTest(unittest.TestCase):
     def commit(self, message):
         self.git("commit", "--allow-empty", "-qm", message)
         return self.git("rev-parse", "HEAD")
+
+    def local_remote(self):
+        remote = self.repo / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
+        self.git("remote", "add", "origin", str(remote))
+        self.git("push", "-q", "--tags", "origin", "main")
+        return remote
 
     def test_initial_default_patch(self):
         self.assertEqual(plan(self.repo)["version"], "0.0.1")
@@ -78,6 +88,57 @@ class ReleasePlanTest(unittest.TestCase):
         self.commit("chore: build")
         self.assertEqual(plan(self.repo), plan(self.repo))
         self.assertEqual(plan(self.repo)["version"], "0.2.4")
+
+    def test_partial_release_is_reused_on_same_sha_and_skipped_on_a_new_sha(self):
+        self.git("tag", "0.2.3")
+        sha = self.commit("fix: camera")
+        remote = self.local_remote()
+        initial = plan(self.repo)
+        reserve(self.repo, initial["version"], sha)
+        self.assertEqual(self.git("tag"), "0.2.3")
+
+        # A fresh runner can resume after upload or failed smoke testing.
+        retry = self.repo / "retry"
+        subprocess.run(["git", "clone", "-q", str(remote), str(retry)], check=True)
+        saved = plan(retry)
+        self.assertEqual(saved["version"], "0.2.4")
+        self.assertTrue(saved["reused"])
+        reserve(retry, saved["version"], sha)
+
+        self.git("fetch", "-q", "origin", "--tags")
+        new_sha = self.commit("fix: next")
+        self.assertEqual(plan(self.repo)["version"], "0.2.5")
+        reserve(self.repo, "0.2.5", new_sha)
+        self.git("tag", "0.2.5")
+        self.git("fetch", "-q", "origin", "--tags")
+        # A run resumed after writing the source tag can repair the store.
+        self.assertTrue(plan(self.repo)["reused"])
+        self.assertEqual(plan(self.repo)["version"], "0.2.5")
+        with self.assertRaisesRegex(ValueError, "checkout no longer matches"):
+            reserve(self.repo, "0.2.5", sha)
+
+    def test_reservation_rejects_a_stale_plan_without_replacing_its_owner(self):
+        initial_sha = self.git("rev-parse", "HEAD")
+        self.local_remote()
+        reserve(self.repo, "0.0.1", initial_sha)
+        next_sha = self.commit("fix: next")
+        self.assertEqual(plan(self.repo)["version"], "0.0.1")
+        with self.assertRaisesRegex(ValueError, "reserved by another commit"):
+            reserve(self.repo, "0.0.1", next_sha)
+        ref = "refs/tags/release-reservations/0.0.1"
+        self.assertEqual(self.git("ls-remote", "--refs", "origin", ref), f"{initial_sha}\t{ref}")
+        self.git("fetch", "-q", "origin", "--tags")
+        self.assertEqual(plan(self.repo)["version"], "0.0.2")
+
+    def test_reserved_high_water_preserves_conventional_bump_from_public_tag(self):
+        self.git("tag", "0.2.3")
+        self.commit("feat: browser")
+        self.git("tag", "release-reservations/0.3.0")
+        self.commit("fix: next")
+        self.assertEqual(plan(self.repo)["version"], "0.3.1")
+        self.assertEqual(plan(self.repo)["bump"], "minor")
+        self.commit("feat!: changed protocol")
+        self.assertEqual(plan(self.repo)["version"], "1.0.0")
 
     def test_shallow_clone_is_rejected(self):
         destination = self.repo / "clone"
@@ -167,6 +228,37 @@ class ReleaseFilesTest(unittest.TestCase):
         self.assertTrue(updated.endswith('options:\n  token: ""\n'))
         self.assertFalse(update_store(path, "0.3.0", "ghcr.io/anykei/telegram_ha_bot"))
         self.assertEqual(path.read_text(), updated)
+
+    def test_latest_preflight_requires_store_version_to_match(self):
+        path = self.store()
+        image = "ghcr.io/anykei/telegram_ha_bot"
+        with self.assertRaisesRegex(ValueError, "already publish"):
+            update_store(path, "0.3.0", image, check=True, require_current=True)
+        with self.assertRaisesRegex(ValueError, "downgrade"):
+            update_store(path, "0.2.2", image, check=True, require_current=True)
+        self.assertFalse(update_store(path, "0.2.3", image, check=True, require_current=True))
+
+    def test_latest_preflight_rejects_same_version_metadata_drift(self):
+        path = self.store('slug: bot\nversion: "0.3.0"\nimage: expected\noptions:\n  enabled: true\n')
+        source = self.repo / "source.yaml"
+        source.write_text(path.read_text().replace('"0.3.0"', '"0.1.0"'))
+        notes = self.repo / "notes.md"
+        notes.write_text("## 0.3.0\n- Release notes\n")
+        published_notes = path.with_name("CHANGELOG.md")
+        args = (path, "0.3.0", "expected", notes)
+        self.assertTrue(update_store(*args, config_source=source))
+        self.assertFalse(update_store(*args, check=True, config_source=source, require_current=True))
+
+        for file in [path, published_notes]:
+            with self.subTest(file=file.name):
+                original = file.read_bytes()
+                file.write_bytes(original + b"\n")
+                before = (path.read_bytes(), published_notes.read_bytes())
+                self.assertTrue(update_store(*args, check=True, config_source=source))
+                with self.assertRaisesRegex(ValueError, "configuration or changelog differs"):
+                    update_store(*args, check=True, config_source=source, require_current=True)
+                self.assertEqual((path.read_bytes(), published_notes.read_bytes()), before)
+                file.write_bytes(original)
 
     def test_bad_store_config_is_not_changed(self):
         cases = [
@@ -299,6 +391,103 @@ class ReleaseFilesTest(unittest.TestCase):
         for data, version, sha in [(manifest, "0.4.0", "a" * 40), (manifest, "0.3.0", "b" * 40), (bad, "0.3.0", "a" * 40)]:
             with self.subTest(version=version, sha=sha), self.assertRaises(ValueError):
                 verify_image(data, version, sha)
+
+
+class RegistryResolutionTest(unittest.TestCase):
+    image = "ghcr.io/anykei/telegram_ha_bot"
+    digest = f"sha256:{'a' * 64}"
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        docker = Path(directory.name) / "docker"
+        docker.write_text(
+            '#!/bin/sh\n'
+            '[ "$*" = "buildx imagetools inspect $EXPECTED_REF --format {{.Manifest.Digest}}" ] || exit 99\n'
+            'printf "%s\\n" "$FAKE_OUTPUT"\n'
+            'printf "%s\\n" "$FAKE_ERROR" >&2\n'
+            'exit "$FAKE_STATUS"\n'
+        )
+        docker.chmod(0o700)
+        environment = patch.dict(os.environ, {
+            "PATH": f"{directory.name}{os.pathsep}{os.environ['PATH']}",
+            "EXPECTED_REF": f"{self.image}:0.3.0",
+            "FAKE_OUTPUT": self.digest,
+            "FAKE_ERROR": "",
+            "FAKE_STATUS": "0",
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def test_exact_manifest_absence_only(self):
+        self.assertEqual(resolve_image_digest(self.image, "0.3.0"), self.digest)
+        with patch.dict(os.environ, {"FAKE_STATUS": "1", "FAKE_ERROR": f"ERROR: {self.image}:0.3.0: not found"}):
+            self.assertIsNone(resolve_image_digest(self.image, "0.3.0", allow_missing=True))
+            with self.assertRaises(ValueError):
+                resolve_image_digest(self.image, "0.3.0")
+        for error in [
+            "ERROR: pull access denied, repository not found",
+            "ERROR: content at https://proxy.invalid/v2/manifest not found: not found",
+            f"ERROR: {self.image}:0.3.1: not found",
+            "ERROR: unexpected status: 401 Unauthorized",
+            "ERROR: timeout",
+        ]:
+            with self.subTest(error=error), patch.dict(os.environ, {"FAKE_STATUS": "1", "FAKE_ERROR": error}):
+                with self.assertRaises(ValueError):
+                    resolve_image_digest(self.image, "0.3.0", allow_missing=True)
+
+    def test_cli_verifies_tag_still_points_to_the_smoke_tested_digest(self):
+        script = Path(__file__).with_name("release.py")
+        command = [sys.executable, str(script), "resolve-image", "--image", self.image, "--tag", "0.3.0", "--expect"]
+        subprocess.run([*command, self.digest], capture_output=True, check=True)
+        failed = subprocess.run([*command, f"sha256:{'b' * 64}"], capture_output=True, text=True)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("moved away from the verified digest", failed.stderr)
+
+    def test_latest_guard_checks_same_or_newer_version_of_a_different_digest(self):
+        key = "org.opencontainers.image.version"
+        verify_latest({"annotations": {key: "0.2.9"}}, "0.3.0")
+        for current in ["0.3.0", "0.3.1", "1.0.0", ""]:
+            with self.subTest(current=current), self.assertRaises(ValueError):
+                verify_latest({"annotations": {key: current}}, "0.3.0")
+
+    def test_version_is_created_from_verified_digest_once_and_foreign_digest_is_preserved(self):
+        foreign = f"sha256:{'b' * 64}"
+        with patch("release.resolve_image_digest", side_effect=[None, self.digest, self.digest, foreign]), \
+             patch("release.subprocess.run") as docker:
+            publish_image_tag(self.image, "0.3.0", self.digest)
+            publish_image_tag(self.image, "0.3.0", self.digest)
+            with self.assertRaisesRegex(ValueError, "different digest"):
+                publish_image_tag(self.image, "0.3.0", self.digest)
+            docker.assert_called_once_with([
+                "docker", "buildx", "imagetools", "create", "--tag",
+                f"{self.image}:0.3.0", f"{self.image}@{self.digest}",
+            ], check=True)
+
+    def test_latest_advances_from_older_digest_and_refuses_a_moved_source_or_rollback(self):
+        previous = f"sha256:{'b' * 64}"
+        for current, higher in [("0.2.9", False), ("0.3.1", True)]:
+            with self.subTest(current=current), \
+                 patch("release.resolve_image_digest", side_effect=[self.digest, previous, self.digest]), \
+                 patch("release.subprocess.check_output", return_value=(
+                     f'{{"annotations": {{"org.opencontainers.image.version": "{current}"}}}}'
+                 )), patch("release.subprocess.run") as docker:
+                if higher:
+                    with self.assertRaisesRegex(ValueError, "already publishes"):
+                        publish_image_tag(self.image, "0.3.0", self.digest, latest=True)
+                    docker.assert_not_called()
+                else:
+                    publish_image_tag(self.image, "0.3.0", self.digest, latest=True)
+                    docker.assert_called_once_with([
+                        "docker", "buildx", "imagetools", "create", "--tag",
+                        f"{self.image}:latest", f"{self.image}@{self.digest}",
+                    ], check=True)
+        with patch("release.resolve_image_digest", side_effect=[previous, self.digest, self.digest]), \
+             patch("release.subprocess.run") as docker:
+            with self.assertRaisesRegex(ValueError, "moved away"):
+                publish_image_tag(self.image, "0.3.0", self.digest, latest=True)
+            publish_image_tag(self.image, "0.3.0", self.digest, latest=True)
+            docker.assert_not_called()
 
 
 if __name__ == "__main__":

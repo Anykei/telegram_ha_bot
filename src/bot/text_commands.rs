@@ -134,9 +134,7 @@ pub(crate) async fn device_candidates(
             entity_id: row.get("entity_id"),
             alias: row.get("alias"),
         };
-        if !db::access::can_view_device(user_id, is_admin, device.id, &config.db).await?
-            || !db::access::can_control_device(user_id, is_admin, device.id, &config.db).await?
-        {
+        if !db::access::can_control_device(user_id, is_admin, device.id, &config.db).await? {
             continue;
         }
         let room_area: Option<String> = row.get("room_area");

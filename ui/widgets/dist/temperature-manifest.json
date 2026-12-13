@@ -1,8 +1,8 @@
 {
   "designVersion": "1.0.0",
   "screen": "temperature",
-  "bytes": 9564,
-  "zlibBytes": 4094,
+  "bytes": 9562,
+  "zlibBytes": 4093,
   "limit": 4096,
   "protocol": "r1",
   "transport": "TelegramWidget",

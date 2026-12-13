@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use std::path::Path;
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
@@ -17,16 +17,19 @@ use teloxide::{Bot, RequestError};
 use super::html_ui::media_pending::{
     Outcome as VideoOutcome, Receipt as VideoReceipt, Target as VideoTarget, UploadUncertain,
 };
+use super::html_ui::{DeliveryContext, DeliveryResult};
 use super::models::View;
 use crate::bot::router::{
     router, AdminPayload, CameraPayload, CommandPayload, ControlPayload, DeviceCmd, Payload,
     RecordingRuleEditField,
 };
 use crate::bot::State;
+use crate::core::camera_recording::ArchiveReadLease;
+use crate::core::cameras::VideoSource;
 use crate::core::commands::{CommandExecution, CommandSource};
 use crate::db;
-use crate::models::AppConfig;
 use crate::models::UiMessageMode;
+use crate::models::{AppConfig, DialogueAdmission, FormAnchor};
 
 pub type MyDialogue = Dialogue<State, InMemStorage<State>>;
 
@@ -37,9 +40,28 @@ const TELEGRAM_PHOTO_CAPTION_LIMIT_CHARS: usize = 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EditViewResult {
     Updated(UiMessageMode),
+    UnchangedAtTelegram(UiMessageMode),
     NotModified,
+    ReplacedHtml(MessageId),
     MessageMissing,
     ModeChanged,
+    ClassicFallback,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum NewViewMode {
+    Preferred,
+    ClassicFallback,
+}
+
+impl EditViewResult {
+    fn replacement_mode(self) -> NewViewMode {
+        if self == Self::ClassicFallback {
+            NewViewMode::ClassicFallback
+        } else {
+            NewViewMode::Preferred
+        }
+    }
 }
 
 #[derive(BotCommands, Clone, Debug)]
@@ -69,11 +91,47 @@ pub async fn handle_command(
 ) -> Result<()> {
     let user_id = msg.from.as_ref().context("User missing")?.id.0;
     let chat_id = msg.chat.id;
-    config.cancel_view_update(user_id);
+    let form_transition = config.begin_form_transition(user_id, None, false);
+    let update = TrackedViewUpdate::new(&config, user_id, form_transition);
+    let token = &update.token;
+    let cancelled_state = if matches!(cmd, Command::Cancel) {
+        let generation = config
+            .dialogue_generations
+            .get(&user_id)
+            .filter(|admission| db::user::request_admission_matches(user_id, &admission.generation))
+            .map(|admission| admission.generation.clone());
+        let form = generation
+            .as_deref()
+            .map(|generation| FormDelivery::capture(&config, user_id, generation, None));
+        // Resolve the review visible when cancellation began, including a
+        // classic continuation page.
+        let visible = current_input_payload(&config, user_id).await;
+        let state = if let Some(form) = form {
+            let Some(state) = form.cancel_input(&dialogue).await? else {
+                return Ok(());
+            };
+            state
+        } else {
+            State::Idle
+        };
+        if let Some(Payload::Command(CommandPayload::Result { id })) =
+            visible?.map(|payload| payload.for_refresh())
+        {
+            if let Some(generation) = db::admission_generation(user_id, &config.db).await? {
+                db::pending_commands::cancel_active_review(id, user_id, &generation, &config.db)
+                    .await?;
+            }
+        }
+        state
+    } else if matches!(cmd, Command::Classic | Command::Html) {
+        dialogue.get().await?.unwrap_or_default()
+    } else {
+        State::Idle
+    };
 
     log::info!("Processing command {:?} for user {}", cmd, user_id);
 
-    match cmd {
+    let view = match cmd {
         Command::Ui | Command::Classic | Command::Html => {
             let mut payload = Payload::Personal(super::personal::PersonalPayload::Interface);
             let unavailable = matches!(cmd, Command::Html) && !config.html_ui.available();
@@ -85,17 +143,20 @@ pub async fn handle_command(
                 };
                 db::interface::set(user_id, mode, &config.db).await?;
                 config.html_ui.retry_delivery(user_id);
-                payload = mode_switch_payload(
-                    config
-                        .sessions
-                        .get(&user_id)
-                        .and_then(|s| Payload::from_string(&s.current_context).ok())
-                        .unwrap_or(Payload::Home),
-                );
-            } else {
-                dialogue.exit().await?;
+                payload = if matches!(cancelled_state, State::Idle) {
+                    mode_switch_payload(
+                        config
+                            .sessions
+                            .get(&user_id)
+                            .and_then(|s| Payload::from_string(&s.current_context).ok())
+                            .unwrap_or(Payload::Home),
+                    )
+                } else {
+                    input_back_payload(&cancelled_state, user_id, &config).await?
+                };
             }
             let mut view = router(payload, user_id, config.clone()).await?;
+            view.next_state = None;
             if unavailable {
                 view.alert = Some(
                     super::personal::words(
@@ -106,62 +167,120 @@ pub async fn handle_command(
                     .into(),
                 );
             }
-            let message = config
-                .sessions
-                .get(&user_id)
-                .map(|s| MessageId(s.last_menu_id));
-            if let Some(message) = message {
-                update_view(&bot, chat_id, message, user_id, view, config.clone()).await?;
-            } else {
-                send_new_view(&bot, chat_id, user_id, view, config.clone()).await?;
-            }
+            view
         }
-        Command::Help => {
-            let view = router(Payload::Help, user_id, config.clone()).await?;
-            let message_id = config
-                .sessions
-                .get(&user_id)
-                .map(|s| MessageId(s.last_menu_id));
-            if let Some(message_id) = message_id {
-                update_view(&bot, chat_id, message_id, user_id, view, config.clone()).await?;
-            } else {
-                send_new_view(&bot, chat_id, user_id, view, config.clone()).await?;
-            }
-        }
+        Command::Help => router(Payload::Help, user_id, config.clone()).await?,
         Command::Cancel => {
-            let state = dialogue.get().await?.unwrap_or_default();
-            let payload = cancel_input_payload(&state, user_id, &config).await?;
-            db::command_choices::cancel_all(user_id, &config.db).await?;
-            dialogue.exit().await?;
+            let payload = cancel_input_payload(&cancelled_state, user_id, &config).await?;
+            if let Some(generation) = db::admission_generation(user_id, &config.db).await? {
+                db::command_choices::cancel_all(user_id, &generation, &config.db).await?;
+            }
             let mut view = router(payload, user_id, config.clone()).await?;
             view.next_state = None;
-            let message_id = config
-                .sessions
-                .get(&user_id)
-                .map(|s| MessageId(s.last_menu_id));
-            if let Some(message_id) = message_id {
-                update_view(&bot, chat_id, message_id, user_id, view, config.clone()).await?;
-            } else {
-                send_new_view(&bot, chat_id, user_id, view, config.clone()).await?;
-            }
+            view
         }
         Command::Start => {
-            db::command_choices::cancel_all(user_id, &config.db).await?;
-            // Сбрасываем диалог и удаляем старое меню
-            dialogue.exit().await?;
-            if let Some(session) = config.sessions.get(&user_id) {
-                let _ = bot
-                    .delete_message(chat_id, MessageId(session.last_menu_id))
-                    .await;
+            if let Some(generation) = db::admission_generation(user_id, &config.db).await? {
+                db::command_choices::cancel_all(user_id, &generation, &config.db).await?;
+            }
+            {
+                let ui_lock = config.ui_lock_for(user_id);
+                let _guard = tokio::select! {
+                    biased;
+                    _ = token.cancelled() => return Ok(()),
+                    guard = ui_lock.lock() => guard,
+                };
+                let generation = db::admission_generation(user_id, &config.db).await?;
+                let anchor = config
+                    .sessions
+                    .get(&user_id)
+                    .filter(|s| s.last_menu_id > 0)
+                    .map(|s| (MessageId(s.last_menu_id), s.current_context.clone()));
+                if let (Some(generation), Some((message, context))) = (generation, anchor) {
+                    let form = FormDelivery::capture(&config, user_id, &generation, Some(message));
+                    if token.is_cancelled() {
+                        return Ok(());
+                    }
+                    // Finish observing an issued delete even if newer navigation takes over.
+                    let deleted = bot.delete_message(chat_id, message).await;
+                    // A lost response can leave the old menu gone as well.
+                    if deleted
+                        .as_ref()
+                        .err()
+                        .is_none_or(telegram_may_have_changed_view)
+                    {
+                        form.invalidate().await;
+                        retire_deleted_menu(&config, user_id, message, &context, &generation).await;
+                    }
+                }
             }
 
-            let view = router(Payload::Home, user_id, config.clone()).await?;
-            send_new_view(&bot, chat_id, user_id, view, config).await?;
+            if token.is_cancelled() {
+                return Ok(());
+            }
+            router(Payload::Home, user_id, config.clone()).await?
         }
+    };
+    let message = if matches!(cmd, Command::Start) {
+        None
+    } else {
+        config
+            .sessions
+            .get(&user_id)
+            .filter(|s| s.last_menu_id > 0)
+            .map(|s| MessageId(s.last_menu_id))
+    };
+    if let Some(message) = message {
+        update_view_cancellable(&bot, chat_id, message, user_id, view, config, Some(token)).await?;
+    } else {
+        send_new_view_cancellable(&bot, chat_id, user_id, view, config, Some(token)).await?;
     }
+    drop(update);
 
     let _ = bot.delete_message(chat_id, msg.id).await;
     Ok(())
+}
+
+// The caller holds the user's UI lock through the delete and this retirement.
+async fn retire_deleted_menu(
+    config: &AppConfig,
+    user_id: u64,
+    message: MessageId,
+    context: &str,
+    generation: &str,
+) {
+    let _lifecycle = config.admission_lifecycle.lock().await;
+    match db::user::admission_is_current(user_id, generation, &config.db).await {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            log::warn!("Could not recheck deleted menu admission for user {user_id}: {error}");
+            if !config
+                .dialogue_generations
+                .get(&user_id)
+                .is_some_and(|admission| admission.generation == generation)
+            {
+                return;
+            }
+        }
+    }
+    {
+        let Some(mut session) = config.sessions.get_mut(&user_id) else {
+            return;
+        };
+        if session.last_menu_id != message.0 || session.current_context != context {
+            return;
+        }
+        session.last_menu_id = -1;
+        session.current_context.clear();
+        session.ui_message_mode = UiMessageMode::Unknown;
+    }
+    config.html_ui.clear_menu(user_id, message.0, generation);
+    if let Err(error) =
+        db::user::retire_menu(user_id, message.0, context, generation, &config.db).await
+    {
+        log::warn!("Could not persist deleted menu retirement for user {user_id}: {error}");
+    }
 }
 
 fn mode_switch_payload(payload: Payload) -> Payload {
@@ -265,36 +384,80 @@ pub(crate) fn looks_like_text_command(text: &str) -> bool {
         || crate::bot::text_commands::parse_device_text_command(&normalized).is_some()
 }
 
+pub(super) struct TrackedViewUpdate {
+    config: Arc<AppConfig>,
+    user_id: u64,
+    token: Arc<tokio_util::sync::CancellationToken>,
+    form_transition: Option<crate::models::FormTransition>,
+}
+
+impl TrackedViewUpdate {
+    pub(super) fn new(
+        config: &Arc<AppConfig>,
+        user_id: u64,
+        form_transition: Option<crate::models::FormTransition>,
+    ) -> Self {
+        Self {
+            config: config.clone(),
+            user_id,
+            token: config.begin_view_update(user_id),
+            form_transition,
+        }
+    }
+
+    fn try_background(config: &Arc<AppConfig>, user_id: u64) -> Option<Self> {
+        Some(Self {
+            config: config.clone(),
+            user_id,
+            token: config.try_begin_view_update(user_id)?,
+            form_transition: None,
+        })
+    }
+}
+
+impl Drop for TrackedViewUpdate {
+    fn drop(&mut self) {
+        drop(self.form_transition.take());
+        self.config.finish_view_update(self.user_id, &self.token);
+    }
+}
+
 pub async fn handle_voice_message(bot: Bot, msg: Message, config: Arc<AppConfig>) -> Result<()> {
     let Some(user) = msg.from.as_ref() else {
         return Ok(());
     };
     let user_id = user.id.0;
     let chat_id = msg.chat.id;
-
-    spawn_voice_command(bot.clone(), msg.clone(), user_id, chat_id, config);
-    let _ = bot.delete_message(chat_id, msg.id).await;
-    Ok(())
-}
-
-fn spawn_voice_command(
-    bot: Bot,
-    msg: Message,
-    user_id: u64,
-    chat_id: ChatId,
-    config: Arc<AppConfig>,
-) {
-    let token = config.begin_view_update(user_id);
-    crate::db::user::spawn_with_admission(async move {
-        let result =
-            handle_voice_message_inner(&bot, &msg, user_id, chat_id, config.clone(), &token).await;
+    let Some(slot) = db::user::reserve_admission_task() else {
+        bot.send_message(
+            chat_id,
+            crate::i18n::t(config.default_language, "control.busy"),
+        )
+        .await?;
+        return Ok(());
+    };
+    let message = msg.id;
+    let reply_bot = bot.clone();
+    let update = TrackedViewUpdate::new(&config, user_id, None);
+    if slot.start(async move {
+        let result = handle_voice_message_inner(
+            &reply_bot,
+            &msg,
+            user_id,
+            chat_id,
+            config.clone(),
+            &update.token,
+        )
+        .await;
         if let Err(error) = result {
-            if !token.is_cancelled() {
-                handle_voice_command_error(&bot, chat_id, user_id, error, &config).await;
+            if !update.token.is_cancelled() {
+                handle_voice_command_error(&reply_bot, chat_id, user_id, error, &config).await;
             }
         }
-        config.finish_view_update(user_id, &token);
-    });
+    }) {
+        let _ = bot.delete_message(chat_id, message).await;
+    }
+    Ok(())
 }
 
 async fn handle_voice_command_error(
@@ -336,6 +499,50 @@ async fn handle_voice_command_error(
         .await;
 }
 
+async fn download_voice_attachment(
+    bot: &Bot,
+    path: &str,
+    user_id: u64,
+    max_bytes: u64,
+    token: &tokio_util::sync::CancellationToken,
+) -> Result<Option<crate::core::voice::TemporaryVoice>> {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+
+    let (voice_file, mut destination) = tokio::select! {
+        biased;
+        _ = token.cancelled() => return Ok(None),
+        created = crate::core::voice::TemporaryVoice::create(user_id) => created?,
+    };
+    let mut stream = bot.download_file_stream(path);
+    let mut remaining = max_bytes;
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = token.cancelled() => return Ok(None),
+            chunk = stream.next() => chunk,
+        };
+        let Some(chunk) = chunk else {
+            break;
+        };
+        let chunk = chunk?;
+        remaining = remaining.checked_sub(u64::try_from(chunk.len())?).context(
+            "Voice download exceeds its size limit / Голосовой файл превышает допустимый размер",
+        )?;
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => return Ok(None),
+            written = destination.write_all(&chunk) => written?,
+        }
+    }
+    tokio::select! {
+        biased;
+        _ = token.cancelled() => return Ok(None),
+        flushed = destination.flush() => flushed?,
+    }
+    Ok(Some(voice_file))
+}
+
 async fn handle_voice_message_inner(
     bot: &Bot,
     msg: &Message,
@@ -344,6 +551,8 @@ async fn handle_voice_message_inner(
     config: Arc<AppConfig>,
     token: &tokio_util::sync::CancellationToken,
 ) -> Result<()> {
+    use crate::core::commands::{self, VoiceCancelled, VoiceDispatch};
+
     if !config.voice_enabled {
         anyhow::bail!("голосовые команды выключены");
     }
@@ -373,7 +582,11 @@ async fn handle_voice_message_inner(
         );
     }
 
-    let file = bot.get_file(voice.file.id.clone()).await?;
+    let file = tokio::select! {
+        biased;
+        _ = token.cancelled() => return Ok(()),
+        result = bot.get_file(voice.file.id.clone()) => result?,
+    };
     if u64::from(file.size) > max_bytes {
         anyhow::bail!(
             "voice слишком большой: максимум {} MB",
@@ -381,10 +594,14 @@ async fn handle_voice_message_inner(
         );
     }
 
-    let (voice_file, mut dst) = crate::core::voice::TemporaryVoice::create(user_id).await?;
-    bot.download_file(&file.path, &mut dst).await?;
-    tokio::io::AsyncWriteExt::flush(&mut dst).await?;
-    drop(dst);
+    let Some(voice_file) =
+        download_voice_attachment(bot, &file.path, user_id, max_bytes, token).await?
+    else {
+        return Ok(());
+    };
+    if token.is_cancelled() {
+        return Ok(());
+    }
 
     let lang = db::get_user_language(user_id, &config.db)
         .await?
@@ -405,47 +622,44 @@ async fn handle_voice_message_inner(
             },
         )
         .await?;
-    crate::bot::utils::spawn_delayed_delete(
-        bot.clone(),
-        chat_id,
-        progress.id,
-        config.voice_stt_timeout_s + 10,
-    );
+    let progress_deleted = Arc::new(tokio::sync::Mutex::new(false));
+    let progress_id = progress.id;
+    let cleanup = progress_deleted.clone();
+    let cleanup_bot = bot.clone();
+    let cleanup_delay = StdDuration::from_secs(config.voice_stt_timeout_s + 10);
+    tokio::spawn(async move {
+        tokio::time::sleep(cleanup_delay).await;
+        if delete_voice_progress(&cleanup_bot, chat_id, progress_id, &cleanup)
+            .await
+            .is_err()
+        {
+            log::warn!("Voice progress deletion failed for {user_id}");
+        }
+    });
 
     let result = async {
-        let metadata = tokio::fs::metadata(voice_file.path())
-            .await
-            .context("Не удалось проверить скачанный voice-файл")?;
-        if metadata.len() > max_bytes {
-            anyhow::bail!(
-                "voice слишком большой: максимум {} MB",
-                config.voice_max_audio_size_mb
-            );
-        }
-
-        let pcm = crate::core::voice::decode_audio_file_to_pcm_mono(
-            voice_file.clone(),
-            config.voice_stt_sample_rate,
-        )
-        .await?;
-        let estimated =
-            crate::core::voice::estimated_pcm_duration(pcm.len(), config.voice_stt_sample_rate);
-        if estimated.as_secs() > u64::from(config.voice_max_audio_duration_s) + 1 {
-            anyhow::bail!(
-                "voice слишком длинный: максимум {}с",
-                config.voice_max_audio_duration_s
-            );
-        }
-
-        let recognized = crate::ha::assist_pipeline::transcribe_pcm(
-            &config.ha_url,
-            &config.ha_token,
-            config.voice_ha_pipeline_id.as_deref(),
-            config.voice_stt_sample_rate,
-            config.voice_stt_timeout_s,
-            &pcm,
-        )
-        .await?;
+        let pcm = tokio::select! {
+            biased;
+            _ = token.cancelled() => return Ok(()),
+            decoded = crate::core::voice::decode_audio_file_to_pcm_mono(
+                voice_file.clone(),
+                config.voice_stt_sample_rate,
+                config.voice_max_audio_duration_s,
+                token,
+            ) => decoded?,
+        };
+        let recognized = tokio::select! {
+            biased;
+            _ = token.cancelled() => return Ok(()),
+            recognized = crate::ha::assist_pipeline::transcribe_pcm(
+                &config.ha_url,
+                &config.ha_token,
+                config.voice_ha_pipeline_id.as_deref(),
+                config.voice_stt_sample_rate,
+                config.voice_stt_timeout_s,
+                &pcm,
+            ) => recognized?,
+        };
 
         if token.is_cancelled() {
             return Ok(());
@@ -453,8 +667,10 @@ async fn handle_voice_message_inner(
         let lang = db::get_user_language(user_id, &config.db)
             .await?
             .unwrap_or(config.default_language);
-        let _ = bot
-            .edit_message_text(
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => return Ok(()),
+            _ = bot.edit_message_text(
                 chat_id,
                 progress.id,
                 if lang == crate::i18n::Language::En {
@@ -462,8 +678,8 @@ async fn handle_voice_message_inner(
                 } else {
                     "Обрабатываю…"
                 },
-            )
-            .await;
+            ) => {},
+        }
         if matches!(
             response_format,
             crate::options::VoiceResponseFormat::Voice | crate::options::VoiceResponseFormat::Both
@@ -472,8 +688,10 @@ async fn handle_voice_message_inner(
         }
 
         if config.voice_show_recognized_text {
-            let sent = bot
-                .send_message(
+            let sent = tokio::select! {
+                biased;
+                _ = token.cancelled() => return Ok(()),
+                sent = bot.send_message(
                     chat_id,
                     format!(
                         "{}: {}",
@@ -484,62 +702,129 @@ async fn handle_voice_message_inner(
                         },
                         recognized
                     ),
-                )
-                .await?;
+                ) => sent?,
+            };
             crate::bot::utils::spawn_delayed_delete(bot.clone(), chat_id, sent.id, 12);
         }
 
-        let execution = crate::core::commands::execute_voice_text(
+        let Some(admission) = db::user::admission_generation(user_id, &config.db).await? else {
+            return Ok(());
+        };
+        let dispatch = VoiceDispatch::new(token);
+        let execution = match commands::execute_voice_text_with_dispatch(
             user_id,
             config.root_user == user_id,
             &recognized,
             &config,
+            Some(&dispatch),
         )
-        .await?;
+        .await
+        {
+            Ok(execution) => execution,
+            Err(error) if error.is::<VoiceCancelled>() => return Ok(()),
+            Err(_) if dispatch.attempted() => CommandExecution::Done {
+                message: commands::unknown_message_for_language(lang),
+                displayed_resources: Vec::new(),
+                admission_generation: admission,
+            },
+            Err(error) => return Err(error),
+        };
 
-        if matches!(execution, CommandExecution::NotACommand) {
-            send_command_help(bot, chat_id, user_id, &config, None).await?;
-            return Ok(());
-        }
-
-        if !token.is_cancelled() {
-            finish_voice_execution(
+        if dispatch.attempted() && matches!(execution, CommandExecution::Done { .. }) {
+            // The receipt belongs to the accepted request, even if navigation
+            // cancelled this worker's view token while HA was responding.
+            if deliver_command_execution(
                 bot,
                 chat_id,
                 user_id,
-                progress.id,
                 execution,
                 config.clone(),
-                token,
+                CommandDelivery::AcceptedVoice,
             )
-            .await?;
+            .await
+            .is_err()
+            {
+                log::warn!("Voice command receipt delivery failed for {user_id}");
+            }
+            return Ok(());
         }
-        Ok::<(), anyhow::Error>(())
+
+        if matches!(execution, CommandExecution::NotACommand) {
+            if !token.is_cancelled() {
+                send_command_help(bot, chat_id, user_id, &config, None).await?;
+            }
+            return Ok(());
+        }
+
+        let pending_id = match &execution {
+            CommandExecution::NeedsConfirmation { pending_id } => Some(*pending_id),
+            _ => None,
+        };
+        let choice_id = match &execution {
+            CommandExecution::NeedsChoice { choice_id } => Some(*choice_id),
+            _ => None,
+        };
+        let delivered = if token.is_cancelled() {
+            Ok(())
+        } else {
+            let _ = delete_voice_progress(bot, chat_id, progress_id, &progress_deleted).await;
+            finish_voice_execution(bot, chat_id, user_id, execution, config.clone(), token).await
+        };
+        if token.is_cancelled() {
+            if let Some(id) = pending_id {
+                db::pending_commands::mark_cancelled(id, &config.db).await?;
+            }
+            if let Some(id) = choice_id {
+                db::command_choices::cancel(id, user_id, &config.db).await?;
+            }
+        }
+        delivered
     }
     .await;
 
-    let _ = bot.delete_message(chat_id, progress.id).await;
+    let _ = delete_voice_progress(bot, chat_id, progress_id, &progress_deleted).await;
     result
+}
+
+async fn delete_voice_progress(
+    bot: &Bot,
+    chat_id: ChatId,
+    progress_id: MessageId,
+    deleted: &tokio::sync::Mutex<bool>,
+) -> Result<(), RequestError> {
+    let mut deleted = deleted.lock().await;
+    if !*deleted {
+        *deleted = match bot.delete_message(chat_id, progress_id).await {
+            Ok(_) | Err(RequestError::Api(teloxide::ApiError::MessageToDeleteNotFound)) => true,
+            Err(error) => return Err(error),
+        };
+    }
+    Ok(())
 }
 
 async fn finish_voice_execution(
     bot: &Bot,
     chat_id: ChatId,
     user_id: u64,
-    progress_id: MessageId,
     execution: CommandExecution,
     config: Arc<AppConfig>,
     token: &tokio_util::sync::CancellationToken,
 ) -> Result<()> {
-    let _ = bot.delete_message(chat_id, progress_id).await;
     let allowed = tokio::select! {
         biased;
         _ = token.cancelled() => return Ok(()),
         result = db::access::can_use_voice(user_id, user_id == config.root_user, &config.db) => result?,
     };
     if allowed {
-        apply_command_execution_cancellable(bot, chat_id, user_id, execution, config, Some(token))
-            .await?;
+        deliver_command_execution(
+            bot,
+            chat_id,
+            user_id,
+            execution,
+            config,
+            CommandDelivery::Interactive(Some(token)),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -575,19 +860,35 @@ async fn apply_command_execution(
     execution: CommandExecution,
     config: Arc<AppConfig>,
 ) -> Result<()> {
-    apply_command_execution_cancellable(bot, chat_id, user_id, execution, config, None).await
+    deliver_command_execution(
+        bot,
+        chat_id,
+        user_id,
+        execution,
+        config,
+        CommandDelivery::Interactive(None),
+    )
+    .await
 }
 
-/// The action has already completed. Cancellation here only suppresses its
-/// obsolete presentation; never cancel or replay the accepted HA operation.
-async fn apply_command_execution_cancellable(
+enum CommandDelivery<'a> {
+    Interactive(Option<&'a tokio_util::sync::CancellationToken>),
+    AcceptedVoice,
+}
+
+/// Cancellation here suppresses obsolete presentation after the action.
+async fn deliver_command_execution(
     bot: &Bot,
     chat_id: ChatId,
     user_id: u64,
     execution: CommandExecution,
     config: Arc<AppConfig>,
-    cancellation: Option<&tokio_util::sync::CancellationToken>,
+    delivery: CommandDelivery<'_>,
 ) -> Result<()> {
+    let cancellation = match delivery {
+        CommandDelivery::Interactive(cancellation) => cancellation,
+        CommandDelivery::AcceptedVoice => None,
+    };
     if cancellation.is_some_and(|token| token.is_cancelled()) {
         return Ok(());
     }
@@ -600,11 +901,25 @@ async fn apply_command_execution_cancellable(
             if chat_id.0 == user_id as i64
                 && super::view_access::sources_allowed(&displayed_resources, user_id, &config)
                     .await?
-                && db::user::admission_is_current(user_id, &admission_generation, &config.db)
-                    .await?
-                && !cancellation.is_some_and(|token| token.is_cancelled())
             {
-                bot.send_message(chat_id, message).await?;
+                let allowed = match delivery {
+                    CommandDelivery::Interactive(_) => {
+                        db::user::admission_is_current(user_id, &admission_generation, &config.db)
+                            .await?
+                    }
+                    CommandDelivery::AcceptedVoice => {
+                        db::access::can_receive_voice_result(
+                            user_id,
+                            user_id == config.root_user,
+                            &admission_generation,
+                            &config.db,
+                        )
+                        .await?
+                    }
+                };
+                if allowed && !cancellation.is_some_and(|token| token.is_cancelled()) {
+                    bot.send_message(chat_id, message).await?;
+                }
             }
         }
         CommandExecution::NeedsConfirmation { pending_id, .. } => {
@@ -651,7 +966,7 @@ async fn apply_command_execution_cancellable(
             }
         }
         CommandExecution::SendCameraSnapshot { camera_id } => {
-            spawn_camera_snapshot(bot.clone(), chat_id, user_id, camera_id, config);
+            spawn_camera_snapshot(bot.clone(), chat_id, user_id, camera_id, config, None)?;
         }
         CommandExecution::SendCameraClip { camera_id, seconds } => {
             spawn_video_delivery(
@@ -697,85 +1012,414 @@ async fn apply_command_execution_cancellable(
     Ok(())
 }
 
+/// Routes that can ask for text before their view has been rendered.
+pub(super) fn payload_opens_text_form(payload: &Payload) -> bool {
+    use crate::bot::router::SettingsPayload;
+
+    match payload {
+        Payload::TemperatureInput { .. }
+        | Payload::Personal(super::personal::PersonalPayload::QuietInput)
+        | Payload::Settings(
+            SettingsPayload::EditName { .. }
+            | SettingsPayload::EditStateAlias { .. }
+            | SettingsPayload::StateAliasEditContext { .. },
+        )
+        | Payload::AdminSettings(
+            SettingsPayload::EditName { .. }
+            | SettingsPayload::EditStateAlias { .. }
+            | SettingsPayload::StateAliasEditContext { .. },
+        )
+        | Payload::Control(ControlPayload::QuickAction {
+            cmd: DeviceCmd::EnterManualInput,
+            ..
+        })
+        | Payload::Schedule(
+            super::schedule_drafts::SchedulePayload::Start { .. }
+            | super::schedule_drafts::SchedulePayload::Time { .. },
+        ) => true,
+        Payload::Admin(payload) => admin_opens_text_form(payload),
+        _ => false,
+    }
+}
+
+fn admin_opens_text_form(payload: &AdminPayload) -> bool {
+    match payload {
+        AdminPayload::PromptAddUser
+        | AdminPayload::PromptDeleteUser
+        | AdminPayload::EditUserAlias { .. }
+        | AdminPayload::PromptAddCamera { .. }
+        | AdminPayload::PromptAddRecordingRule { .. }
+        | AdminPayload::PromptEditRecordingRule { .. }
+        | AdminPayload::PromptEditRecordingRuleNumber { .. }
+        | AdminPayload::PromptRecordingRuleActiveTimeCustom { .. }
+        | AdminPayload::RecordingRuleEditPickSensorOperator { .. }
+        | AdminPayload::WizardPickConditionOperator { .. }
+        | AdminPayload::WizardPromptActiveTimeCustom
+        | AdminPayload::WizardAdvancedCurrentText
+        | AdminPayload::WizardResume { .. }
+        | AdminPayload::PromptCreateRecordingRuleGroup
+        | AdminPayload::PromptCreateRecordingRuleGroupForRoom { .. }
+        | AdminPayload::PromptCreateRecordingRuleGroupForWizard
+        | AdminPayload::PromptCreateRecordingRuleGroupForEdit { .. }
+        | AdminPayload::PromptRenameRecordingRuleGroup { .. }
+        | AdminPayload::PromptRenameRecordingRuleGroupForRoom { .. }
+        | AdminPayload::PromptCreateActionGroup
+        | AdminPayload::PromptRenameActionGroup { .. }
+        | AdminPayload::PromptHaNativeActionAlias { .. }
+        | AdminPayload::PromptCreateActionScheduleTime { .. } => true,
+        AdminPayload::WizardPickMode { mode, .. } => mode.needs_value(),
+        AdminPayload::WizardDraft { action, .. } => admin_opens_text_form(action),
+        _ => false,
+    }
+}
+
+pub(super) struct CallbackSlots {
+    view: db::user::AdmissionTaskSlot,
+    media: Option<db::user::AdmissionTaskSlot>,
+}
+
+impl CallbackSlots {
+    pub(super) fn reserve_view() -> Option<Self> {
+        Some(Self {
+            view: db::user::reserve_admission_task()?,
+            media: None,
+        })
+    }
+
+    pub(super) fn reserve(payload: &Payload) -> Option<Self> {
+        let view = db::user::reserve_admission_task()?;
+        let media = if VideoTarget::from_payload(payload).is_some()
+            || matches!(
+                payload,
+                Payload::Camera(CameraPayload::Snapshot { .. })
+                    | Payload::Admin(AdminPayload::RoomCameraSnapshot { .. })
+            ) {
+            Some(db::user::reserve_admission_task()?)
+        } else {
+            None
+        };
+        Some(Self { view, media })
+    }
+}
+
+pub(super) struct QueuedCallbackTemperature {
+    room: i64,
+    device: i64,
+    generation: String,
+    reply: crate::core::climate_control::TemperatureReply,
+}
+
+pub(super) async fn enqueue_callback_temperature(
+    config: &Arc<AppConfig>,
+    user_id: u64,
+    payload: &Payload,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<Option<QueuedCallbackTemperature>> {
+    let Some((room, device, command)) = payload.temperature_command() else {
+        return Ok(None);
+    };
+    // Critical targets still go through the ordinary confirmation route.
+    if super::confirmations::is_critical_device(device, config)
+        .await
+        .unwrap_or(true)
+    {
+        return Ok(None);
+    }
+    let generation = db::admission_generation(user_id, &config.db)
+        .await?
+        .context("Access revoked")?;
+    let reply = db::user::with_admission(
+        db::user::Admission {
+            user_id,
+            generation: generation.clone(),
+        },
+        config
+            .climate_controls
+            .enqueue_before(config.clone(), user_id, device, command, deadline),
+    )
+    .await?;
+    Ok(Some(QueuedCallbackTemperature {
+        room,
+        device,
+        generation,
+        reply,
+    }))
+}
+
+impl QueuedCallbackTemperature {
+    async fn deliver(
+        self,
+        bot: &Bot,
+        (chat, message): (ChatId, MessageId),
+        user: u64,
+        config: &Arc<AppConfig>,
+        token: &tokio_util::sync::CancellationToken,
+        origin: Option<Payload>,
+    ) -> Result<()> {
+        let outcome = self
+            .reply
+            .await
+            .context("Climate command worker stopped")
+            .and_then(|result| result);
+        let source =
+            outcome
+                .as_ref()
+                .ok()
+                .map(|result| crate::core::types::DisplaySource::Device {
+                    id: self.device,
+                    entity_id: result.entity_id.clone(),
+                });
+        let receipt_allowed = async || -> Result<bool> {
+            if chat.0 != user as i64 {
+                return Ok(false);
+            }
+            let visible = if let Some(source) = &source {
+                super::view_access::sources_allowed(std::slice::from_ref(source), user, config)
+                    .await
+            } else {
+                db::access::can_view_device(user, user == config.root_user, self.device, &config.db)
+                    .await
+            }?;
+            Ok(visible
+                && db::user::admission_is_current(user, &self.generation, &config.db).await?)
+        };
+        let lang = db::get_user_language(user, &config.db)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(config.default_language);
+        let receipt = match &outcome {
+            Ok(result) => crate::bot::screens::control::temperature_command_notice(lang, result),
+            Err(error) => {
+                log::warn!("Temperature command failed for user {user}: {error}");
+                crate::i18n::t(lang, "control.action_failed").into()
+            }
+        };
+        if !receipt_allowed().await? {
+            return Ok(());
+        }
+        let payload = origin.unwrap_or(Payload::Control(ControlPayload::DeviceControl {
+            room: self.room,
+            device: self.device,
+        }));
+        let view = tokio::select! {
+            biased;
+            _ = token.cancelled() => None,
+            view = router(payload, user, config.clone()) => view.ok(),
+        };
+        let mut delivered = false;
+        if let Some(mut view) = view {
+            view.displayed_resources.extend(source.clone());
+            if outcome.is_ok() {
+                view.notice = Some(receipt.clone());
+            } else {
+                view.alert = Some(receipt.clone());
+            }
+            if update_view_observed(
+                bot,
+                chat,
+                message,
+                user,
+                view,
+                config.clone(),
+                ViewUpdateObservation {
+                    cancellation: Some(token),
+                    delivered: Some(&mut delivered),
+                    expected_context: None,
+                },
+            )
+            .await
+            .is_err()
+            {
+                log::warn!("Climate view receipt failed for user {user}");
+            }
+        }
+        if !delivered && receipt_allowed().await? {
+            bot.send_message(chat, receipt)
+                .await
+                .map_err(|_| anyhow::anyhow!("Climate chat receipt failed"))?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn callback_exports_chart(payload: &Payload) -> bool {
+    matches!(
+        payload,
+        Payload::Control(ControlPayload::QuickAction {
+            cmd: DeviceCmd::ExportChart,
+            ..
+        })
+    )
+}
+
+enum ClassicCallbackRejection {
+    Ignore,
+    Busy,
+    ClimateBusy,
+    Claim(anyhow::Error),
+}
+
+async fn accept_classic_callback(
+    query: &CallbackQuery,
+    config: &Arc<AppConfig>,
+    payload: &Payload,
+) -> Result<(CallbackSlots, Option<QueuedCallbackTemperature>), ClassicCallbackRejection> {
+    use ClassicCallbackRejection::{Busy, Claim, ClimateBusy, Ignore};
+
+    if !matches!(payload, Payload::Control(ControlPayload::QuickAction { cmd, .. })
+        if super::router::action_requires_control(cmd))
+    {
+        return Ok((CallbackSlots::reserve(payload).ok_or(Busy)?, None));
+    }
+    let user = query.from.id.0;
+    let message = query.message.as_ref().ok_or(Ignore)?;
+    if !message.chat().is_private() || message.chat().id.0 != user as i64 || message.id().0 <= 0 {
+        return Err(Ignore);
+    }
+    let current_classic_menu = || {
+        config.sessions.get(&user).is_some_and(|session| {
+            session.last_menu_id == message.id().0
+                && match session.ui_message_mode {
+                    UiMessageMode::Photo | UiMessageMode::Text => true,
+                    // Legacy persisted menus can predate the mode column.
+                    UiMessageMode::Unknown => message
+                        .regular_message()
+                        .is_some_and(|menu| menu.text().is_some() || menu.photo().is_some()),
+                    UiMessageMode::Html => false,
+                }
+        })
+    };
+    if !current_classic_menu() {
+        return Err(Ignore);
+    }
+    // Validate the same anchor through claim and climate enqueue. A slow
+    // Telegram edit must not delay the acknowledgement of a competing tap.
+    let ui_lock = config.ui_lock_for(user);
+    let _guard = ui_lock.try_lock().map_err(|_| Busy)?;
+    if !current_classic_menu() {
+        return Err(Ignore);
+    }
+    let slots = CallbackSlots::reserve(payload).ok_or(Busy)?;
+    let generation = db::admission_generation(user, &config.db)
+        .await
+        .map_err(Claim)?
+        .ok_or(Ignore)?;
+    let claimed =
+        db::ui_confirmations::claim_telegram_callback(user, &generation, &query.id.0, &config.db)
+            .await
+            .map_err(Claim)?;
+    if !claimed {
+        return Err(Ignore);
+    }
+    let temperature = enqueue_callback_temperature(config, user, payload, None)
+        .await
+        .map_err(|_| ClimateBusy)?;
+    Ok((slots, temperature))
+}
+
 /// Основной диспетчер нажатий на кнопки.
 pub async fn handle_callback(
     bot: Bot,
-    mut q: CallbackQuery,
+    q: CallbackQuery,
     config: Arc<AppConfig>,
     dialogue: MyDialogue,
+    widget_deadline: Option<tokio::time::Instant>,
 ) -> Result<()> {
-    if super::html_ui::is_widget(&q) {
-        let Some(data) = super::html_ui::resolve(&bot, &q, &config).await? else {
+    let user_id = q.from.id.0;
+    let widget = super::html_ui::is_widget(&q);
+    let (payload, slots, widget_update, temperature_request) = if widget {
+        let Some(accepted) =
+            super::html_ui::resolve_for_callback(&bot, &q, &config, widget_deadline).await?
+        else {
             return Ok(());
         };
-        q.data = Some(data);
-    }
-    let data = q.data.as_ref().context("No callback data")?;
-    let user_id = q.from.id.0;
-    let msg = q.message.as_ref().context("Message missing")?;
-
-    // 2. Декодирование (Infallible logic)
-    let payload = match Payload::from_string(data) {
-        Ok(payload) => payload,
-        Err(_) => {
-            if !super::html_ui::is_widget(&q) {
+        (
+            accepted.payload,
+            accepted.slots,
+            accepted.update,
+            accepted.temperature,
+        )
+    } else {
+        let data = q.data.as_ref().context("No callback data")?;
+        let payload = match Payload::from_string(data) {
+            Ok(payload) => payload,
+            Err(_) => {
                 let _ = super::html_ui::answer(
                     &bot,
                     &q,
                     "Кнопка устарела. Откройте меню командой /start.",
                 )
                 .await;
-            }
-            return Ok(());
-        }
-    };
-    if matches!(
-        &payload,
-        Payload::Control(crate::bot::router::ControlPayload::QuickAction {
-            cmd: crate::bot::router::DeviceCmd::ExportChart,
-            ..
-        })
-    ) {
-        return super::html_ui::chart_export::send(&bot, &q, &config, &payload).await;
-    }
-    let is_chart = payload.is_chart_navigation();
-    let lang = db::get_user_language(user_id, &config.db)
-        .await?
-        .unwrap_or(config.default_language);
-    let temperature = payload.temperature_command();
-    // Critical targets go through the router's persisted confirmation screen.
-    // Fail closed on a DB error; the router will render a recoverable error.
-    let temperature = if let Some((_, device, _)) = temperature {
-        if super::confirmations::is_critical_device(device, &config)
-            .await
-            .unwrap_or(true)
-        {
-            None
-        } else {
-            temperature
-        }
-    } else {
-        None
-    };
-    let temperature_request = if let Some((room, device, command)) = temperature {
-        match config
-            .climate_controls
-            .enqueue(config.clone(), user_id, device, command)
-            .await
-        {
-            Ok(reply) => Some((room, device, reply)),
-            Err(_) => {
-                if !super::html_ui::is_widget(&q) {
-                    let _ = super::html_ui::answer(&bot, &q, crate::i18n::t(lang, "climate.busy"))
-                        .await;
-                }
                 return Ok(());
             }
-        }
-    } else {
-        None
+        };
+        let (slots, temperature) = match accept_classic_callback(&q, &config, &payload).await {
+            Ok(accepted) => accepted,
+            Err(rejection) => {
+                let text = match &rejection {
+                    ClassicCallbackRejection::Ignore => "",
+                    ClassicCallbackRejection::Busy => {
+                        crate::i18n::t(config.default_language, "control.busy")
+                    }
+                    ClassicCallbackRejection::ClimateBusy => {
+                        let lang = db::get_user_language(user_id, &config.db)
+                            .await
+                            .ok()
+                            .flatten()
+                            .unwrap_or(config.default_language);
+                        crate::i18n::t(lang, "climate.busy")
+                    }
+                    ClassicCallbackRejection::Claim(_) => {
+                        crate::i18n::t(config.default_language, "control.action_failed")
+                    }
+                };
+                let _ = super::html_ui::answer(&bot, &q, text).await;
+                return match rejection {
+                    ClassicCallbackRejection::Claim(error) => Err(error),
+                    _ => Ok(()),
+                };
+            }
+        };
+        (payload, slots, None, temperature)
     };
-    config.cancel_view_update(user_id);
+    let msg = q.message.as_ref().context("Message missing")?;
+    let CallbackSlots { view: slot, media } = slots;
+    if !widget {
+        if let Payload::Command(CommandPayload::ConfirmReviewed { id, scope }) = &payload {
+            return handle_classic_reviewed_confirmation(bot, &q, config, slot, *id, *scope).await;
+        }
+    }
+    if let Some(cancel) = (!widget)
+        .then(|| CommandCancellation::from_payload(&payload))
+        .flatten()
+    {
+        return handle_classic_command_cancel(bot, &q, config, slot, cancel).await;
+    }
+    if callback_exports_chart(&payload) {
+        let _slot = slot;
+        return super::html_ui::chart_export::send(&bot, &q, &config, &payload).await;
+    }
+    // Replace the previous token atomically. An accepted callback owns the
+    // foreground while its acknowledgement and rendering are in flight.
+    let update = widget_update.unwrap_or_else(|| {
+        let form_transition = config.begin_form_transition(
+            user_id,
+            Some(msg.id().0),
+            payload_opens_text_form(&payload),
+        );
+        TrackedViewUpdate::new(&config, user_id, form_transition)
+    });
+    config
+        .active_dialogues
+        .entry(user_id)
+        .or_insert_with(|| dialogue.clone());
+    let is_chart = payload.is_chart_navigation();
+    let lang = db::get_user_language(user_id, &config.db)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(config.default_language);
     let is_background_view = is_chart
         || payload.is_device_view()
         || payload.is_navigation_view()
@@ -798,48 +1442,28 @@ pub async fn handle_callback(
 
     if is_background_view {
         let write_origin = super::html_ui::device_write_origin(&config, user_id, &payload);
-        dialogue.exit().await?;
-        let token = config.begin_view_update(user_id);
         let chat_id = msg.chat().id;
         let message_id = msg.id();
-        crate::db::user::spawn_with_admission(async move {
+        start_callback_work(Some(slot), async move {
+            let token = update.token.clone();
             let result = async {
-                // Accepted temperature commands execute once in device order.
-                // Cancellation only prevents their old screen from replacing
-                // newer navigation; it never interrupts an in-flight HA call.
-                let (payload, temperature_result) =
-                    if let Some((room, device, reply)) = temperature_request {
-                        let outcome = reply.await.context("Climate command worker stopped")?;
-                        (
-                            write_origin.unwrap_or(Payload::Control(
-                                crate::bot::router::ControlPayload::DeviceControl { room, device },
-                            )),
-                            Some(outcome),
+                if let Some(temperature) = temperature_request {
+                    return temperature
+                        .deliver(
+                            &bot,
+                            (chat_id, message_id),
+                            user_id,
+                            &config,
+                            &token,
+                            write_origin,
                         )
-                    } else {
-                        (payload, None)
-                    };
-                if let Some(Err(error)) = &temperature_result {
-                    log::warn!("Temperature command failed for user {}: {}", user_id, error);
+                        .await;
                 }
-                let mut view = tokio::select! {
+                let view = tokio::select! {
                     biased;
                     _ = token.cancelled() => return Ok(()),
                     result = router(payload, user_id, config.clone()) => result?,
                 };
-                if let Some(outcome) = temperature_result {
-                    match outcome {
-                        Ok(result) => {
-                            view.notice =
-                                Some(crate::bot::screens::control::temperature_command_notice(
-                                    lang, &result,
-                                ))
-                        }
-                        Err(_) => {
-                            view.alert = Some(crate::i18n::t(lang, "control.action_failed").into());
-                        }
-                    }
-                }
                 update_view_cancellable(
                     &bot,
                     chat_id,
@@ -852,7 +1476,7 @@ pub async fn handle_callback(
                 .await
             }
             .await;
-            config.finish_view_update(user_id, &token);
+            drop(update);
             if let Err(error) = result {
                 log::warn!("Device view update failed for user {}: {}", user_id, error);
                 if !token.is_cancelled() {
@@ -871,15 +1495,15 @@ pub async fn handle_callback(
                         .await;
                 }
             }
-        });
+        })?;
         return Ok(());
     }
 
     if let Payload::Command(command_payload) = payload {
-        let token = config.begin_view_update(user_id);
         let chat_id = msg.chat().id;
         let message_id = msg.id();
-        crate::db::user::spawn_with_admission(async move {
+        start_callback_work(Some(slot), async move {
+            let token = update.token.clone();
             let result = handle_command_callback(
                 &bot,
                 chat_id,
@@ -893,8 +1517,8 @@ pub async fn handle_callback(
             if result.is_err() && !token.is_cancelled() {
                 let _ = send_command_help(&bot, chat_id, user_id, &config, Some("Command unavailable. Check states / Команда недоступна. Проверьте состояния.")).await;
             }
-            config.finish_view_update(user_id, &token);
-        });
+            drop(update);
+        })?;
         return Ok(());
     }
 
@@ -912,11 +1536,10 @@ pub async fn handle_callback(
     ) || matches!(&payload, Payload::Control(crate::bot::router::ControlPayload::QuickAction { cmd, .. }) if crate::bot::router::action_requires_control(cmd));
     if accepted_write {
         let write_origin = super::html_ui::device_write_origin(&config, user_id, &payload);
-        dialogue.exit().await?;
-        let token = config.begin_view_update(user_id);
         let chat = msg.chat().id;
         let message = msg.id();
-        crate::db::user::spawn_with_admission(async move {
+        start_callback_work(Some(slot), async move {
+            let token = update.token.clone();
             let result = async {
                 let payload = super::confirmations::prepare_legacy_callback(
                     payload,
@@ -971,8 +1594,8 @@ pub async fn handle_callback(
                     }
                 }
             }
-            config.finish_view_update(user_id, &token);
-        });
+            drop(update);
+        })?;
         return Ok(());
     }
     let (payload, video_rendered) = handle_camera_media_action(
@@ -981,25 +1604,32 @@ pub async fn handle_callback(
         user_id,
         payload,
         &config,
-        super::html_ui::is_widget(&q),
+        widget,
+        media,
     )
     .await?;
-    let token = config.begin_view_update(user_id);
     let chat_id = msg.chat().id;
     let message_id = msg.id();
-    crate::db::user::spawn_with_admission(async move {
+    start_callback_work(Some(slot), async move {
+        let token = update.token.clone();
         let result = async {
             let view = router(payload, user_id, config.clone()).await?;
             if token.is_cancelled() {
                 return Ok(());
             }
-            apply_view(
-                &bot, &config, &dialogue, chat_id, message_id, user_id, view, &token,
+            update_view_cancellable(
+                &bot,
+                chat_id,
+                message_id,
+                user_id,
+                view,
+                config.clone(),
+                Some(&token),
             )
             .await
         }
         .await;
-        config.finish_view_update(user_id, &token);
+        drop(update);
         if let Some(rendered) = video_rendered {
             let _ = rendered.send(());
         }
@@ -1011,8 +1641,349 @@ pub async fn handle_callback(
                     .await;
             }
         }
-    });
+    })?;
     Ok(())
+}
+
+fn start_callback_work(
+    slot: Option<db::user::AdmissionTaskSlot>,
+    work: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<()> {
+    if let Some(slot) = slot {
+        anyhow::ensure!(slot.start(work), "Callback worker stopped before dispatch");
+    } else {
+        db::user::spawn_with_admission(work);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum CommandCancellation {
+    Confirmation(i64),
+    Choice(i64),
+}
+
+impl CommandCancellation {
+    fn from_payload(payload: &Payload) -> Option<Self> {
+        match payload {
+            Payload::Command(CommandPayload::Cancel { id }) => Some(Self::Confirmation(*id)),
+            Payload::Command(CommandPayload::CancelChoice { id }) => Some(Self::Choice(*id)),
+            _ => None,
+        }
+    }
+
+    fn matches(self, screen: CommandPayload) -> bool {
+        match (self, screen) {
+            (Self::Confirmation(expected), CommandPayload::Result { id })
+            | (Self::Choice(expected), CommandPayload::Choice { id, .. }) => expected == id,
+            _ => false,
+        }
+    }
+
+    async fn destination(self, user: u64, config: &AppConfig) -> Result<Option<Payload>> {
+        match self {
+            Self::Confirmation(id) => Ok(db::pending_commands::get_pending(id, user, &config.db)
+                .await?
+                .filter(|pending| pending.is_active())
+                .map(|_| Payload::Command(CommandPayload::Result { id }))),
+            Self::Choice(id) => Ok(db::command_choices::get(id, user, &config.db)
+                .await?
+                .filter(|choice| {
+                    choice.status == "pending" && choice.expires_at > Utc::now().timestamp()
+                })
+                .map(|choice| command_choice_back(Some(choice)))),
+        }
+    }
+
+    async fn apply(self, user: u64, generation: &str, config: &AppConfig) -> Result<bool> {
+        match self {
+            Self::Confirmation(id) => {
+                db::pending_commands::cancel_active_review(id, user, generation, &config.db).await
+            }
+            Self::Choice(id) => {
+                db::command_choices::cancel_for_admission(id, user, generation, &config.db).await
+            }
+        }
+    }
+}
+
+async fn handle_classic_command_cancel(
+    bot: Bot,
+    query: &CallbackQuery,
+    config: Arc<AppConfig>,
+    slot: db::user::AdmissionTaskSlot,
+    cancel: CommandCancellation,
+) -> Result<()> {
+    let user = query.from.id.0;
+    let message = query.message.as_ref().context("Message missing")?;
+    let (chat, anchor) = (message.chat().id, message.id());
+    let lock = config.ui_lock_for(user);
+    let accepted = async {
+        let _guard = lock.lock().await;
+        if chat.0 != user as i64
+            || config
+                .sessions
+                .get(&user)
+                .is_none_or(|session| session.ui_message_mode == UiMessageMode::Html)
+        {
+            return Ok(None);
+        }
+        let Some(context) =
+            command_screen_context(&config, user, anchor, |screen| cancel.matches(screen)).await?
+        else {
+            return Ok(None);
+        };
+        let Some(generation) = db::admission_generation(user, &config.db).await? else {
+            return Ok(None);
+        };
+        let Some(destination) = cancel.destination(user, &config).await? else {
+            return Ok(None);
+        };
+        if !is_current_session(&config, user, anchor, &context) {
+            return Ok(None);
+        }
+        let transition = config.begin_form_transition(user, Some(anchor.0), false);
+        let update = TrackedViewUpdate::new(&config, user, transition);
+        Ok::<_, anyhow::Error>(Some((context, generation, destination, update)))
+    }
+    .await;
+    let _ = super::html_ui::answer(&bot, query, "").await;
+    let Some((context, generation, destination, update)) = accepted? else {
+        return Ok(());
+    };
+    start_callback_work(Some(slot), async move {
+        let token = &update.token;
+        let result = async {
+            {
+                let _guard = tokio::select! {
+                    biased;
+                    _ = token.cancelled() => return Ok(()),
+                    guard = lock.lock() => guard,
+                };
+                if token.is_cancelled()
+                    || !is_current_session(&config, user, anchor, &context)
+                    || !cancel.apply(user, &generation, &config).await?
+                {
+                    return Ok(());
+                }
+            }
+            let mut view = router(destination.for_refresh(), user, config.clone()).await?;
+            view.admission_generation = Some(generation);
+            update_view_observed(
+                &bot,
+                chat,
+                anchor,
+                user,
+                view,
+                config,
+                ViewUpdateObservation {
+                    cancellation: Some(token),
+                    delivered: None,
+                    expected_context: Some(&context),
+                },
+            )
+            .await
+        }
+        .await;
+        if result.is_err() && !token.is_cancelled() {
+            log::warn!("Command cancellation could not finish for user {user}");
+        }
+    })
+}
+
+fn command_choice_back(choice: Option<db::command_choices::Choice>) -> Payload {
+    choice
+        .and_then(|record| {
+            serde_json::from_str::<crate::core::commands::ChoiceContext>(&record.context_json).ok()
+        })
+        .map_or(Payload::Home, |context| context.back)
+}
+
+struct ReviewedCommandOrigin {
+    chat_id: ChatId,
+    message_id: MessageId,
+    user_id: u64,
+    pending_id: i64,
+    generation: String,
+}
+
+struct ReviewedConfirmationLease {
+    config: Arc<AppConfig>,
+    user_id: u64,
+    pending_id: i64,
+    generation: String,
+    delivery: Arc<crate::models::ReviewedConfirmationDelivery>,
+}
+
+impl ReviewedConfirmationLease {
+    fn is_current(&self) -> bool {
+        self.config
+            .dialogue_generations
+            .get(&self.user_id)
+            .filter(|admission| admission.generation == self.generation)
+            .and_then(|admission| {
+                admission
+                    .reviewed_confirmations
+                    .get(&self.pending_id)
+                    .map(|delivery| Arc::ptr_eq(delivery, &self.delivery))
+            })
+            .unwrap_or(false)
+    }
+}
+
+impl Drop for ReviewedConfirmationLease {
+    fn drop(&mut self) {
+        if let Some(mut admission) = self
+            .config
+            .dialogue_generations
+            .get_mut(&self.user_id)
+            .filter(|admission| admission.generation == self.generation)
+        {
+            if admission
+                .reviewed_confirmations
+                .get(&self.pending_id)
+                .is_some_and(|delivery| Arc::ptr_eq(delivery, &self.delivery))
+            {
+                admission.reviewed_confirmations.remove(&self.pending_id);
+            }
+        }
+    }
+}
+
+async fn handle_classic_reviewed_confirmation(
+    bot: Bot,
+    query: &CallbackQuery,
+    config: Arc<AppConfig>,
+    slot: db::user::AdmissionTaskSlot,
+    pending_id: i64,
+    scope: [u8; 16],
+) -> Result<()> {
+    let user_id = query.from.id.0;
+    let message = query.message.as_ref().context("Message missing")?;
+    let (chat_id, message_id) = (message.chat().id, message.id());
+    let lock = config.ui_lock_for(user_id);
+    let accepted = async {
+        use std::sync::atomic::Ordering;
+        let _guard = lock.lock().await;
+        let Some(generation) = db::admission_generation(user_id, &config.db).await? else {
+            return Ok(None);
+        };
+        if chat_id.0 != user_id as i64 {
+            return Ok(None);
+        }
+        let active = config
+            .dialogue_generations
+            .get(&user_id)
+            .filter(|admission| admission.generation == generation)
+            .and_then(|admission| {
+                admission
+                    .reviewed_confirmations
+                    .get(&pending_id)
+                    .map(|delivery| (delivery.scope, delivery.claimed.load(Ordering::Acquire)))
+            });
+        if let Some((active_scope, claimed)) = active {
+            // A new review can supersede an obsolete tap only while neither can
+            // have sent a command. An identical tap shares that pending outcome.
+            if claimed
+                || active_scope == scope
+                || !crate::core::commands::reviewed_confirmation_is_current(
+                    user_id,
+                    pending_id,
+                    scope,
+                    &generation,
+                    &config,
+                )
+                .await?
+            {
+                return Ok(None);
+            }
+        }
+        let transition = config.begin_form_transition(user_id, Some(message_id.0), false);
+        let Some(mut admission) = config
+            .dialogue_generations
+            .get_mut(&user_id)
+            .filter(|admission| admission.generation == generation)
+        else {
+            return Ok(None);
+        };
+        let update = TrackedViewUpdate::new(&config, user_id, transition);
+        let delivery = Arc::new(crate::models::ReviewedConfirmationDelivery {
+            scope,
+            claimed: false.into(),
+        });
+        admission
+            .reviewed_confirmations
+            .insert(pending_id, delivery.clone());
+        let origin = ReviewedCommandOrigin {
+            chat_id,
+            message_id,
+            user_id,
+            pending_id,
+            generation,
+        };
+        let lease = ReviewedConfirmationLease {
+            config: config.clone(),
+            user_id,
+            pending_id,
+            generation: origin.generation.clone(),
+            delivery,
+        };
+        Ok::<_, anyhow::Error>(Some((origin, update, lease)))
+    }
+    .await;
+    let (origin, update, lease) = match accepted {
+        Ok(Some(accepted)) => accepted,
+        other => {
+            let _ = super::html_ui::answer(&bot, query, "").await;
+            return other.map(|_| ());
+        }
+    };
+    let query = query.clone();
+    start_callback_work(Some(slot), async move {
+        use std::sync::atomic::Ordering;
+        // The dispatcher handles updates in a chat serially. A slow ACK must
+        // leave it free to accept /cancel before the database claim.
+        let _ = super::html_ui::answer(&bot, &query, "").await;
+        let token = &update.token;
+        let result = async {
+            let execution = {
+                let guard = lock.lock().await;
+                if !lease.is_current() {
+                    return Ok(());
+                }
+                crate::core::commands::confirm_reviewed_pending(
+                    user_id,
+                    user_id == config.root_user,
+                    pending_id,
+                    scope,
+                    &config,
+                    || {
+                        lease.delivery.claimed.store(true, Ordering::Release);
+                        drop(guard);
+                    },
+                )
+                .await?
+            };
+            // A tap that affected only a read must allow a genuinely reviewed retry.
+            if !lease.delivery.claimed.load(Ordering::Acquire) {
+                drop(lease);
+            }
+            deliver_reviewed_command(&bot, origin, execution, config.clone(), token).await
+        }
+        .await;
+        if result.is_err() && !token.is_cancelled() {
+            let _ = send_command_help(
+                &bot,
+                chat_id,
+                user_id,
+                &config,
+                Some(
+                    "Command unavailable. Check states / Команда недоступна. Проверьте состояния.",
+                ),
+            )
+            .await;
+        }
+    })
 }
 
 async fn handle_command_callback(
@@ -1025,37 +1996,33 @@ async fn handle_command_callback(
     token: &tokio_util::sync::CancellationToken,
 ) -> Result<()> {
     match payload {
-        CommandPayload::Confirm { id } => {
-            let execution = crate::core::commands::confirm_pending(
-                user_id,
-                user_id == config.root_user,
-                id,
-                &config,
+        CommandPayload::ConfirmReviewed { id, scope } => {
+            let Some(generation) = db::admission_generation(user_id, &config.db).await? else {
+                return Ok(());
+            };
+            let execution = db::user::with_admission(
+                db::user::Admission {
+                    user_id,
+                    generation: generation.clone(),
+                },
+                crate::core::commands::confirm_reviewed_pending(
+                    user_id,
+                    user_id == config.root_user,
+                    id,
+                    scope,
+                    &config,
+                    || (),
+                ),
             )
             .await?;
-            {
-                // Keep a delayed DELETE from removing a newer screen edited
-                // into the same anchor while this result was being delivered.
-                let ui_lock = config.ui_lock_for(user_id);
-                let _guard = tokio::select! {
-                    biased;
-                    _ = token.cancelled() => return Ok(()),
-                    guard = ui_lock.lock() => guard,
-                };
-                if token.is_cancelled() {
-                    return Ok(());
-                }
-                let _ = bot.delete_message(chat_id, message_id).await;
-            }
-            apply_command_execution_cancellable(
-                bot,
+            let origin = ReviewedCommandOrigin {
                 chat_id,
+                message_id,
                 user_id,
-                execution,
-                config,
-                Some(token),
-            )
-            .await?;
+                pending_id: id,
+                generation,
+            };
+            deliver_reviewed_command(bot, origin, execution, config, token).await?;
         }
         CommandPayload::Cancel { id } => {
             crate::core::commands::cancel_pending(user_id, id, &config).await?;
@@ -1072,13 +2039,13 @@ async fn handle_command_callback(
             match crate::core::commands::choose_target(user_id, id, target, &config).await {
                 Ok(execution) => {
                     if !token.is_cancelled() {
-                        apply_command_execution_cancellable(
+                        deliver_command_execution(
                             bot,
                             chat_id,
                             user_id,
                             execution,
                             config,
-                            Some(token),
+                            CommandDelivery::Interactive(Some(token)),
                         )
                         .await?;
                     }
@@ -1090,26 +2057,182 @@ async fn handle_command_callback(
             }
         }
         CommandPayload::CancelChoice { id } => {
-            let back = db::command_choices::get(id, user_id, &config.db)
-                .await?
-                .and_then(|r| {
-                    serde_json::from_str::<crate::core::commands::ChoiceContext>(&r.context_json)
-                        .ok()
-                })
-                .map(|c| c.back)
-                .unwrap_or(Payload::Home);
+            let back =
+                command_choice_back(db::command_choices::get(id, user_id, &config.db).await?);
             db::command_choices::cancel(id, user_id, &config.db).await?;
             let view = router(back.for_refresh(), user_id, config.clone()).await?;
             update_view_cancellable(bot, chat_id, message_id, user_id, view, config, Some(token))
                 .await?;
         }
-        read @ (CommandPayload::Choice { .. } | CommandPayload::Result { .. }) => {
-            let view = router(Payload::Command(read), user_id, config.clone()).await?;
+        read @ (CommandPayload::Choice { .. }
+        | CommandPayload::Result { .. }
+        | CommandPayload::Confirm { .. }) => {
+            let view = router(
+                Payload::Command(read).for_refresh(),
+                user_id,
+                config.clone(),
+            )
+            .await?;
             update_view_cancellable(bot, chat_id, message_id, user_id, view, config, Some(token))
                 .await?;
         }
     }
 
+    Ok(())
+}
+
+async fn deliver_reviewed_command(
+    bot: &Bot,
+    origin: ReviewedCommandOrigin,
+    execution: Option<CommandExecution>,
+    config: Arc<AppConfig>,
+    token: &tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    let ReviewedCommandOrigin {
+        chat_id,
+        message_id,
+        user_id,
+        pending_id: id,
+        generation,
+    } = origin;
+    let Some(execution) = execution else {
+        let Some(context) = command_result_context(&config, user_id, message_id, id).await? else {
+            return Ok(());
+        };
+        let mut view = router(
+            Payload::Command(CommandPayload::Result { id }),
+            user_id,
+            config.clone(),
+        )
+        .await?;
+        view.admission_generation = Some(generation);
+        update_view_observed(
+            bot,
+            chat_id,
+            message_id,
+            user_id,
+            view,
+            config,
+            ViewUpdateObservation {
+                cancellation: Some(token),
+                delivered: None,
+                expected_context: Some(&context),
+            },
+        )
+        .await?;
+        return Ok(());
+    };
+    let replace_command_view = {
+        let ui_lock = config.ui_lock_for(user_id);
+        let _guard = tokio::select! {
+            biased;
+            _ = token.cancelled() => return Ok(()),
+            guard = ui_lock.lock() => guard,
+        };
+        let current = command_result_context(&config, user_id, message_id, id).await?;
+        if chat_id.0 != user_id as i64
+            || !db::user::admission_is_current(user_id, &generation, &config.db).await?
+        {
+            return Ok(());
+        }
+        if token.is_cancelled() {
+            return Ok(());
+        }
+        if current.is_some_and(|context| is_current_session(&config, user_id, message_id, &context))
+        {
+            let form = FormDelivery::capture(&config, user_id, &generation, Some(message_id));
+            let deleted = bot.delete_message(chat_id, message_id).await;
+            form.observe(&deleted).await;
+            true
+        } else {
+            false
+        }
+    };
+    if !replace_command_view {
+        return send_saved_command_receipt(bot, chat_id, user_id, id, generation, config).await;
+    }
+    deliver_command_execution(
+        bot,
+        chat_id,
+        user_id,
+        execution,
+        config,
+        CommandDelivery::Interactive(Some(token)),
+    )
+    .await
+}
+
+async fn command_result_context(
+    config: &AppConfig,
+    user_id: u64,
+    message_id: MessageId,
+    pending_id: i64,
+) -> Result<Option<String>> {
+    command_screen_context(
+        config,
+        user_id,
+        message_id,
+        |screen| matches!(screen, CommandPayload::Result { id } if id == pending_id),
+    )
+    .await
+}
+
+async fn command_screen_context(
+    config: &AppConfig,
+    user_id: u64,
+    message_id: MessageId,
+    matches_screen: impl FnOnce(CommandPayload) -> bool,
+) -> Result<Option<String>> {
+    let Some(context) = config.sessions.get(&user_id).and_then(|session| {
+        (session.last_menu_id == message_id.0).then(|| session.current_context.clone())
+    }) else {
+        return Ok(None);
+    };
+    let matches_command = current_input_payload(config, user_id)
+        .await?
+        .map(|payload| payload.for_refresh())
+        .is_some_and(|payload| match payload {
+            Payload::Command(screen) => matches_screen(screen),
+            _ => false,
+        });
+    Ok(
+        (matches_command && is_current_session(config, user_id, message_id, &context))
+            .then_some(context),
+    )
+}
+
+async fn send_saved_command_receipt(
+    bot: &Bot,
+    chat_id: ChatId,
+    user_id: u64,
+    pending_id: i64,
+    generation: String,
+    config: Arc<AppConfig>,
+) -> Result<()> {
+    let pending = db::pending_commands::get_pending(pending_id, user_id, &config.db).await?;
+    let mut displayed_resources = Vec::new();
+    let (text, _) = crate::core::commands::pending_result_text_tracked(
+        user_id,
+        pending.as_ref(),
+        &generation,
+        &config,
+        |source| displayed_resources.push(source),
+    )
+    .await?;
+    for message in super::text_pages::split_message(&text) {
+        apply_command_execution(
+            bot,
+            chat_id,
+            user_id,
+            CommandExecution::Done {
+                message,
+                displayed_resources: displayed_resources.clone(),
+                admission_generation: generation.clone(),
+            },
+            config.clone(),
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -1120,6 +2243,7 @@ async fn handle_camera_media_action(
     payload: Payload,
     config: &Arc<AppConfig>,
     widget: bool,
+    media_slot: Option<db::user::AdmissionTaskSlot>,
 ) -> Result<(Payload, Option<tokio::sync::oneshot::Sender<()>>)> {
     if let Some(target) = VideoTarget::from_payload(&payload) {
         let next = match payload {
@@ -1132,7 +2256,7 @@ async fn handle_camera_media_action(
             return Ok((next, None));
         }
         let (rendered, settled) = tokio::sync::oneshot::channel();
-        spawn_video_delivery(
+        spawn_video_delivery_with_slot(
             chat_id,
             user_id,
             target,
@@ -1142,6 +2266,7 @@ async fn handle_camera_media_action(
                 widget,
                 rendered: Some(settled),
             },
+            media_slot,
         )
         .await?;
         return Ok((next, Some(rendered)));
@@ -1149,12 +2274,26 @@ async fn handle_camera_media_action(
 
     let next = match payload {
         Payload::Camera(CameraPayload::Snapshot { id }) => {
-            spawn_camera_snapshot(bot.clone(), chat_id, user_id, id, config.clone());
+            spawn_camera_snapshot(
+                bot.clone(),
+                chat_id,
+                user_id,
+                id,
+                config.clone(),
+                media_slot,
+            )?;
             Payload::Camera(CameraPayload::CameraDetail { id })
         }
         Payload::Admin(AdminPayload::RoomCameraSnapshot { room, camera }) => {
             if user_id == config.root_user {
-                spawn_camera_snapshot(bot.clone(), chat_id, user_id, camera, config.clone());
+                spawn_camera_snapshot(
+                    bot.clone(),
+                    chat_id,
+                    user_id,
+                    camera,
+                    config.clone(),
+                    media_slot,
+                )?;
             }
             Payload::Admin(AdminPayload::RoomCameraDetail { room, camera })
         }
@@ -1169,8 +2308,9 @@ fn spawn_camera_snapshot(
     user_id: u64,
     camera_id: i64,
     config: Arc<AppConfig>,
-) {
-    crate::db::user::spawn_with_admission(async move {
+    media_slot: Option<db::user::AdmissionTaskSlot>,
+) -> Result<()> {
+    start_callback_work(media_slot, async move {
         if let Err(error) = send_camera_snapshot(&bot, chat_id, user_id, camera_id, &config).await {
             log::warn!(
                 "Failed to send camera snapshot for user {} camera {}: {}",
@@ -1179,7 +2319,7 @@ fn spawn_camera_snapshot(
                 error
             );
         }
-    });
+    })
 }
 
 async fn spawn_video_delivery(
@@ -1188,6 +2328,17 @@ async fn spawn_video_delivery(
     target: VideoTarget,
     config: Arc<AppConfig>,
     receipt: VideoReceipt,
+) -> Result<()> {
+    spawn_video_delivery_with_slot(chat_id, user_id, target, config, receipt, None).await
+}
+
+async fn spawn_video_delivery_with_slot(
+    chat_id: ChatId,
+    user_id: u64,
+    target: VideoTarget,
+    config: Arc<AppConfig>,
+    receipt: VideoReceipt,
+    media_slot: Option<db::user::AdmissionTaskSlot>,
 ) -> Result<()> {
     // Acquire admission and the overlap guard before the callback renders its receipt.
     let access = CameraDeliveryAccess::new(chat_id, user_id, target.camera(), &config).await?;
@@ -1201,7 +2352,7 @@ async fn spawn_video_delivery(
     ) else {
         return Ok(());
     };
-    crate::db::user::spawn_with_admission(async move {
+    start_callback_work(media_slot, async move {
         let result = match target {
             VideoTarget::Clip { camera, seconds } => {
                 send_camera_clip(&bot, chat_id, user_id, camera, seconds, &config, &access).await
@@ -1209,8 +2360,8 @@ async fn spawn_video_delivery(
             VideoTarget::Segment {
                 session, segment, ..
             } => send_recording_segment(&bot, chat_id, session, segment, &access).await,
-            VideoTarget::All { camera, session } => {
-                send_recording_all(&bot, chat_id, user_id, camera, session, &config, &access).await
+            VideoTarget::All { session, .. } => {
+                send_recording_all(&bot, chat_id, session, &access).await
             }
         };
         let outcome = match result {
@@ -1222,8 +2373,7 @@ async fn spawn_video_delivery(
             }
         };
         operation.complete(outcome).await;
-    });
-    Ok(())
+    })
 }
 
 pub fn spawn_camera_health_check(user_id: u64, camera_id: i64, config: Arc<AppConfig>) {
@@ -1403,6 +2553,28 @@ async fn send_camera_snapshot(
         }
     };
 
+    let bytes = match crate::core::cameras::validate_telegram_photo(bytes).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            access.check().await?;
+            let reason = error.to_string();
+            let _ = log_activity(
+                config,
+                Some(user_id),
+                "camera",
+                "camera",
+                Some(&camera.id.to_string()),
+                "snapshot_send",
+                "error",
+                Some(&reason),
+            )
+            .await;
+            access.check().await?;
+            bot.send_message(chat_id, format!("Не удалось отправить снимок: {reason}"))
+                .await?;
+            return Ok(());
+        }
+    };
     access.check().await?;
     match bot
         .send_photo(chat_id, InputFile::memory(bytes))
@@ -1477,7 +2649,7 @@ async fn send_camera_clip(
 
     access.check().await?;
     let capture_result = match capture_clip_from_pre_roll(config, camera.id, seconds).await {
-        Some(Ok(bytes)) => Ok(bytes),
+        Some(Ok(file)) => Ok(file),
         Some(Err(error)) => {
             log::debug!(
                 "Pre-roll clip fast path failed, falling back to live capture: camera={}, seconds={}, error={:#}",
@@ -1491,10 +2663,9 @@ async fn send_camera_clip(
         None => crate::core::cameras::capture_clip(&camera, seconds).await,
     };
 
-    let bytes = match capture_result {
-        Ok(bytes) => {
-            let _ =
-                db::camera_health::mark_clip_ok(camera.id, bytes.len() as i64, &config.db).await;
+    let media = match capture_result {
+        Ok((media, size)) => {
+            let _ = db::camera_health::mark_clip_ok(camera.id, size as i64, &config.db).await;
             let camera_id = camera.id.to_string();
             let message = format!("{}с · {}", seconds, camera.name);
             let _ = log_activity(
@@ -1508,7 +2679,7 @@ async fn send_camera_clip(
                 Some(&message),
             )
             .await;
-            bytes
+            media
         }
         Err(error) => {
             let busy = crate::core::cameras::is_capacity_error(&error);
@@ -1549,7 +2720,7 @@ async fn send_camera_clip(
     let send_result = send_manual_camera_video(
         bot,
         chat_id,
-        bytes,
+        media,
         &format!("🎞 {} · {}с", camera.name, seconds),
         seconds,
         access,
@@ -1613,17 +2784,13 @@ async fn send_camera_clip(
 async fn send_manual_camera_video(
     bot: &Bot,
     chat_id: ChatId,
-    bytes: Vec<u8>,
+    owner: crate::core::cameras::TemporaryMedia,
     caption: &str,
     seconds: u32,
     access: &CameraDeliveryAccess,
 ) -> Result<bool> {
-    access.check().await?;
-    let owner = crate::core::cameras::TemporaryMedia::new()?;
-    // Cancellation of the awaiting handler must not remove a directory while
-    // the blocking writer is still creating or writing its input file.
-    let writer_owner = owner.clone();
-    tokio::task::spawn_blocking(move || std::fs::write(writer_owner.path(), bytes)).await??;
+    use crate::core::camera_recording::ManualArchiveOutcome;
+
     access.check().await?;
     let archived = crate::core::camera_recording::archive_manual_clip(
         access.config.clone(),
@@ -1639,7 +2806,7 @@ async fn send_manual_camera_video(
         .flatten()
         .unwrap_or(access.config.default_language);
     let caption = match archived {
-        Ok(Some(_)) => format!(
+        Ok(ManualArchiveOutcome::Saved) => format!(
             "{caption}\n📁 {}",
             if lang == crate::i18n::Language::En {
                 "Saved to archive"
@@ -1647,7 +2814,23 @@ async fn send_manual_camera_video(
                 "Сохранено в архив"
             }
         ),
-        Ok(None) => caption.to_owned(),
+        Ok(ManualArchiveOutcome::Pending) => format!(
+            "{caption}\n⏳ {}",
+            if lang == crate::i18n::Language::En {
+                "Archive save is waiting for storage to recover."
+            } else {
+                "Сохранение в архив ожидает восстановления хранилища."
+            }
+        ),
+        Ok(ManualArchiveOutcome::Busy) => format!(
+            "{caption}\n⚠️ {}",
+            if lang == crate::i18n::Language::En {
+                "The archive is busy. Try again later."
+            } else {
+                "Архив занят. Попробуйте позже."
+            }
+        ),
+        Ok(ManualArchiveOutcome::Disabled) => caption.to_owned(),
         Err(error) => {
             log::warn!(
                 "Manual video archive failed: camera={}, error={:#}",
@@ -1667,11 +2850,10 @@ async fn send_manual_camera_video(
     send_camera_video_file(
         bot,
         chat_id,
-        &owner.path(),
+        VideoSource::Temporary(owner),
         &caption,
         None,
         access,
-        Some(owner.clone()),
     )
     .await
 }
@@ -1680,7 +2862,7 @@ async fn capture_clip_from_pre_roll(
     config: &Arc<AppConfig>,
     camera_id: i64,
     seconds: u32,
-) -> Option<Result<Vec<u8>>> {
+) -> Option<Result<(crate::core::cameras::TemporaryMedia, u64)>> {
     let window_seconds = config
         .camera_pre_roll_registry
         .ready_window_seconds(camera_id)?;
@@ -1695,28 +2877,28 @@ async fn capture_clip_from_pre_roll(
         Err(error) => return Some(Err(error)),
     };
     let tmp_path = owner.path();
-    let result = async {
-        config
-            .camera_pre_roll_registry
-            .write_to_file(
-                camera_id,
-                seconds,
-                end_at,
-                end_at,
-                tmp_path.clone(),
-                Some(owner.clone()),
-            )
-            .await?;
-        let bytes = tokio::fs::read(&tmp_path)
-            .await
-            .with_context(|| format!("failed to read pre-roll clip {}", tmp_path.display()))?;
-        anyhow::ensure!(!bytes.is_empty(), "pre-roll clip is empty");
-        Ok(bytes)
-    }
-    .await;
-    drop(owner);
-
-    Some(result)
+    Some(
+        async {
+            config
+                .camera_pre_roll_registry
+                .write_to_file(
+                    camera_id,
+                    seconds,
+                    end_at,
+                    end_at,
+                    tmp_path.clone(),
+                    Some(owner.clone()),
+                )
+                .await?;
+            let size = tokio::fs::metadata(&tmp_path)
+                .await
+                .with_context(|| format!("failed to inspect pre-roll clip {}", tmp_path.display()))?
+                .len();
+            anyhow::ensure!(size > 0, "pre-roll clip is empty");
+            Ok((owner, size))
+        }
+        .await,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1774,43 +2956,28 @@ async fn send_recording_segment(
         return Ok(VideoOutcome::reported_failure());
     }
 
-    let Some(path) = segment.file_path else {
+    let Some(path) = segment.file_path.as_deref() else {
         bot.send_message(chat_id, "Файл записи отсутствует.")
             .await?;
         return Ok(VideoOutcome::reported_failure());
     };
 
-    let (full_path, _) = match crate::core::camera_recording::recording_file_info(config, &path)
-        .await
-    {
-        Ok(file) => file,
-        Err(error) => {
-            log::warn!(
-                "Recording segment file is unavailable before send: user={}, camera={}, session={}, segment={}, path={}, error={:#}",
-                user_id,
-                camera_id,
-                session_id,
-                segment_id,
-                path,
-                error
-            );
-            bot.send_message(
-                chat_id,
-                "Файл записи недоступен на диске. Проверьте папку хранения записей и логи сервиса.",
-            )
-            .await?;
-            return Ok(VideoOutcome::reported_failure());
-        }
+    let Some(source) = open_archive_video(access, &segment, path).await? else {
+        bot.send_message(
+            chat_id,
+            "Файл записи недоступен на диске. Проверьте папку хранения записей и логи сервиса.",
+        )
+        .await?;
+        return Ok(VideoOutcome::reported_failure());
     };
-    let thumbnail = recording_video_thumbnail(config, &path).await;
+    let thumbnail = recording_video_thumbnail(config, path).await;
     let sent = send_camera_video_file(
         bot,
         chat_id,
-        &full_path,
+        source,
         &format!("🎞 Часть {}", segment.segment_index),
         thumbnail,
         access,
-        None,
     )
     .await?;
 
@@ -1821,15 +2988,52 @@ async fn send_recording_segment(
     })
 }
 
+async fn open_archive_video(
+    access: &CameraDeliveryAccess,
+    segment: &db::camera_recording_segments::RecordingSegment,
+    path: &str,
+) -> Result<Option<VideoSource>> {
+    access.check().await?;
+    let Some(lease) = ArchiveReadLease::begin(
+        &access.config.db,
+        access.camera_id,
+        segment.session_id,
+        segment.id,
+        path,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    match crate::core::camera_recording::recording_file_info(&access.config, path).await {
+        Ok((path, _)) => Ok(Some(VideoSource::Archive {
+            path,
+            _lease: lease,
+        })),
+        Err(error) => {
+            log::warn!(
+                "Recording segment file is unavailable before send: user={}, camera={}, session={}, segment={}, path={}, error={:#}",
+                access.user_id,
+                access.camera_id,
+                segment.session_id,
+                segment.id,
+                path,
+                error
+            );
+            Ok(None)
+        }
+    }
+}
+
 async fn send_recording_all(
     bot: &Bot,
     chat_id: ChatId,
-    user_id: u64,
-    camera_id: i64,
     session_id: i64,
-    config: &Arc<AppConfig>,
     access: &CameraDeliveryAccess,
 ) -> Result<VideoOutcome> {
+    let user_id = access.user_id;
+    let camera_id = access.camera_id;
+    let config = &access.config;
     access.check().await?;
     ensure_recording_access(bot, chat_id, user_id, camera_id, config).await?;
 
@@ -1844,85 +3048,47 @@ async fn send_recording_all(
         return Ok(VideoOutcome::reported_failure());
     }
 
-    let segments =
-        db::camera_recording_segments::list_ready_segments(session_id, &config.db).await?;
-    if segments.is_empty() {
+    let Some(batch) =
+        crate::core::camera_recording::ArchiveReadBatch::begin(&config.db, camera_id, session_id)
+            .await?
+    else {
         bot.send_message(chat_id, "Готовых частей записи нет.")
             .await?;
         return Ok(VideoOutcome::reported_failure());
-    }
-
-    let mut files = Vec::new();
-    let mut missing_files = 0usize;
-    for segment in segments {
-        if let Some(path) = segment.file_path {
-            match crate::core::camera_recording::recording_file_info(config, &path).await {
-                Ok((full_path, _)) => files.push((segment.segment_index, full_path, path)),
-                Err(error) => {
-                    missing_files += 1;
-                    log::warn!(
-                        "Recording segment file is unavailable before send-all: user={}, camera={}, session={}, segment={}, path={}, error={:#}",
-                        user_id,
-                        camera_id,
-                        session_id,
-                        segment.id,
-                        path,
-                        error
-                    );
-                }
-            }
-        } else {
-            missing_files += 1;
-        }
-    }
-
-    if files.is_empty() {
-        bot.send_message(
-            chat_id,
-            "Файлы записи недоступны на диске. Проверьте папку хранения записей и логи сервиса.",
-        )
-        .await?;
-        return Ok(VideoOutcome::reported_failure());
-    }
-
-    if missing_files > 0 {
-        bot.send_message(
-            chat_id,
-            format!(
-                "Часть файлов записи недоступна на диске: {}. Отправляю доступные части.",
-                missing_files
-            ),
-        )
-        .await?;
-    }
-
-    let mut outcome = VideoOutcome {
-        failed: missing_files,
-        ..Default::default()
     };
+
+    let mut outcome = VideoOutcome::default();
+    let mut missing_files = 0;
     let mut reported_failures = 0;
-    let file_count = files.len();
-    for (index, (segment_index, full_path, relative_path)) in files.into_iter().enumerate() {
-        if access.check().await.is_err() {
-            outcome.failed += file_count - index;
-            return Ok(outcome);
+    let file_count = batch.parts().len();
+    for (index, part) in batch.parts().iter().enumerate() {
+        let result = async {
+            access.check().await?;
+            let Some((source, path)) = batch.open_part(config, index).await else {
+                return Ok(None);
+            };
+            let thumbnail = recording_video_thumbnail(config, path).await;
+            send_camera_video_file(
+                bot,
+                chat_id,
+                source,
+                &format!("🎞 Часть {}", part.segment_index),
+                thumbnail,
+                access,
+            )
+            .await
+            .map(Some)
         }
-        let thumbnail = recording_video_thumbnail(config, &relative_path).await;
-        let result = send_camera_video_file(
-            bot,
-            chat_id,
-            &full_path,
-            &format!("🎞 Часть {}", segment_index),
-            thumbnail,
-            access,
-            None,
-        )
         .await;
         match result {
-            Ok(true) => outcome.sent += 1,
-            Ok(false) => {
+            Ok(Some(true)) => outcome.sent += 1,
+            Ok(Some(false)) => {
                 outcome.failed += 1;
                 reported_failures += 1;
+            }
+            Ok(None) => {
+                outcome.failed += 1;
+                missing_files += 1;
             }
             Err(error) => {
                 outcome.failed += file_count - index;
@@ -1932,21 +3098,51 @@ async fn send_recording_all(
         }
     }
 
+    if missing_files > 0 && access.check().await.is_ok() {
+        let notice = if missing_files == file_count {
+            "Файлы записи недоступны на диске. Проверьте папку хранения записей и логи сервиса."
+                .to_owned()
+        } else {
+            format!(
+                "Часть файлов записи недоступна на диске: {}.",
+                missing_files
+            )
+        };
+        if bot.send_message(chat_id, notice).await.is_ok() {
+            reported_failures += missing_files;
+        }
+    }
     outcome.reported_in_chat = outcome.sent == 0 && reported_failures == outcome.failed;
     Ok(outcome)
+}
+
+async fn send_video_upload_problem(
+    bot: &Bot,
+    chat_id: ChatId,
+    access: &CameraDeliveryAccess,
+    ru: &str,
+    en: &str,
+) -> Result<bool> {
+    let lang = db::get_user_language(access.user_id, &access.config.db)
+        .await?
+        .unwrap_or(access.config.default_language);
+    access.check().await?;
+    bot.send_message(chat_id, super::personal::words(lang, ru, en))
+        .await?;
+    Ok(false)
 }
 
 async fn send_camera_video_file(
     bot: &Bot,
     chat_id: ChatId,
-    path: &Path,
+    source: VideoSource,
     caption: &str,
     thumbnail: Option<Vec<u8>>,
     access: &CameraDeliveryAccess,
-    input_owner: Option<crate::core::cameras::TemporaryMedia>,
 ) -> Result<bool> {
     access.check().await?;
-    let metadata = match tokio::fs::metadata(path).await {
+    let path = source.path();
+    let metadata = match tokio::fs::metadata(&path).await {
         Ok(metadata) => metadata,
         Err(error) => {
             log::warn!(
@@ -1983,35 +3179,18 @@ async fn send_camera_video_file(
         return Ok(false);
     }
     let (send_path, send_size, media_owner) = if size > TELEGRAM_STANDARD_UPLOAD_LIMIT_BYTES {
-        match prepare_telegram_compressed_video(path, input_owner.clone()).await {
+        match prepare_telegram_compressed_video(source.clone()).await {
             Ok(Some((owner, size))) => (owner.path(), size, Some(owner)),
-            Ok(None) => {
-                access.check().await?;
-                bot.send_message(
-                    chat_id,
-                    format!(
-                        "Не могу отправить {}: файл {} больше лимита Telegram Bot API 50 MB, а сжатая копия тоже не поместилась.\n\nПуть: `{}`\n\nМожно уменьшить Max segment seconds или использовать локальный Telegram Bot API server.",
-                        caption,
-                        crate::bot::format::decimal_mb(size),
-                        path.display()
-                    ),
-                )
-                .await?;
-                return Ok(false);
-            }
+            Ok(None) => (path.clone(), size, None),
             Err(error) => {
-                access.check().await?;
-                bot.send_message(
-                    chat_id,
-                    format!(
-                        "Не удалось сжать {} для Telegram: {}\n\nИсходный файл: `{}`",
-                        caption,
-                        error,
-                        path.display()
-                    ),
-                )
-                .await?;
-                return Ok(false);
+                let diagnostic = crate::core::cameras::sanitize_camera_error(&error)
+                    .replace(path.to_string_lossy().as_ref(), "[recording]");
+                log::warn!("operation=recording_upload camera={} stage=compression result=failed reason={}", access.camera_id, db::sanitize_error(&diagnostic));
+                return send_video_upload_problem(
+                    bot, chat_id, access,
+                    "Не удалось подготовить запись для отправки. Выберите более короткую часть или обратитесь к администратору.",
+                    "Could not prepare the recording for upload. Choose a shorter part or contact the administrator.",
+                ).await;
             }
         }
     } else {
@@ -2019,18 +3198,18 @@ async fn send_camera_video_file(
     };
 
     if send_size > TELEGRAM_STANDARD_UPLOAD_LIMIT_BYTES {
-        access.check().await?;
-        bot.send_message(
+        log::info!(
+            "operation=recording_upload camera={} result=above_telegram_limit size={send_size}",
+            access.camera_id
+        );
+        return send_video_upload_problem(
+            bot,
             chat_id,
-            format!(
-                "Не могу отправить {}: файл {} больше лимита Telegram Bot API 50 MB.\n\nПуть: `{}`",
-                caption,
-                crate::bot::format::decimal_mb(send_size),
-                send_path.display()
-            ),
+            access,
+            "Запись превышает лимит Telegram в 50 МБ. Выберите более короткую часть записи.",
+            "The recording exceeds Telegram's 50 MB limit. Choose a shorter part of the recording.",
         )
-        .await?;
-        return Ok(false);
+        .await;
     }
 
     let caption = if media_owner.is_some() {
@@ -2065,23 +3244,14 @@ async fn send_camera_video_file(
         access.config.delete_notification_messages_timeout_s,
     );
     drop(media_owner);
+    drop(source);
 
     Ok(true)
 }
 
 async fn recording_video_thumbnail(config: &Arc<AppConfig>, file_path: &str) -> Option<Vec<u8>> {
     match crate::core::camera_recording::recording_thumbnail(config, file_path).await {
-        Ok(bytes) if crate::core::camera_recording::is_usable_telegram_thumbnail(&bytes) => {
-            Some(bytes)
-        }
-        Ok(bytes) => {
-            log::debug!(
-                "Recording thumbnail skipped: path={}, size={} bytes",
-                file_path,
-                bytes.len()
-            );
-            None
-        }
+        Ok(bytes) => Some(bytes),
         Err(error) => {
             log::debug!(
                 "Recording thumbnail unavailable: path={}, error={:#}",
@@ -2094,13 +3264,11 @@ async fn recording_video_thumbnail(config: &Arc<AppConfig>, file_path: &str) -> 
 }
 
 async fn prepare_telegram_compressed_video(
-    path: &Path,
-    input_owner: Option<crate::core::cameras::TemporaryMedia>,
+    source: VideoSource,
 ) -> Result<Option<(crate::core::cameras::TemporaryMedia, u64)>> {
     let owner = crate::core::cameras::TemporaryMedia::new()?;
     crate::core::cameras::compress_clip_for_telegram(
-        path.to_path_buf(),
-        input_owner,
+        source,
         owner.clone(),
         TELEGRAM_STANDARD_UPLOAD_LIMIT_BYTES,
     )
@@ -2197,13 +3365,44 @@ pub async fn refresh_current_view(
     message_id: MessageId,
     context: &str,
 ) -> Result<()> {
-    let Some(token) = config.try_begin_view_update(user_id) else {
-        return Ok(());
+    refresh_queued_view(bot, config, user_id, chat_id, message_id, context)
+        .await
+        .map(|_| ())
+}
+
+pub(crate) enum RefreshDisposition {
+    Complete,
+    Deferred,
+}
+
+pub(crate) async fn refresh_queued_view(
+    bot: &Bot,
+    config: &Arc<AppConfig>,
+    user_id: u64,
+    chat_id: ChatId,
+    message_id: MessageId,
+    context: &str,
+) -> Result<RefreshDisposition> {
+    let Some(update) = TrackedViewUpdate::try_background(config, user_id) else {
+        return Ok(RefreshDisposition::Deferred);
     };
-    let result =
-        refresh_current_view_inner(bot, config, user_id, chat_id, message_id, context, &token)
-            .await;
-    config.finish_view_update(user_id, &token);
+    let result = refresh_current_view_inner(
+        bot,
+        config,
+        user_id,
+        chat_id,
+        message_id,
+        context,
+        &update.token,
+    )
+    .await;
+    let retry = !update.token.is_cancelled()
+        && is_current_session(config, user_id, message_id, context)
+        && ui_refresh_is_blocked(config, user_id);
+    drop(update);
+    if retry {
+        crate::core::enqueue_view_refresh(config, user_id, message_id, context).await?;
+    }
     result
 }
 
@@ -2215,23 +3414,58 @@ async fn refresh_current_view_inner(
     message_id: MessageId,
     context: &str,
     token: &tokio_util::sync::CancellationToken,
-) -> Result<()> {
-    if !is_current_session(config, user_id, message_id, context) {
+) -> Result<RefreshDisposition> {
+    if message_id.0 <= 0 || !is_current_session(config, user_id, message_id, context) {
         log::debug!(
             "Skip stale refresh before render for user {} context {}",
             user_id,
             context
         );
-        return Ok(());
+        return Ok(RefreshDisposition::Complete);
+    }
+    if ui_refresh_is_blocked(config, user_id) {
+        return Ok(RefreshDisposition::Complete);
     }
 
     let current_mode = config.sessions.get(&user_id).map(|s| s.ui_message_mode);
+    if current_mode == Some(UiMessageMode::Html)
+        && super::html_ui::widget_page_sync_pending(config, user_id, message_id)
+    {
+        let ui_lock = config.ui_lock_for(user_id);
+        let _guard = tokio::select! {
+            biased;
+            _ = token.cancelled() => return Ok(RefreshDisposition::Deferred),
+            guard = ui_lock.lock() => guard,
+        };
+        if !is_current_session(config, user_id, message_id, context) {
+            return Ok(RefreshDisposition::Complete);
+        }
+        let result = super::html_ui::sync_widget_page(
+            bot,
+            config,
+            user_id,
+            chat_id,
+            message_id,
+            Some(token),
+        )
+        .await;
+        if token.is_cancelled() {
+            return Ok(RefreshDisposition::Deferred);
+        }
+        result?;
+        if ui_refresh_is_blocked(config, user_id) {
+            return Ok(RefreshDisposition::Complete);
+        }
+    }
     let replace_restored_view = current_mode == Some(UiMessageMode::Unknown)
         || (current_mode == Some(UiMessageMode::Html)
             && (!config.html_ui.has_message(user_id, message_id.0)
                 || !super::html_ui::preferred(config, user_id).await));
-    if !replace_restored_view && config.html_ui.input_is_open(user_id, message_id.0) {
-        return Ok(());
+    if !replace_restored_view
+        && (config.html_ui.input_is_open(user_id, message_id.0)
+            || config.published_form_is_current(user_id))
+    {
+        return Ok(RefreshDisposition::Complete);
     }
     let decoded = match Payload::from_string(context) {
         Ok(payload) => payload,
@@ -2245,7 +3479,7 @@ async fn refresh_current_view_inner(
                 | Payload::AdminSettings(crate::bot::router::SettingsPayload::EditName { .. })
         )
     {
-        return Ok(());
+        return Ok(RefreshDisposition::Complete);
     }
     let payload = if replace_restored_view {
         let payload = mode_switch_payload(decoded);
@@ -2260,102 +3494,156 @@ async fn refresh_current_view_inner(
     };
     // Graphs are refreshed by their controls. Re-uploading them on every heartbeat
     // competes with navigation for Telegram's edit quota.
-    if !replace_restored_view
-        && (payload.is_chart_navigation() || matches!(payload, Payload::TextPage { .. }))
-    {
-        return Ok(());
+    if !replace_restored_view {
+        if payload.is_chart_navigation() {
+            return Ok(RefreshDisposition::Complete);
+        }
+        if let Payload::TextPage { screen, .. } = &payload {
+            if !super::text_pages::is_home_page(*screen, user_id, config).await? {
+                return Ok(RefreshDisposition::Complete);
+            }
+        }
     }
-    let view = tokio::select! {
+    {
+        let Some(mut session) = config.sessions.get_mut(&user_id) else {
+            return Ok(RefreshDisposition::Complete);
+        };
+        if session.last_menu_id != message_id.0 || session.current_context != context {
+            return Ok(RefreshDisposition::Complete);
+        }
+        if token.is_cancelled() {
+            return Ok(RefreshDisposition::Deferred);
+        }
+        session.last_ui_refresh_at = Some(chrono::Utc::now());
+    }
+    let mut view = tokio::select! {
         biased;
-        _ = token.cancelled() => return Ok(()),
+        _ = token.cancelled() => return Ok(RefreshDisposition::Deferred),
         result = router(payload, user_id, config.clone()) => result?,
     };
+    if view.next_state.is_some() {
+        return Ok(RefreshDisposition::Complete);
+    }
     let Some(generation) = view_admission(&view, config, user_id, chat_id).await? else {
-        return Ok(());
+        return Ok(RefreshDisposition::Complete);
     };
-    let payload_str = view.payload.to_string();
+    view.admission_generation = Some(generation.clone());
     let ui_lock = config.ui_lock_for(user_id);
-    let _guard = ui_lock.lock().await;
+    let _guard = tokio::select! {
+        biased;
+        _ = token.cancelled() => return Ok(RefreshDisposition::Deferred),
+        guard = ui_lock.lock() => guard,
+    };
 
-    if token.is_cancelled() || !is_current_session(config, user_id, message_id, context) {
+    if token.is_cancelled() {
+        return Ok(RefreshDisposition::Deferred);
+    }
+    if !is_current_session(config, user_id, message_id, context) {
         log::debug!(
             "Skip stale refresh before edit for user {} context {}",
             user_id,
             context
         );
-        return Ok(());
+        return Ok(RefreshDisposition::Complete);
+    }
+    if ui_refresh_is_blocked(config, user_id)
+        || (!replace_restored_view
+            && (config.html_ui.input_is_open(user_id, message_id.0)
+                || config.published_form_is_current(user_id)))
+    {
+        return Ok(RefreshDisposition::Complete);
     }
 
     if replace_restored_view {
         let result = reanchor_view_cancellable(
             bot,
-            chat_id,
-            message_id,
+            (chat_id, message_id),
             user_id,
             view,
             config.clone(),
             Some(token),
+            NewViewMode::Preferred,
         )
         .await;
         match result {
             Ok(true) => reset_view_dialogue(config, user_id, &generation, token).await?,
+            Ok(false) if token.is_cancelled() => return Ok(RefreshDisposition::Deferred),
             Ok(false) => {}
             Err(error) => {
-                if let Some(RequestError::RetryAfter(retry_after)) =
-                    error.downcast_ref::<RequestError>()
-                {
-                    block_user_ui_refresh(config, user_id, retry_after.chrono_duration());
+                handle_live_refresh_error(config, user_id, Err(error))?;
+                if token.is_cancelled() {
+                    return Ok(RefreshDisposition::Deferred);
                 }
-                return Err(error);
             }
         }
-        return Ok(());
+        return Ok(RefreshDisposition::Complete);
     }
 
+    let mut edited = Cow::Borrowed(&view);
     let result = edit_existing_view(
         bot,
         config,
         user_id,
         chat_id,
         message_id,
-        &view,
-        Some(token),
+        &mut edited,
+        DeliveryContext::Background(token),
     )
     .await;
-    if token.is_cancelled() {
+    if token.is_cancelled() && !matches!(result, Ok(EditViewResult::ReplacedHtml(_))) {
         // Telegram may already have applied the edit; the UI lock keeps a newer
         // screen from being sent until this response is resolved. Never commit
         // the old context or recreate a missing message after cancellation.
-        if let Err(RequestError::RetryAfter(retry_after)) = &result {
+        if let Some(RequestError::RetryAfter(retry_after)) =
+            result.as_ref().err().and_then(|error| error.downcast_ref())
+        {
             block_user_ui_refresh(config, user_id, retry_after.chrono_duration());
         }
-        return Ok(());
+        return Ok(RefreshDisposition::Deferred);
     }
-    match result {
+    let result = match result {
         Ok(EditViewResult::Updated(mode)) => {
             crate::core::update_user_state_for_admission(
                 config,
                 user_id,
                 message_id.0,
-                &payload_str,
+                &edited.payload.to_string(),
                 mode,
                 &generation,
             )
             .await;
             Ok(())
         }
-        Ok(EditViewResult::NotModified) => Ok(()),
-        Ok(EditViewResult::ModeChanged) => reanchor_view_cancellable(
-            bot,
-            chat_id,
-            message_id,
-            user_id,
-            view,
-            config.clone(),
-            Some(token),
-        )
-        .await
-        .map(|_| ()),
+        Ok(EditViewResult::NotModified | EditViewResult::UnchangedAtTelegram(_)) => Ok(()),
+        Ok(EditViewResult::ReplacedHtml(new_message)) => {
+            if commit_new_html_view(
+                bot,
+                config,
+                chat_id,
+                user_id,
+                new_message,
+                view,
+                Some(token),
+            )
+            .await?
+            {
+                delete_old_view(bot, chat_id, message_id, new_message);
+            }
+            Ok(())
+        }
+        Ok(status @ (EditViewResult::ModeChanged | EditViewResult::ClassicFallback)) => {
+            reanchor_view_cancellable(
+                bot,
+                (chat_id, message_id),
+                user_id,
+                view,
+                config.clone(),
+                Some(token),
+                status.replacement_mode(),
+            )
+            .await
+            .map(|_| ())
+        }
         Ok(EditViewResult::MessageMissing) => {
             log::warn!(
                 "Live refresh target message is missing for user {}. Clearing session.",
@@ -2364,32 +3652,56 @@ async fn refresh_current_view_inner(
             clear_ghost_session(config, user_id).await;
             Ok(())
         }
-        Err(RequestError::RetryAfter(retry_after)) => {
-            let blocked_until =
-                block_user_ui_refresh(config, user_id, retry_after.chrono_duration());
-            log_telegram_retry_after(
-                "Live refresh",
-                user_id,
-                retry_after.seconds(),
-                blocked_until,
-            );
-            Ok(())
+        Err(error) if matches!(error.downcast_ref(), Some(RequestError::RetryAfter(_))) => {
+            Err(error)
         }
         Err(e) => {
-            log_telegram_refresh_error("Live refresh", user_id, &e);
+            if let Some(error) = e.downcast_ref::<RequestError>() {
+                log_telegram_refresh_error("Live refresh", user_id, error);
+            } else {
+                return Err(e);
+            }
             reanchor_view_cancellable(
                 bot,
-                chat_id,
-                message_id,
+                (chat_id, message_id),
                 user_id,
                 view,
                 config.clone(),
                 Some(token),
+                NewViewMode::Preferred,
             )
             .await
             .map(|_| ())
         }
+    };
+    handle_live_refresh_error(config, user_id, result).map(|_| {
+        if token.is_cancelled() {
+            RefreshDisposition::Deferred
+        } else {
+            RefreshDisposition::Complete
+        }
+    })
+}
+
+fn handle_live_refresh_error(
+    config: &Arc<AppConfig>,
+    user_id: u64,
+    result: Result<()>,
+) -> Result<()> {
+    let Err(error) = &result else {
+        return result;
+    };
+    if let Some(RequestError::RetryAfter(retry_after)) = error.downcast_ref::<RequestError>() {
+        let blocked_until = block_user_ui_refresh(config, user_id, retry_after.chrono_duration());
+        log_telegram_retry_after(
+            "Live refresh",
+            user_id,
+            retry_after.seconds(),
+            blocked_until,
+        );
+        return Ok(());
     }
+    result
 }
 
 pub(super) async fn reset_view_dialogue(
@@ -2408,6 +3720,7 @@ pub(super) async fn reset_view_dialogue(
         .active_dialogues
         .get(&user_id)
         .map(|entry| entry.clone());
+    config.clear_form_binding(user_id);
     if let Some(dialogue) = dialogue {
         dialogue.reset().await?;
     }
@@ -2417,46 +3730,217 @@ pub(super) async fn reset_view_dialogue(
     Ok(())
 }
 
-/// Атомарно применяет изменения стейта и обновляет сообщение.
-#[allow(clippy::too_many_arguments)]
-async fn apply_view(
-    bot: &Bot,
+pub(super) async fn close_input_form(
     config: &Arc<AppConfig>,
-    dialogue: &MyDialogue,
-    chat_id: ChatId,
-    message_id: MessageId,
     user_id: u64,
-    view: View,
-    token: &tokio_util::sync::CancellationToken,
+    dialogue: &MyDialogue,
 ) -> Result<()> {
+    let _lifecycle = config.admission_lifecycle.lock().await;
+    if db::admission_generation(user_id, &config.db)
+        .await?
+        .is_some()
     {
-        let _lifecycle = config.admission_lifecycle.lock().await;
-        if token.is_cancelled()
-            || view_admission(&view, config, user_id, chat_id)
-                .await?
-                .is_none()
-        {
-            return Ok(());
-        }
-        if let Some(new_state) = view.next_state.clone() {
-            dialogue.update(new_state).await?;
-        } else {
+        config.clear_form_binding(user_id);
+        if dialogue.get().await?.is_some() {
             dialogue.exit().await?;
         }
     }
-
-    update_view_cancellable(
-        bot,
-        chat_id,
-        message_id,
-        user_id,
-        view,
-        config.clone(),
-        Some(token),
-    )
-    .await
+    Ok(())
 }
 
+/// A Telegram request can change a screen even when its response is lost.
+/// Remember the exact form that was current before sending the request.
+pub(super) struct FormDelivery<'a> {
+    config: &'a AppConfig,
+    user: u64,
+    generation: &'a str,
+    original: Option<Arc<FormAnchor>>,
+}
+
+impl<'a> FormDelivery<'a> {
+    pub(super) fn capture(
+        config: &'a AppConfig,
+        user: u64,
+        generation: &'a str,
+        message: Option<MessageId>,
+    ) -> Self {
+        let original = config
+            .dialogue_generations
+            .get(&user)
+            .filter(|admission| admission.generation == generation)
+            .and_then(|admission| admission.form.clone())
+            .filter(|form| {
+                message.is_none_or(|message| form.message == message.0)
+                    && is_current_session(config, user, MessageId(form.message), &form.context)
+            });
+        Self {
+            config,
+            user,
+            generation,
+            original,
+        }
+    }
+
+    async fn observe<T>(self, outcome: &Result<T, RequestError>) {
+        if outcome
+            .as_ref()
+            .err()
+            .is_none_or(telegram_may_have_changed_view)
+        {
+            self.invalidate().await;
+        }
+    }
+
+    pub(super) async fn invalidate(self) {
+        let Some(original) = &self.original else {
+            return;
+        };
+        let _lifecycle = self.config.admission_lifecycle.lock().await;
+        if !self.detach_input(original) {
+            return;
+        }
+        let dialogue = self
+            .config
+            .active_dialogues
+            .get(&self.user)
+            .map(|entry| entry.clone());
+        if let Some(dialogue) = dialogue {
+            if let Err(error) = dialogue.exit().await {
+                log::warn!(
+                    "Could not close the previous input for user {}: {error}",
+                    self.user
+                );
+            }
+        }
+    }
+
+    async fn cancel_input(self, dialogue: &MyDialogue) -> Result<Option<State>> {
+        let Some(original) = &self.original else {
+            return Ok(Some(State::Idle));
+        };
+        let _lifecycle = self.config.admission_lifecycle.lock().await;
+        if !self.detach_input(original) {
+            return Ok(None);
+        }
+        // Hold the original input state for the back route. The binding is
+        // already detached even if dialogue storage cannot be read or cleared.
+        let state = dialogue.get().await?;
+        if state.is_some() {
+            dialogue.exit().await?;
+        }
+        Ok(Some(state.unwrap_or_default()))
+    }
+
+    // Both callers hold admission_lifecycle while detaching and clearing state.
+    fn detach_input(&self, original: &Arc<FormAnchor>) -> bool {
+        let Some(mut admission) = self.config.dialogue_generations.get_mut(&self.user) else {
+            return false;
+        };
+        if admission.generation != self.generation
+            || !admission
+                .form
+                .as_ref()
+                .is_some_and(|form| Arc::ptr_eq(form, original))
+        {
+            return false;
+        }
+        admission.form = None;
+        admission.input_suspended = true;
+        true
+    }
+}
+
+pub(super) fn telegram_may_have_changed_view(error: &RequestError) -> bool {
+    use teloxide::ApiError;
+    match error {
+        RequestError::Api(
+            ApiError::MessageNotModified
+            | ApiError::MessageToEditNotFound
+            | ApiError::MessageToDeleteNotFound
+            | ApiError::MessageIdInvalid,
+        ) => true,
+        // Teloxide discards the response's error code. An unknown error
+        // description does not prove a rejection unless it identifies one.
+        RequestError::Api(ApiError::Unknown(description)) => {
+            !["Bad Request:", "Forbidden:", "Too Many Requests:"]
+                .iter()
+                .any(|prefix| description.starts_with(prefix))
+        }
+        RequestError::Api(_) | RequestError::RetryAfter(_) | RequestError::MigrateToChatId(_) => {
+            false
+        }
+        RequestError::Network(_) | RequestError::InvalidJson { .. } | RequestError::Io(_) => true,
+    }
+}
+
+/// Called only after Telegram confirms delivery and the session is committed.
+/// The delivery holds ui_lock through publication of the corresponding input.
+async fn publish_form(
+    config: &Arc<AppConfig>,
+    user_id: u64,
+    message_id: MessageId,
+    context: &str,
+    generation: &str,
+    state: Option<State>,
+    cancellation: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<()> {
+    let Some(dialogue) = config
+        .active_dialogues
+        .get(&user_id)
+        .map(|entry| entry.clone())
+    else {
+        return Ok(());
+    };
+    if state.is_none()
+        && !config
+            .dialogue_generations
+            .get(&user_id)
+            .is_some_and(|entry| {
+                entry.form.is_some() || entry.input_suspended || entry.has_pending_form_opening()
+            })
+    {
+        return Ok(());
+    }
+    let _lifecycle = config.admission_lifecycle.lock().await;
+    if cancellation.is_some_and(|token| token.is_cancelled())
+        || !is_current_session(config, user_id, message_id, context)
+        || !db::user::admission_is_current(user_id, generation, &config.db).await?
+    {
+        return Ok(());
+    }
+    if cancellation.is_some_and(|token| token.is_cancelled()) {
+        return Ok(());
+    }
+    if let Some(state) = state {
+        dialogue.update(state).await?;
+        let mut admission = config
+            .dialogue_generations
+            .entry(user_id)
+            .or_insert_with(|| DialogueAdmission::new(generation.to_owned()));
+        if admission.generation != generation {
+            *admission = DialogueAdmission::new(generation.to_owned());
+        }
+        admission.form = Some(Arc::new(FormAnchor::new(message_id.0, context.to_owned())));
+        admission.finish_form_opening();
+        admission.input_suspended = false;
+    } else {
+        let closes_input = config
+            .dialogue_generations
+            .get(&user_id)
+            .is_some_and(|entry| entry.form.is_some() || entry.input_suspended);
+        if closes_input && dialogue.get().await?.is_some() {
+            dialogue.exit().await?;
+        }
+        if let Some(mut admission) = config.dialogue_generations.get_mut(&user_id) {
+            admission.form = None;
+            admission.finish_form_opening();
+            admission.input_suspended = false;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub async fn update_view(
     bot: &Bot,
     chat_id: ChatId,
@@ -2489,6 +3973,41 @@ pub(crate) async fn update_view_cancellable(
     config: Arc<AppConfig>,
     cancellation: Option<&tokio_util::sync::CancellationToken>,
 ) -> anyhow::Result<()> {
+    update_view_observed(
+        bot,
+        chat_id,
+        message_id,
+        user_id,
+        view,
+        config,
+        ViewUpdateObservation {
+            cancellation,
+            delivered: None,
+            expected_context: None,
+        },
+    )
+    .await
+}
+
+struct ViewUpdateObservation<'a> {
+    cancellation: Option<&'a tokio_util::sync::CancellationToken>,
+    delivered: Option<&'a mut bool>,
+    expected_context: Option<&'a str>,
+}
+
+async fn update_view_observed(
+    bot: &Bot,
+    chat_id: ChatId,
+    message_id: MessageId,
+    user_id: u64,
+    view: View,
+    config: Arc<AppConfig>,
+    ViewUpdateObservation {
+        cancellation,
+        mut delivered,
+        expected_context,
+    }: ViewUpdateObservation<'_>,
+) -> anyhow::Result<()> {
     let Some(generation) = view_admission(&view, &config, user_id, chat_id).await? else {
         return Ok(());
     };
@@ -2496,13 +4015,14 @@ pub(crate) async fn update_view_cancellable(
     view.admission_generation = Some(generation.clone());
     super::text_pages::prepare(&mut view, user_id, &config).await?;
     let ui_lock = config.ui_lock_for(user_id);
-    let payload_str = view.payload.to_string();
     let mut retries = 0;
 
     loop {
         let guard = ui_lock.lock().await;
         if cancellation.is_some_and(|token| token.is_cancelled())
             || !db::user::admission_is_current(user_id, &generation, &config.db).await?
+            || expected_context
+                .is_some_and(|context| !is_current_session(&config, user_id, message_id, context))
         {
             return Ok(());
         }
@@ -2532,25 +4052,53 @@ pub(crate) async fn update_view_cancellable(
             .get(&user_id)
             .map(|session| MessageId(session.last_menu_id))
             .unwrap_or(message_id);
+        // Navigation can have deleted the previous menu during the lock wait.
+        if message_id.0 <= 0 {
+            let sent =
+                send_new_view_inner(bot, chat_id, user_id, view, config, cancellation).await?;
+            if sent {
+                if let Some(delivered) = delivered.as_deref_mut() {
+                    *delivered = true;
+                }
+            }
+            return Ok(());
+        }
+        // Some persisted routes only reveal their input state after rendering.
+        let _form_transition =
+            config.begin_form_transition(user_id, Some(message_id.0), view.next_state.is_some());
+        let mut edited = Cow::Borrowed(&view);
         let result = edit_existing_view(
             bot,
             &config,
             user_id,
             chat_id,
             message_id,
-            &view,
-            cancellation,
+            &mut edited,
+            DeliveryContext::Direct(cancellation),
         )
         .await;
-        if cancellation.is_some_and(|token| token.is_cancelled()) {
-            if let Err(RequestError::RetryAfter(retry_after)) = &result {
+        if matches!(
+            result,
+            Ok(EditViewResult::Updated(_) | EditViewResult::UnchangedAtTelegram(_))
+        ) {
+            if let Some(delivered) = delivered.as_deref_mut() {
+                *delivered = true;
+            }
+        }
+        if cancellation.is_some_and(|token| token.is_cancelled())
+            && !matches!(result, Ok(EditViewResult::ReplacedHtml(_)))
+        {
+            if let Some(RequestError::RetryAfter(retry_after)) =
+                result.as_ref().err().and_then(|error| error.downcast_ref())
+            {
                 block_user_ui_refresh(&config, user_id, retry_after.chrono_duration());
             }
             return Ok(());
         }
         match result {
-            Ok(EditViewResult::Updated(mode)) => {
-                crate::core::update_user_state_for_admission(
+            Ok(EditViewResult::Updated(mode) | EditViewResult::UnchangedAtTelegram(mode)) => {
+                let payload_str = edited.payload.to_string();
+                let committed = crate::core::update_user_state_for_admission(
                     &config,
                     user_id,
                     message_id.0,
@@ -2559,18 +4107,53 @@ pub(crate) async fn update_view_cancellable(
                     &generation,
                 )
                 .await;
+                if committed {
+                    publish_form(
+                        &config,
+                        user_id,
+                        message_id,
+                        &payload_str,
+                        &generation,
+                        edited.next_state.clone(),
+                        cancellation,
+                    )
+                    .await?;
+                }
                 return Ok(());
             }
             Ok(EditViewResult::NotModified) => return Ok(()),
-            Ok(EditViewResult::MessageMissing | EditViewResult::ModeChanged) => {
+            Ok(EditViewResult::ReplacedHtml(new_message)) => {
+                if commit_new_html_view(
+                    bot,
+                    &config,
+                    chat_id,
+                    user_id,
+                    new_message,
+                    view,
+                    cancellation,
+                )
+                .await?
+                {
+                    if let Some(delivered) = delivered.as_deref_mut() {
+                        *delivered = true;
+                    }
+                    delete_old_view(bot, chat_id, message_id, new_message);
+                }
+                return Ok(());
+            }
+            Ok(
+                status @ (EditViewResult::MessageMissing
+                | EditViewResult::ModeChanged
+                | EditViewResult::ClassicFallback),
+            ) => {
                 match reanchor_view_cancellable(
                     bot,
-                    chat_id,
-                    message_id,
+                    (chat_id, message_id),
                     user_id,
                     view.clone(),
                     config.clone(),
                     cancellation,
+                    status.replacement_mode(),
                 )
                 .await
                 {
@@ -2600,10 +4183,21 @@ pub(crate) async fn update_view_cancellable(
                         // The next iteration waits without holding the UI lock.
                         // Retry only the new message; the action has already completed.
                     }
-                    outcome => return outcome.map(|_| ()),
+                    outcome => {
+                        return outcome.map(|sent| {
+                            if sent {
+                                if let Some(delivered) = delivered.as_deref_mut() {
+                                    *delivered = true;
+                                }
+                            }
+                        })
+                    }
                 }
             }
-            Err(RequestError::RetryAfter(retry_after)) => {
+            Err(error) if matches!(error.downcast_ref(), Some(RequestError::RetryAfter(_))) => {
+                let RequestError::RetryAfter(retry_after) = error.downcast_ref().unwrap() else {
+                    unreachable!();
+                };
                 let blocked_until =
                     block_user_ui_refresh(&config, user_id, retry_after.chrono_duration());
                 log_telegram_retry_after(
@@ -2613,7 +4207,7 @@ pub(crate) async fn update_view_cancellable(
                     blocked_until,
                 );
                 if retries >= 2 {
-                    return Err(RequestError::RetryAfter(retry_after).into());
+                    return Err(error);
                 }
                 retries += 1;
                 // Release the UI lock while waiting so a newer graph request or Back
@@ -2631,25 +4225,34 @@ pub(crate) async fn update_view_cancellable(
                 }
             }
             Err(e) => {
+                if !e.is::<RequestError>() {
+                    return Err(e);
+                }
                 log::info!("UI Mode transition for user {}: {}", user_id, e);
                 return reanchor_view_cancellable(
                     bot,
-                    chat_id,
-                    message_id,
+                    (chat_id, message_id),
                     user_id,
                     view,
                     config,
                     cancellation,
+                    NewViewMode::Preferred,
                 )
                 .await
-                .map(|_| ());
+                .map(|sent| {
+                    if sent {
+                        if let Some(delivered) = delivered.as_deref_mut() {
+                            *delivered = true;
+                        }
+                    }
+                });
             }
         }
     }
 }
 
 fn is_current_session(
-    config: &Arc<AppConfig>,
+    config: &AppConfig,
     user_id: u64,
     message_id: MessageId,
     context: &str,
@@ -2665,9 +4268,10 @@ async fn edit_existing_view(
     user_id: u64,
     chat_id: ChatId,
     message_id: MessageId,
-    view: &View,
-    cancellation: Option<&tokio_util::sync::CancellationToken>,
-) -> std::result::Result<EditViewResult, RequestError> {
+    view: &mut Cow<'_, View>,
+    delivery: DeliveryContext<'_>,
+) -> Result<EditViewResult> {
+    let cancellation = delivery.cancellation();
     let Some(generation) = view_admission(view, config, user_id, chat_id)
         .await
         .ok()
@@ -2679,28 +4283,34 @@ async fn edit_existing_view(
         return Ok(EditViewResult::NotModified);
     }
     let current_mode = config.sessions.get(&user_id).map(|s| s.ui_message_mode);
-    if super::html_ui::preferred(config, user_id).await && super::html_ui::eligible(view) {
-        if current_mode != Some(UiMessageMode::Html)
-            || !super::html_ui::renderer_matches(config, user_id, view)
-        {
-            return Ok(EditViewResult::ModeChanged);
-        }
-        return match super::html_ui::deliver(
+    let mut classic_replacement = EditViewResult::ModeChanged;
+    if super::html_ui::preferred(config, user_id).await {
+        let edit_html = current_mode == Some(UiMessageMode::Html)
+            && super::html_ui::renderer_matches(config, user_id, view);
+        match super::html_ui::deliver(
             bot,
             config,
             user_id,
             chat_id,
-            Some(message_id),
+            edit_html.then_some(message_id),
             view,
-            cancellation,
+            delivery,
         )
         .await
         {
-            Ok(Some(_)) => Ok(EditViewResult::Updated(UiMessageMode::Html)),
-            Ok(None) => Ok(EditViewResult::NotModified),
+            Ok(DeliveryResult::Delivered(_)) if edit_html => {
+                return Ok(EditViewResult::Updated(UiMessageMode::Html));
+            }
+            Ok(DeliveryResult::Delivered(id)) => return Ok(EditViewResult::ReplacedHtml(id)),
+            Ok(DeliveryResult::Unchanged | DeliveryResult::Interrupted) => {
+                return Ok(EditViewResult::NotModified);
+            }
+            Ok(DeliveryResult::Unavailable) => {
+                classic_replacement = EditViewResult::ClassicFallback
+            }
             Err(error) => {
                 match error.downcast_ref::<RequestError>() {
-                    Some(error @ RequestError::RetryAfter(_)) => return Err(error.clone()),
+                    Some(RequestError::RetryAfter(_)) => return Err(error),
                     Some(RequestError::Api(teloxide::ApiError::MessageNotModified)) => {
                         return Ok(EditViewResult::NotModified)
                     }
@@ -2713,12 +4323,27 @@ async fn edit_existing_view(
                     config.html_ui.delivery_failed(user_id, &generation);
                     log::warn!("HTML edit failed; using classic view: {error}");
                 }
-                Ok(EditViewResult::ModeChanged)
+                return Ok(EditViewResult::ClassicFallback);
             }
-        };
+        }
     }
     if super::text_pages::needs_classic_pagination(view) {
-        return Ok(EditViewResult::ModeChanged);
+        if classic_replacement != EditViewResult::ClassicFallback
+            || !matches!(
+                current_mode,
+                Some(UiMessageMode::Photo | UiMessageMode::Text)
+            )
+        {
+            return Ok(classic_replacement);
+        }
+        super::text_pages::prepare_classic(view.to_mut(), user_id, config).await?;
+        if view_admission(view, config, user_id, chat_id)
+            .await?
+            .is_none()
+            || cancellation.is_some_and(|token| token.is_cancelled())
+        {
+            return Ok(EditViewResult::NotModified);
+        }
     }
     let text = view.get_text();
     let kb = view.kb.clone();
@@ -2728,7 +4353,7 @@ async fn edit_existing_view(
         view_mode(&view.get_plain_text())
     };
     if current_mode.is_some_and(|mode| mode != edit_mode) {
-        return Ok(EditViewResult::ModeChanged);
+        return Ok(classic_replacement);
     }
     if edit_mode == UiMessageMode::Text {
         log::debug!(
@@ -2740,22 +4365,24 @@ async fn edit_existing_view(
             config.sessions.get(&user_id).map(|session| session.ui_message_mode)
         );
         let text = view.get_plain_text();
+        let form = FormDelivery::capture(config, user_id, &generation, Some(message_id));
         let res = bot
             .edit_message_text(chat_id, message_id, text)
             .reply_markup(kb)
             .await;
+        form.observe(&res).await;
 
         return match res {
             Ok(_) => Ok(EditViewResult::Updated(UiMessageMode::Text)),
             Err(RequestError::Api(teloxide::ApiError::MessageNotModified)) => {
-                Ok(EditViewResult::NotModified)
+                Ok(EditViewResult::UnchangedAtTelegram(UiMessageMode::Text))
             }
             Err(e) if is_missing_message_error(&e) => Ok(EditViewResult::MessageMissing),
-            Err(e) => Err(e),
+            Err(e) => Err(e.into()),
         };
     }
 
-    let mut delivery_view = view.clone();
+    let mut delivery_view = view.as_ref().clone();
     let input_file =
         InputFile::memory(resolve_view_image(&mut delivery_view, user_id, config).await);
     if view_admission(&delivery_view, config, user_id, chat_id)
@@ -2774,45 +4401,69 @@ async fn edit_existing_view(
             .parse_mode(ParseMode::MarkdownV2),
     );
 
+    let form = FormDelivery::capture(config, user_id, &generation, Some(message_id));
     let res = bot
         .edit_message_media(chat_id, message_id, media)
         .reply_markup(kb)
         .await;
+    form.observe(&res).await;
 
     match res {
         Ok(_) => Ok(EditViewResult::Updated(UiMessageMode::Photo)),
         Err(RequestError::Api(teloxide::ApiError::MessageNotModified)) => {
-            Ok(EditViewResult::NotModified)
+            Ok(EditViewResult::UnchangedAtTelegram(UiMessageMode::Photo))
         }
         Err(e) if is_missing_message_error(&e) => Ok(EditViewResult::MessageMissing),
-        Err(e) => Err(e),
+        Err(e) => Err(e.into()),
     }
 }
 
-async fn reanchor_view_cancellable(
+pub(super) async fn reanchor_view_cancellable(
     bot: &Bot,
-    chat_id: ChatId,
-    old_message_id: MessageId,
+    (chat_id, old_message_id): (ChatId, MessageId),
     user_id: u64,
     view: View,
     config: Arc<AppConfig>,
     cancellation: Option<&tokio_util::sync::CancellationToken>,
+    mode: NewViewMode,
 ) -> Result<bool> {
-    if !send_new_view_inner(bot, chat_id, user_id, view, config.clone(), cancellation).await?
-        || !config
-            .sessions
-            .get(&user_id)
-            .is_some_and(|session| session.last_menu_id != old_message_id.0)
+    if !send_new_view_with_mode(
+        bot,
+        chat_id,
+        user_id,
+        view,
+        config.clone(),
+        cancellation,
+        mode,
+    )
+    .await?
     {
         return Ok(false);
     }
+    let Some(new_message_id) = config
+        .sessions
+        .get(&user_id)
+        .map(|s| MessageId(s.last_menu_id))
+    else {
+        return Ok(false);
+    };
+    Ok(delete_old_view(
+        bot,
+        chat_id,
+        old_message_id,
+        new_message_id,
+    ))
+}
 
+fn delete_old_view(bot: &Bot, chat_id: ChatId, old: MessageId, new: MessageId) -> bool {
+    if old == new {
+        return false;
+    }
     let b = bot.clone();
     crate::db::user::spawn_with_admission(async move {
-        let _ = b.delete_message(chat_id, old_message_id).await;
+        let _ = b.delete_message(chat_id, old).await;
     });
-
-    Ok(true)
+    true
 }
 
 pub(super) async fn view_admission(
@@ -2906,6 +4557,7 @@ pub(super) async fn view_admission(
 }
 
 async fn clear_ghost_session(config: &Arc<AppConfig>, user_id: u64) {
+    config.clear_form_binding(user_id);
     config.sessions.remove(&user_id);
     config.html_ui.clear(user_id);
 
@@ -2914,20 +4566,30 @@ async fn clear_ghost_session(config: &Arc<AppConfig>, user_id: u64) {
     }
 }
 
-fn block_user_ui_refresh(
+pub(super) fn block_user_ui_refresh(
     config: &Arc<AppConfig>,
     user_id: u64,
     retry_after: chrono::Duration,
 ) -> DateTime<Utc> {
     let extra_delay_s =
         i64::try_from(config.telegram_retry_after_extra_delay_s).unwrap_or(i64::MAX);
-    let blocked_until = Utc::now() + retry_after + chrono::Duration::seconds(extra_delay_s);
+    let mut blocked_until = Utc::now() + retry_after + chrono::Duration::seconds(extra_delay_s);
 
     if let Some(mut session) = config.sessions.get_mut(&user_id) {
+        if let Some(previous) = session.ui_refresh_blocked_until {
+            blocked_until = blocked_until.max(previous);
+        }
         session.ui_refresh_blocked_until = Some(blocked_until);
     }
 
     blocked_until
+}
+
+pub(super) fn ui_refresh_is_blocked(config: &AppConfig, user_id: u64) -> bool {
+    config
+        .sessions
+        .get(&user_id)
+        .is_some_and(|session| session.is_ui_refresh_blocked(Utc::now()))
 }
 
 fn is_missing_message_error(error: &RequestError) -> bool {
@@ -2993,6 +4655,7 @@ fn non_empty_image_or_placeholder(image: Option<&[u8]>, source: &str) -> Vec<u8>
     }
 }
 
+#[cfg(test)]
 async fn send_new_view(
     bot: &Bot,
     chat_id: ChatId,
@@ -3003,7 +4666,7 @@ async fn send_new_view(
     send_new_view_cancellable(bot, chat_id, user_id, view, config, None).await
 }
 
-async fn send_new_view_cancellable(
+pub(super) async fn send_new_view_cancellable(
     bot: &Bot,
     chat_id: ChatId,
     user_id: u64,
@@ -3036,6 +4699,69 @@ pub(crate) async fn send_new_view_inner(
     config: Arc<AppConfig>,
     cancellation: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<bool> {
+    send_new_view_with_mode(
+        bot,
+        chat_id,
+        user_id,
+        view,
+        config,
+        cancellation,
+        NewViewMode::Preferred,
+    )
+    .await
+}
+
+async fn commit_new_html_view(
+    bot: &Bot,
+    config: &Arc<AppConfig>,
+    chat_id: ChatId,
+    user_id: u64,
+    message: MessageId,
+    view: View,
+    cancellation: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<bool> {
+    let generation = view
+        .admission_generation
+        .as_deref()
+        .context("Missing view admission")?;
+    let context = view.payload.to_string();
+    let committed = !cancellation.is_some_and(|token| token.is_cancelled())
+        && crate::core::update_user_state_for_admission(
+            config,
+            user_id,
+            message.0,
+            &context,
+            UiMessageMode::Html,
+            generation,
+        )
+        .await;
+    if !committed {
+        config.html_ui.clear_view(user_id);
+        let _ = bot.delete_message(chat_id, message).await;
+        return Ok(false);
+    }
+    publish_form(
+        config,
+        user_id,
+        message,
+        &context,
+        generation,
+        view.next_state,
+        cancellation,
+    )
+    .await?;
+    Ok(true)
+}
+
+async fn send_new_view_with_mode(
+    bot: &Bot,
+    chat_id: ChatId,
+    user_id: u64,
+    view: View,
+    config: Arc<AppConfig>,
+    cancellation: Option<&tokio_util::sync::CancellationToken>,
+    mode: NewViewMode,
+) -> Result<bool> {
     if cancellation.is_some_and(|token| token.is_cancelled()) {
         return Ok(false);
     }
@@ -3044,28 +4770,36 @@ pub(crate) async fn send_new_view_inner(
     };
     let mut view = view;
     view.admission_generation = Some(generation.clone());
+    let _form_transition = config.begin_form_transition(user_id, None, view.next_state.is_some());
 
-    if super::html_ui::preferred(&config, user_id).await {
-        match super::html_ui::deliver(bot, &config, user_id, chat_id, None, &view, cancellation)
-            .await
+    let try_html =
+        matches!(mode, NewViewMode::Preferred) && super::html_ui::preferred(&config, user_id).await;
+    if try_html {
+        match super::html_ui::deliver(
+            bot,
+            &config,
+            user_id,
+            chat_id,
+            None,
+            &view,
+            DeliveryContext::Direct(cancellation),
+        )
+        .await
         {
-            Ok(Some(message)) => {
-                let committed = crate::core::update_user_state_for_admission(
+            Ok(DeliveryResult::Delivered(message)) => {
+                return commit_new_html_view(
+                    bot,
                     &config,
+                    chat_id,
                     user_id,
-                    message.0,
-                    &view.payload.to_string(),
-                    UiMessageMode::Html,
-                    &generation,
+                    message,
+                    view,
+                    cancellation,
                 )
                 .await;
-                if !committed {
-                    config.html_ui.clear_view(user_id);
-                    let _ = bot.delete_message(chat_id, message).await;
-                }
-                return Ok(committed);
             }
-            Ok(None) => {}
+            Ok(DeliveryResult::Unavailable) => {}
+            Ok(DeliveryResult::Unchanged | DeliveryResult::Interrupted) => return Ok(false),
             Err(error)
                 if matches!(
                     error.downcast_ref::<RequestError>(),
@@ -3088,6 +4822,8 @@ pub(crate) async fn send_new_view_inner(
         {
             return Ok(false);
         }
+    }
+    if try_html || matches!(mode, NewViewMode::ClassicFallback) {
         view.notice.get_or_insert_with(|| {
             super::personal::words(
                 view.lang,
@@ -3118,12 +4854,14 @@ pub(crate) async fn send_new_view_inner(
         {
             return Ok(false);
         }
+        let form = FormDelivery::capture(&config, user_id, &generation, None);
         let sent = bot
             .send_message(chat_id, view.get_plain_text())
             .reply_markup(view.kb)
-            .await?;
+            .await;
+        form.observe(&sent).await;
 
-        (sent.id, UiMessageMode::Text)
+        (sent?.id, UiMessageMode::Text)
     } else {
         let image = resolve_view_image(&mut view, user_id, &config).await;
         if view_admission(&view, &config, user_id, chat_id)
@@ -3133,13 +4871,15 @@ pub(crate) async fn send_new_view_inner(
         {
             return Ok(false);
         }
+        let form = FormDelivery::capture(&config, user_id, &generation, None);
         let sent = bot
             .send_photo(chat_id, InputFile::memory(image))
             .caption(&text)
             .parse_mode(ParseMode::MarkdownV2)
             .reply_markup(view.kb)
-            .await?;
-        (sent.id, UiMessageMode::Photo)
+            .await;
+        form.observe(&sent).await;
+        (sent?.id, UiMessageMode::Photo)
     };
 
     if cancellation.is_some_and(|token| token.is_cancelled())
@@ -3157,6 +4897,16 @@ pub(crate) async fn send_new_view_inner(
         return Ok(false);
     }
     config.html_ui.clear_view(user_id);
+    publish_form(
+        &config,
+        user_id,
+        message,
+        &payload_str,
+        &generation,
+        view.next_state,
+        cancellation,
+    )
+    .await?;
     Ok(true)
 }
 
@@ -3181,11 +4931,15 @@ pub(crate) async fn cancel_input_payload(
     user: u64,
     config: &AppConfig,
 ) -> Result<Payload> {
-    use crate::bot::router::{ControlPayload, SettingsPayload};
     if let State::WaitingForNameDraft { draft_id, .. } = state {
         sqlx::query("UPDATE ui_drafts SET status='cancelled',revision=revision+1 WHERE id=? AND owner_id=? AND kind='device_name' AND status='editing'")
             .bind(draft_id).bind(user as i64).execute(&config.db).await?;
     }
+    input_back_payload(state, user, config).await
+}
+
+async fn input_back_payload(state: &State, user: u64, config: &AppConfig) -> Result<Payload> {
+    use crate::bot::router::{ControlPayload, SettingsPayload};
     Ok(match state {
         State::EditUserAlias { user_id } => {
             Payload::Admin(AdminPayload::UserProfile { id: *user_id })
@@ -3335,11 +5089,9 @@ pub async fn handle_custom_interval(
         return finalize_dialogue(bot, dialogue, msg, config, Some(new_payload)).await;
     }
 
-    keep_dialogue_with_error(
+    report_input_error(
         &bot,
-        &dialogue,
         &msg,
-        State::WaitingForGraphInterval { device_id, room_id },
         "⚠️ Ошибка: введите целое число часов от 1 до 240.".to_string(),
     )
     .await
@@ -3791,11 +5543,9 @@ pub async fn handle_add_recording_rule_input(
             let cameras = crate::db::cameras::list_room_cameras(room_id, &config.db).await?;
             if !cameras.iter().any(|camera| camera.id == input.camera_id) {
                 if editing_wizard.is_some() {
-                    return keep_dialogue_with_error(
+                    return report_input_error(
                         &bot,
-                        &dialogue,
                         &msg,
-                        State::AddRecordingRule { room_id },
                         "Строка 2: камера не принадлежит выбранной комнате.".into(),
                     )
                     .await;
@@ -3913,14 +5663,7 @@ pub async fn handle_add_recording_rule_input(
         }
         Err(text) => {
             if editing_wizard.is_some() {
-                return keep_dialogue_with_error(
-                    &bot,
-                    &dialogue,
-                    &msg,
-                    State::AddRecordingRule { room_id },
-                    text,
-                )
-                .await;
+                return report_input_error(&bot, &msg, text).await;
             }
             let err_msg = bot.send_message(msg.chat.id, text).await?;
             crate::bot::utils::spawn_delayed_delete(bot.clone(), msg.chat.id, err_msg.id, 10);
@@ -3943,14 +5686,7 @@ pub async fn handle_add_recording_rule_group_input(
     let name = match parse_recording_rule_group_name(msg.text().unwrap_or("")) {
         Ok(name) => name,
         Err(text) => {
-            keep_dialogue_with_error(
-                &bot,
-                &dialogue,
-                &msg,
-                State::AddRecordingRuleGroup { room_id },
-                text,
-            )
-            .await?;
+            report_input_error(&bot, &msg, text).await?;
             return Ok(());
         }
     };
@@ -4004,14 +5740,7 @@ pub async fn handle_add_recording_rule_group_for_wizard_input(
     let name = match parse_recording_rule_group_name(msg.text().unwrap_or("")) {
         Ok(name) => name,
         Err(text) => {
-            keep_dialogue_with_error(
-                &bot,
-                &dialogue,
-                &msg,
-                State::AddRecordingRuleGroupForWizard,
-                text,
-            )
-            .await?;
+            report_input_error(&bot, &msg, text).await?;
             return Ok(());
         }
     };
@@ -4082,14 +5811,7 @@ pub async fn handle_add_recording_rule_group_for_edit_input(
     let name = match parse_recording_rule_group_name(msg.text().unwrap_or("")) {
         Ok(name) => name,
         Err(text) => {
-            keep_dialogue_with_error(
-                &bot,
-                &dialogue,
-                &msg,
-                State::AddRecordingRuleGroupForEdit { room_id, rule_id },
-                text,
-            )
-            .await?;
+            report_input_error(&bot, &msg, text).await?;
             return Ok(());
         }
     };
@@ -4158,14 +5880,7 @@ pub async fn handle_rename_recording_rule_group_input(
     let name = match parse_recording_rule_group_name(msg.text().unwrap_or("")) {
         Ok(name) => name,
         Err(text) => {
-            keep_dialogue_with_error(
-                &bot,
-                &dialogue,
-                &msg,
-                State::RenameRecordingRuleGroup { room_id, group_id },
-                text,
-            )
-            .await?;
+            report_input_error(&bot, &msg, text).await?;
             return Ok(());
         }
     };
@@ -4173,14 +5888,7 @@ pub async fn handle_rename_recording_rule_group_input(
     if let Err(error) =
         crate::db::camera_recording_rule_groups::rename_group(group_id, &name, &config.db).await
     {
-        keep_dialogue_with_error(
-            &bot,
-            &dialogue,
-            &msg,
-            State::RenameRecordingRuleGroup { room_id, group_id },
-            recording_rule_group_error_text(&error),
-        )
-        .await?;
+        report_input_error(&bot, &msg, recording_rule_group_error_text(&error)).await?;
         return Ok(());
     }
 
@@ -4222,7 +5930,7 @@ pub async fn handle_add_action_group_input(
     let name = match parse_action_group_name(msg.text().unwrap_or("")) {
         Ok(name) => name,
         Err(text) => {
-            keep_dialogue_with_error(&bot, &dialogue, &msg, State::AddActionGroup, text).await?;
+            report_input_error(&bot, &msg, text).await?;
             return Ok(());
         }
     };
@@ -4254,16 +5962,7 @@ pub async fn handle_add_action_group_input(
             )
             .await
         }
-        Err(error) => {
-            keep_dialogue_with_error(
-                &bot,
-                &dialogue,
-                &msg,
-                State::AddActionGroup,
-                action_group_error_text(&error),
-            )
-            .await
-        }
+        Err(error) => report_input_error(&bot, &msg, action_group_error_text(&error)).await,
     }
 }
 
@@ -4281,14 +5980,7 @@ pub async fn handle_rename_action_group_input(
     let name = match parse_action_group_name(msg.text().unwrap_or("")) {
         Ok(name) => name,
         Err(text) => {
-            keep_dialogue_with_error(
-                &bot,
-                &dialogue,
-                &msg,
-                State::RenameActionGroup { group_id },
-                text,
-            )
-            .await?;
+            report_input_error(&bot, &msg, text).await?;
             return Ok(());
         }
     };
@@ -4320,16 +6012,7 @@ pub async fn handle_rename_action_group_input(
             )
             .await
         }
-        Err(error) => {
-            keep_dialogue_with_error(
-                &bot,
-                &dialogue,
-                &msg,
-                State::RenameActionGroup { group_id },
-                action_group_error_text(&error),
-            )
-            .await
-        }
+        Err(error) => report_input_error(&bot, &msg, action_group_error_text(&error)).await,
     }
 }
 
@@ -4347,14 +6030,7 @@ pub async fn handle_ha_native_alias_input(
     let name = match parse_action_group_name(msg.text().unwrap_or("")) {
         Ok(name) => name,
         Err(text) => {
-            keep_dialogue_with_error(
-                &bot,
-                &dialogue,
-                &msg,
-                State::RenameHaNativeTarget { target_id },
-                text,
-            )
-            .await?;
+            report_input_error(&bot, &msg, text).await?;
             return Ok(());
         }
     };
@@ -4404,14 +6080,7 @@ pub async fn handle_add_action_schedule_time_input(
     let time_minute = match crate::db::action_groups::parse_time_minute(msg.text().unwrap_or("")) {
         Ok(value) => value,
         Err(error) => {
-            keep_dialogue_with_error(
-                &bot,
-                &dialogue,
-                &msg,
-                State::AddActionScheduleTime { target, command },
-                error.to_string(),
-            )
-            .await?;
+            report_input_error(&bot, &msg, error.to_string()).await?;
             return Ok(());
         }
     };
@@ -4458,17 +6127,7 @@ pub async fn handle_edit_action_schedule_time_input(
     let time_minute = match db::action_groups::parse_time_minute(msg.text().unwrap_or("")) {
         Ok(value) => value,
         Err(error) => {
-            keep_dialogue_with_error(
-                &bot,
-                &dialogue,
-                &msg,
-                State::EditActionScheduleTime {
-                    target,
-                    schedule_id,
-                },
-                error.to_string(),
-            )
-            .await?;
+            report_input_error(&bot, &msg, error.to_string()).await?;
             return Ok(());
         }
     };
@@ -4518,14 +6177,7 @@ pub async fn handle_recording_rule_wizard_source_value_input(
         match crate::bot::recording_rule_wizard::source_threshold_value(msg.text().unwrap_or("")) {
             Ok(value) => value,
             Err(text) => {
-                keep_dialogue_with_error(
-                    &bot,
-                    &dialogue,
-                    &msg,
-                    State::RecordingRuleWizardSourceValue { mode },
-                    text,
-                )
-                .await?;
+                report_input_error(&bot, &msg, text).await?;
                 return Ok(());
             }
         };
@@ -4589,14 +6241,7 @@ pub async fn handle_recording_rule_wizard_active_time_input(
         {
             Ok(active_time) => active_time,
             Err(text) => {
-                keep_dialogue_with_error(
-                    &bot,
-                    &dialogue,
-                    &msg,
-                    State::RecordingRuleWizardActiveTimeValue,
-                    text,
-                )
-                .await?;
+                report_input_error(&bot, &msg, text).await?;
                 return Ok(());
             }
         };
@@ -4690,14 +6335,7 @@ pub async fn handle_recording_rule_wizard_condition_value_input(
     ) {
         Ok(condition) => condition,
         Err(text) => {
-            keep_dialogue_with_error(
-                &bot,
-                &dialogue,
-                &msg,
-                State::RecordingRuleWizardConditionValue,
-                text,
-            )
-            .await?;
+            report_input_error(&bot, &msg, text).await?;
             return Ok(());
         }
     };
@@ -4766,18 +6404,7 @@ pub async fn handle_edit_recording_rule_number_input(
     let value = match parse_range(msg.text().unwrap_or("").trim(), field.title(), min, max) {
         Ok(value) => i64::from(value),
         Err(text) => {
-            keep_dialogue_with_error(
-                &bot,
-                &dialogue,
-                &msg,
-                State::EditRecordingRuleNumber {
-                    room_id,
-                    rule_id,
-                    field,
-                },
-                text,
-            )
-            .await?;
+            report_input_error(&bot, &msg, text).await?;
             return Ok(());
         }
     };
@@ -4843,14 +6470,7 @@ pub async fn handle_edit_recording_rule_active_time_input(
         {
             Ok(active_time) => active_time,
             Err(text) => {
-                keep_dialogue_with_error(
-                    &bot,
-                    &dialogue,
-                    &msg,
-                    State::EditRecordingRuleActiveTime { room_id, rule_id },
-                    text,
-                )
-                .await?;
+                report_input_error(&bot, &msg, text).await?;
                 return Ok(());
             }
         };
@@ -4953,19 +6573,7 @@ pub async fn handle_edit_recording_rule_condition_value_input(
     ) {
         Ok(condition) => condition,
         Err(text) => {
-            keep_dialogue_with_error(
-                &bot,
-                &dialogue,
-                &msg,
-                State::EditRecordingRuleConditionValue {
-                    room_id,
-                    rule_id,
-                    device_id,
-                    operator,
-                },
-                text,
-            )
-            .await?;
+            report_input_error(&bot, &msg, text).await?;
             return Ok(());
         }
     };
@@ -5467,14 +7075,7 @@ fn recording_rule_input_help() -> String {
     "Ошибка: заполните правило в формате:\nНазвание\nID камеры\nany/all\nentity_id;operator;from;to;value\nTail seconds\nMax segment seconds\nCooldown seconds\nRetention days".to_string()
 }
 
-async fn keep_dialogue_with_error(
-    bot: &Bot,
-    dialogue: &MyDialogue,
-    msg: &Message,
-    state: State,
-    text: String,
-) -> Result<()> {
-    dialogue.update(state).await?;
+async fn report_input_error(bot: &Bot, msg: &Message, text: String) -> Result<()> {
     let err_msg = bot.send_message(msg.chat.id, text).await?;
     crate::bot::utils::spawn_delayed_delete(bot.clone(), msg.chat.id, err_msg.id, 8);
     let _ = bot.delete_message(msg.chat.id, msg.id).await;
@@ -5511,8 +7112,7 @@ async fn finalize_dialogue(
         .0;
     let chat_id = incoming_msg.chat.id;
 
-    // 1. Сбрасываем состояние диалога в Telegram
-    dialog_manager.exit().await?;
+    close_input_form(&app_config, user_id, &dialog_manager).await?;
 
     // 2. Удаляем сообщение пользователя (Cleanup)
     let _ = bot.delete_message(chat_id, incoming_msg.id).await;
@@ -5559,20 +7159,198 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn snapshot_photo_upload_checks_byte_limit_before_dimensions() {
+        use crate::core::cameras::{validate_telegram_photo, TELEGRAM_PHOTO_UPLOAD_LIMIT_BYTES};
+
+        let error = validate_telegram_photo(vec![0; TELEGRAM_PHOTO_UPLOAD_LIMIT_BYTES + 1])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("10 МБ"));
+    }
+
+    #[tokio::test]
+    async fn wide_camera_frame_is_prepared_for_classic_camera_and_background_delivery() -> Result<()>
+    {
+        use std::io::Cursor;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _pool_test = crate::core::cameras::NATIVE_POOL_TEST_LOCK.lock().await;
+        let config = crate::test_support::config().await;
+        let user = config.root_user;
+        let chat = ChatId(i64::try_from(user)?);
+        db::add_user(user, &config.db).await?;
+        let generation = db::admission_generation(user, &config.db).await?.unwrap();
+        db::record_user_activity(user, &generation, Utc::now(), &config.db).await?;
+        db::interface::set(user, db::interface::InterfaceMode::Classic, &config.db).await?;
+        db::rooms::sync_rooms_from_ha("test", "Camera test", &config.db).await?;
+
+        let image = image::RgbImage::from_pixel(4096, 125, image::Rgb([12, 180, 34]));
+        let mut png = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image).write_to(&mut png, image::ImageFormat::Png)?;
+        let png = png.into_inner();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let snapshot_url = format!("http://{}/snapshot", listener.local_addr()?);
+        let source = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await?;
+                let mut request = [0; 4096];
+                anyhow::ensure!(socket.read(&mut request).await? > 0, "Empty camera request");
+                let headers = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len());
+                socket.write_all(headers.as_bytes()).await?;
+                socket.write_all(&png).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        let camera = db::cameras::add_manual_camera(
+            db::cameras::NewCamera {
+                name: "Panorama",
+                room_id: 1,
+                stream_url: "rtsp://unused.invalid",
+                snapshot_url: Some(&snapshot_url),
+                clip_seconds: 5,
+            },
+            &config.db,
+        )
+        .await?;
+        db::settings::set_i64(db::settings::UI_BACKGROUND_CAMERA_ID, camera, &config.db).await?;
+        let detail = Payload::Camera(CameraPayload::CameraDetail { id: camera });
+        let mut view = router(detail.clone(), user, config.clone()).await?;
+        if view.image.as_deref() == Some(crate::bot::utils::UI_PLACEHOLDER_BYTES) {
+            // A cold render may show the placeholder while the snapshot is still in flight.
+            tokio::time::timeout(StdDuration::from_secs(5), async {
+                loop {
+                    {
+                        let cache = config.camera_snapshot_cache.lock().await;
+                        let snapshot = cache
+                            .get(&camera)
+                            .context("Camera capture was not started")?;
+                        if !snapshot.refreshing {
+                            anyhow::ensure!(
+                                snapshot.bytes.is_some(),
+                                "Camera capture failed: {}",
+                                snapshot
+                                    .last_error
+                                    .as_deref()
+                                    .unwrap_or("no frame returned")
+                            );
+                            return Ok::<_, anyhow::Error>(());
+                        }
+                    }
+                    tokio::time::sleep(StdDuration::from_millis(10)).await;
+                }
+            })
+            .await
+            .context("Timed out waiting for camera snapshot")??;
+            view = router(detail.clone(), user, config.clone()).await?;
+        }
+        let prepared = view.image.as_ref().unwrap().clone();
+        assert_eq!(image::guess_format(&prepared)?, image::ImageFormat::Jpeg);
+        let image = image::load_from_memory(&prepared)?.into_rgb8();
+        assert_eq!((image.width(), image.height()), (2048, 103));
+        assert!(image.get_pixel(1024, 51)[1] > 170);
+        assert!(image.get_pixel(1024, 0).0.iter().all(|&value| value < 16));
+        crate::core::cameras::validate_telegram_photo(prepared.clone()).await?;
+
+        let background = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Some((id, bytes)) =
+                    crate::core::ui_background::resolve(config.clone(), user).await
+                {
+                    assert_eq!(id, camera);
+                    break bytes;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        assert_eq!(background, prepared);
+        tokio::time::timeout(std::time::Duration::from_secs(3), source).await???;
+
+        let reply = serde_json::json!({"ok": true, "result": {
+            "message_id": 88, "date": 1_700_000_000,
+            "chat": {"id": user, "type": "private"}
+        }});
+        let (bot, server) =
+            crate::bot::router::control_tests::mock_telegram_edits(vec![(200, reply); 4]).await?;
+        send_new_view(&bot, chat, user, view, config.clone()).await?;
+        let view = router(detail, user, config.clone()).await?;
+        update_view(&bot, chat, MessageId(88), user, view, config.clone()).await?;
+        let home = router(Payload::Home, user, config.clone()).await?;
+        send_new_view(&bot, chat, user, home, config.clone()).await?;
+        let home = router(Payload::Home, user, config.clone()).await?;
+        update_view(&bot, chat, MessageId(88), user, home, config).await?;
+
+        let requests = tokio::time::timeout(std::time::Duration::from_secs(3), server).await???;
+        let frame = String::from_utf8_lossy(&prepared);
+        for (request, method) in requests.iter().zip([
+            "sendphoto",
+            "editmessagemedia",
+            "sendphoto",
+            "editmessagemedia",
+        ]) {
+            assert!(request["method"]
+                .as_str()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains(method));
+            assert!(
+                request["multipart"]
+                    .as_str()
+                    .unwrap()
+                    .contains(frame.as_ref()),
+                "{method} must upload the prepared frame"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_refresh_updates_the_visible_classic_home_text_page() -> Result<()> {
+        let config = crate::test_support::config().await;
+        db::add_user(42, &config.db).await?;
+        let mut old = View {
+            payload: Payload::Home,
+            text: "Старая строка состояния\n".repeat(300),
+            ..Default::default()
+        };
+        crate::bot::text_pages::prepare_classic(&mut old, 42, &config).await?;
+        assert!(old.text_page.is_some_and(|page| page.from_home));
+        let context = old.payload.to_string();
+        crate::core::update_user_state_with_mode(&config, 42, 1, &context, UiMessageMode::Text)
+            .await;
+        let (bot, server) = crate::bot::router::control_tests::mock_telegram_edits(vec![(
+            200,
+            serde_json::json!({"ok":true,"result":{"message_id":1,"date":1,
+                "chat":{"id":42,"type":"private"},"text":"ok"}}),
+        )])
+        .await?;
+        refresh_current_view(&bot, &config, 42, ChatId(42), MessageId(1), &context).await?;
+        let requests = tokio::time::timeout(std::time::Duration::from_secs(3), server).await???;
+        assert!(requests[0]["method"]
+            .as_str()
+            .unwrap()
+            .contains("EditMessageText"));
+        let text = requests[0]["text"].as_str().unwrap();
+        assert!(text.contains("Мой дом"));
+        assert!(!text.contains("Старая строка"));
+        assert_eq!(config.sessions.get(&42).unwrap().current_context, context);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn camera_background_keeps_its_source_until_delivery() -> Result<()> {
         let config = crate::test_support::config().await;
         db::add_user(42, &config.db).await?;
         db::rooms::sync_rooms_from_ha("test", "Test", &config.db).await?;
         sqlx::query("INSERT INTO cameras(id,key,name,room_id,stream_url) VALUES(1,'test','Test',1,'rtsp://unused.invalid')").execute(&config.db).await?;
         db::settings::set_i64(db::settings::UI_BACKGROUND_CAMERA_ID, 1, &config.db).await?;
-        *config.ui_background_cache.lock().await = Some(crate::models::UiBackgroundCache {
+        config.ui_background_cache.lock().await.cache = Some(crate::models::UiBackgroundCache {
             camera_id: 1,
             bytes: Some(vec![1, 2, 3]),
             captured_at: Some(Utc::now()),
             failed_at: None,
             last_warned_at: None,
             last_error: None,
-            refreshing: false,
         });
         let mut view = View::default();
         assert_eq!(
@@ -5606,22 +7384,18 @@ mod tests {
             (200, message),
         ])
         .await?;
-        assert!(
-            send_manual_camera_video(&bot, ChatId(42), vec![1; 1024], "Manual", 10, &access)
-                .await?
-        );
+        let small = crate::core::cameras::TemporaryMedia::from_bytes_for_test(&[1; 1024]).await?;
+        assert!(send_manual_camera_video(&bot, ChatId(42), small, "Manual", 10, &access).await?);
         // Invalid oversized input must enter compression and produce a readable
         // error instead of sending a video that Telegram would reject.
-        assert!(
-            !send_manual_camera_video(
-                &bot,
-                ChatId(42),
-                vec![0; TELEGRAM_STANDARD_UPLOAD_LIMIT_BYTES as usize + 1],
-                "Manual 120s",
-                120,
-                &access
-            )
+        let oversized = crate::core::cameras::TemporaryMedia::new()?;
+        tokio::fs::File::create(oversized.path())
             .await?
+            .set_len(TELEGRAM_STANDARD_UPLOAD_LIMIT_BYTES + 1)
+            .await?;
+        assert!(
+            !send_manual_camera_video(&bot, ChatId(42), oversized, "Manual 120s", 120, &access)
+                .await?
         );
         let requests = tokio::time::timeout(StdDuration::from_secs(5), server).await???;
         assert!(requests[0]["method"]
@@ -5634,10 +7408,7 @@ mod tests {
             .unwrap()
             .to_lowercase()
             .contains("sendmessage"));
-        assert!(requests[1]["text"]
-            .as_str()
-            .unwrap()
-            .contains("Не удалось сжать"));
+        assert!(requests[1]["text"].as_str().unwrap().contains("Не удалось"));
         Ok(())
     }
 

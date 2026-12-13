@@ -6,8 +6,8 @@ use anyhow::{anyhow, Context, Result};
 use ffmpeg::{codec, encoder, format, frame, media, picture, util, Dictionary, Rational};
 use ffmpeg_next as ffmpeg;
 use image::codecs::jpeg::JpegEncoder;
-use image::ColorType;
-use std::io::Cursor;
+use image::{ColorType, ImageDecoder, ImageReader, Limits};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
@@ -34,6 +34,14 @@ const MAX_LIVE_CAMERA_JOBS: usize = 2;
 const MAX_LOCAL_MEDIA_JOBS: usize = 2;
 const REMUX_KEYFRAME_WAIT_S: u64 = 10;
 const SNAPSHOT_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_SNAPSHOT_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SNAPSHOT_DIMENSION: u32 = 8192;
+const MAX_SNAPSHOT_PIXELS: u64 = 8192 * 4096;
+const MAX_SNAPSHOT_DECODE_BYTES: u64 = 128 * 1024 * 1024;
+pub(crate) const TELEGRAM_PHOTO_UPLOAD_LIMIT_BYTES: usize = 10_000_000;
+const TELEGRAM_PHOTO_DIMENSION_SUM: u64 = 10_000;
+const TELEGRAM_PHOTO_MAX_RATIO: u32 = 20;
+const PREVIEW_RESIZE_LIMIT: u32 = 2048;
 
 #[derive(Debug, Clone, Copy)]
 pub struct CameraJobStats {
@@ -158,12 +166,16 @@ fn reap_native_threads(jobs: &mut Vec<NativeJob>) {
 
 pub(crate) fn cancel_native_jobs() {
     NATIVE_STOPPING.store(true, Ordering::Release);
-    NATIVE_SHUTDOWN.get_or_init(CancellationToken::new).cancel();
+    native_shutdown_token().cancel();
     if let Some(jobs) = NATIVE_JOBS.get() {
         for job in jobs.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             job.cancel.cancel();
         }
     }
+}
+
+pub(crate) fn native_shutdown_token() -> &'static CancellationToken {
+    NATIVE_SHUTDOWN.get_or_init(CancellationToken::new)
 }
 
 pub(crate) fn spawn_media_task(
@@ -205,13 +217,15 @@ fn reap_media_tasks(tasks: &mut Vec<tokio::task::JoinHandle<()>>) {
     }
 }
 
-fn pending_media_tasks() -> usize {
+fn media_tasks_drained() -> bool {
     let mut tasks = NATIVE_CLEANUPS
         .get_or_init(|| Mutex::new(Vec::new()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     reap_media_tasks(&mut tasks);
-    tasks.len()
+    // Dropping the last lease enqueues its release before decrementing the
+    // count. Check both while holding the task list lock.
+    tasks.is_empty() && crate::core::camera_recording::active_file_leases() == 0
 }
 
 pub(crate) async fn wait_native_jobs() {
@@ -224,10 +238,7 @@ pub(crate) async fn wait_native_jobs() {
             reap_native_threads(&mut jobs);
             jobs.len()
         };
-        if remaining == 0
-            && pending_media_tasks() == 0
-            && crate::core::camera_recording::active_writer_leases() == 0
-        {
+        if remaining == 0 && media_tasks_drained() {
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -322,7 +333,30 @@ pub(crate) fn is_capacity_error(error: &anyhow::Error) -> bool {
     error.downcast_ref::<CameraCapacityBusy>().is_some()
 }
 
+#[derive(Debug)]
+struct SnapshotSourceError(anyhow::Error);
+
+impl std::fmt::Display for SnapshotSourceError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, formatter)
+    }
+}
+
+impl std::error::Error for SnapshotSourceError {}
+
+pub(super) fn is_snapshot_source_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<SnapshotSourceError>().is_some()
+}
+
 pub async fn capture_snapshot(camera: &Camera) -> Result<Vec<u8>> {
+    capture_snapshot_for(camera, false).await
+}
+
+pub(super) async fn capture_snapshot_preview(camera: &Camera) -> Result<Vec<u8>> {
+    capture_snapshot_for(camera, true).await
+}
+
+async fn capture_snapshot_for(camera: &Camera, preview: bool) -> Result<Vec<u8>> {
     if let Some(snapshot_url) = camera.snapshot_url.as_deref() {
         let _permit = tokio::time::timeout(
             Duration::from_secs(2),
@@ -330,24 +364,73 @@ pub async fn capture_snapshot(camera: &Camera) -> Result<Vec<u8>> {
         )
         .await
         .map_err(|_| anyhow!(CameraCapacityBusy))??;
-        return fetch_snapshot(snapshot_url).await;
+        return fetch_snapshot(snapshot_url, preview).await;
     }
 
     let camera = camera.clone();
     run_isolated_job(
         CameraJobPool::LiveCamera,
         Duration::from_secs(20),
-        move || capture_snapshot_blocking(&camera),
+        move || {
+            let bytes = capture_snapshot_blocking(&camera)?;
+            if preview {
+                prepare_telegram_preview(bytes, None)
+            } else {
+                Ok(bytes)
+            }
+        },
     )
     .await
 }
 
-async fn fetch_snapshot(snapshot_url: &str) -> Result<Vec<u8>> {
-    let safe_url = safe_stream_label(snapshot_url);
-    match tokio::time::timeout(
-        SNAPSHOT_HTTP_TIMEOUT,
-        fetch_snapshot_inner(snapshot_url, &safe_url),
+pub(super) async fn capture_preview_stream(camera: &Camera, deadline: Instant) -> Result<Vec<u8>> {
+    let camera = camera.clone();
+    run_isolated_job_with_deadline(
+        CameraJobPool::LiveCamera,
+        Duration::from_secs(20),
+        Some(deadline),
+        move || prepare_telegram_preview(capture_snapshot_blocking(&camera)?, None),
     )
+    .await
+}
+
+pub(super) async fn capture_preview_http(snapshot_url: &str, deadline: Instant) -> Result<Vec<u8>> {
+    let _permit = tokio::time::timeout(
+        bounded_wait(Some(deadline), Duration::from_secs(2))?,
+        CameraJobPool::LiveCamera.semaphore().acquire_owned(),
+    )
+    .await
+    .map_err(|_| anyhow!(CameraCapacityBusy))??;
+    anyhow::ensure!(
+        !NATIVE_STOPPING.load(Ordering::Acquire),
+        "Native media is shutting down"
+    );
+    let safe_url = safe_stream_label(snapshot_url);
+    let wait = bounded_wait(Some(deadline), SNAPSHOT_HTTP_TIMEOUT)?;
+    let bytes = tokio::time::timeout(wait, fetch_snapshot_bytes(snapshot_url, &safe_url))
+        .await
+        .map_err(|_| {
+            if wait < SNAPSHOT_HTTP_TIMEOUT {
+                anyhow!("Истекло время обновления кадра.")
+            } else {
+                SnapshotSourceError(anyhow!(
+                    "Snapshot URL {} не ответил за {}с",
+                    safe_url,
+                    SNAPSHOT_HTTP_TIMEOUT.as_secs()
+                ))
+                .into()
+            }
+        })??;
+
+    run_local_media_job_until(deadline, move || process_http_snapshot(bytes, true)).await
+}
+
+async fn fetch_snapshot(snapshot_url: &str, preview: bool) -> Result<Vec<u8>> {
+    let safe_url = safe_stream_label(snapshot_url);
+    match tokio::time::timeout(SNAPSHOT_HTTP_TIMEOUT, async {
+        let bytes = fetch_snapshot_bytes(snapshot_url, &safe_url).await?;
+        run_local_media_job(move || process_http_snapshot(bytes, preview)).await
+    })
     .await
     {
         Ok(result) => result,
@@ -359,44 +442,220 @@ async fn fetch_snapshot(snapshot_url: &str) -> Result<Vec<u8>> {
     }
 }
 
-async fn fetch_snapshot_inner(snapshot_url: &str, safe_url: &str) -> Result<Vec<u8>> {
+async fn fetch_snapshot_bytes(snapshot_url: &str, safe_url: &str) -> Result<Vec<u8>> {
     let response = reqwest::get(snapshot_url).await.map_err(|error| {
-        anyhow!(
+        let message = anyhow!(
             "Не удалось запросить snapshot URL {}: {}",
             safe_url,
             sanitize_camera_error_text(&error.to_string())
-        )
+        );
+        if error.is_connect() || error.is_timeout() {
+            SnapshotSourceError(message).into()
+        } else {
+            message
+        }
     })?;
 
     if !response.status().is_success() {
         return Err(anyhow!("Snapshot URL вернул статус {}", response.status()));
     }
 
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| {
-            anyhow!(
-                "Не удалось прочитать snapshot response {}: {}",
-                safe_url,
-                sanitize_camera_error_text(&error.to_string())
-            )
-        })?
-        .to_vec();
-    if bytes.is_empty() {
-        return Err(anyhow!("Snapshot URL вернул пустой файл"));
+    read_snapshot_body(response, safe_url, MAX_SNAPSHOT_BODY_BYTES).await
+}
+
+async fn read_snapshot_body(
+    mut response: reqwest::Response,
+    safe_url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    let too_large = || {
+        SnapshotSourceError(anyhow!(
+            "Snapshot URL {} exceeded {} bytes",
+            safe_url,
+            max_bytes
+        ))
+    };
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        return Err(too_large().into());
     }
 
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        SnapshotSourceError(anyhow!(
+            "Не удалось прочитать snapshot response {}: {}",
+            safe_url,
+            sanitize_camera_error_text(&error.to_string())
+        ))
+    })? {
+        let next_len = bytes
+            .len()
+            .checked_add(chunk.len())
+            .filter(|&len| len <= max_bytes)
+            .ok_or_else(too_large)?;
+        if next_len > bytes.capacity() {
+            let capacity = bytes
+                .capacity()
+                .saturating_mul(2)
+                .max(next_len)
+                .min(max_bytes);
+            bytes
+                .try_reserve_exact(capacity - bytes.len())
+                .context("Could not allocate snapshot buffer")?;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.is_empty() {
+        return Err(SnapshotSourceError(anyhow!("Snapshot URL вернул пустой файл")).into());
+    }
+
+    Ok(bytes)
+}
+
+fn process_http_snapshot(bytes: Vec<u8>, preview: bool) -> Result<Vec<u8>> {
+    check_native_cancelled()?;
+    let image = decode_bounded_snapshot(&bytes)
+        .context("Snapshot URL returned an invalid image")
+        .map_err(SnapshotSourceError)?;
+    check_native_cancelled()?;
+    if preview {
+        prepare_telegram_preview(bytes, Some(image))
+    } else {
+        Ok(bytes)
+    }
+}
+
+fn decode_bounded_snapshot(bytes: &[u8]) -> Result<image::DynamicImage> {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_SNAPSHOT_DIMENSION);
+    limits.max_image_height = Some(MAX_SNAPSHOT_DIMENSION);
+    limits.max_alloc = Some(MAX_SNAPSHOT_DECODE_BYTES);
+    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    anyhow::ensure!(
+        u64::from(width) * u64::from(height) <= MAX_SNAPSHOT_PIXELS,
+        "Snapshot exceeds {} pixels",
+        MAX_SNAPSHOT_PIXELS
+    );
+    // Account for the output itself even for decoders with best-effort allocation limits.
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    Ok(image::DynamicImage::from_decoder(decoder)?)
+}
+
+pub(crate) async fn validate_telegram_photo(bytes: Vec<u8>) -> Result<Vec<u8>> {
+    check_telegram_photo_size(bytes.len())?;
     run_local_media_job(move || {
-        check_native_cancelled()?;
-        image::load_from_memory(&bytes).context("Snapshot URL returned an invalid image")?;
-        check_native_cancelled()?;
+        check_telegram_photo(&bytes)?;
         Ok(bytes)
     })
     .await
 }
 
-pub async fn capture_clip(camera: &Camera, seconds: u32) -> Result<Vec<u8>> {
+pub(super) fn check_telegram_photo(bytes: &[u8]) -> Result<()> {
+    check_telegram_photo_size(bytes.len())?;
+    anyhow::ensure!(
+        matches!(
+            image::guess_format(bytes),
+            Ok(image::ImageFormat::Jpeg | image::ImageFormat::Png)
+        ),
+        "Expected a JPEG or PNG preview"
+    );
+    let (width, height) = telegram_photo_dimensions(bytes)?;
+    check_telegram_photo_geometry(width, height)
+}
+
+fn telegram_photo_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
+    ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .context("не удалось определить формат кадра")?
+        .into_dimensions()
+        .context("не удалось определить размеры кадра")
+}
+
+fn check_telegram_photo_size(len: usize) -> Result<()> {
+    anyhow::ensure!(
+        len <= TELEGRAM_PHOTO_UPLOAD_LIMIT_BYTES,
+        "размер кадра превышает лимит Telegram для фото (10 МБ)"
+    );
+    Ok(())
+}
+
+fn check_telegram_photo_geometry(width: u32, height: u32) -> Result<()> {
+    anyhow::ensure!(
+        u64::from(width) + u64::from(height) <= TELEGRAM_PHOTO_DIMENSION_SUM,
+        "сумма ширины и высоты кадра {width}×{height} превышает 10 000 пикселей"
+    );
+    anyhow::ensure!(
+        width.min(height) > 0
+            && u64::from(width.max(height))
+                <= u64::from(TELEGRAM_PHOTO_MAX_RATIO) * u64::from(width.min(height)),
+        "пропорции кадра {width}×{height} превышают лимит Telegram для фото (20:1)"
+    );
+    Ok(())
+}
+
+fn prepare_telegram_preview(
+    bytes: Vec<u8>,
+    decoded: Option<image::DynamicImage>,
+) -> Result<Vec<u8>> {
+    check_native_cancelled()?;
+    let (width, height) = if let Some(image) = &decoded {
+        (image.width(), image.height())
+    } else {
+        telegram_photo_dimensions(&bytes)?
+    };
+    if check_telegram_photo_size(bytes.len()).is_ok()
+        && check_telegram_photo_geometry(width, height).is_ok()
+        && matches!(
+            image::guess_format(&bytes),
+            Ok(image::ImageFormat::Jpeg | image::ImageFormat::Png)
+        )
+    {
+        return Ok(bytes);
+    }
+
+    let image = match decoded {
+        Some(image) => image,
+        None => decode_bounded_snapshot(&bytes)?,
+    };
+    let image = if width.max(height) > PREVIEW_RESIZE_LIMIT {
+        image.resize(
+            PREVIEW_RESIZE_LIMIT,
+            PREVIEW_RESIZE_LIMIT,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        image
+    };
+    check_native_cancelled()?;
+    let mut image = image.into_rgb8();
+    let (width, height) = image.dimensions();
+    let padded_width = width.max(height.div_ceil(TELEGRAM_PHOTO_MAX_RATIO));
+    let padded_height = height.max(width.div_ceil(TELEGRAM_PHOTO_MAX_RATIO));
+    if (padded_width, padded_height) != (width, height) {
+        let mut padded = image::RgbImage::new(padded_width, padded_height);
+        image::imageops::replace(
+            &mut padded,
+            &image,
+            i64::from((padded_width - width) / 2),
+            i64::from((padded_height - height) / 2),
+        );
+        image = padded;
+    }
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg, 82).encode_image(&image)?;
+    check_native_cancelled()?;
+    check_telegram_photo_size(jpeg.len())?;
+    check_telegram_photo_geometry(image.width(), image.height())?;
+    Ok(jpeg)
+}
+
+pub(crate) async fn capture_clip(camera: &Camera, seconds: u32) -> Result<(TemporaryMedia, u64)> {
     let camera = camera.clone();
     let timeout = Duration::from_secs(seconds as u64 + 45);
 
@@ -441,29 +700,62 @@ pub async fn capture_clip_to_file(
 pub(crate) struct TemporaryMedia(Arc<TemporaryMediaDirectory>);
 
 #[derive(Debug)]
-struct TemporaryMediaDirectory(PathBuf);
+struct TemporaryMediaDirectory {
+    path: PathBuf,
+    #[cfg(unix)]
+    _owner_lock: std::fs::File,
+}
+
+const TEMP_MEDIA_PREFIX: &str = "telegram-ha-media-v2-";
 static TEMP_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
-static LIVE_TEMP_DIRECTORIES: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+
+#[cfg(unix)]
+const TEMP_MEDIA_OWNER: &str = ".owner";
+#[cfg(unix)]
+const TEMP_MEDIA_MARKER: &[u8] = b"telegram-ha-bot temporary media v2\n";
 
 impl TemporaryMedia {
     pub(crate) fn new() -> Result<Self> {
-        let root = std::env::temp_dir().join("telegram-ha-owned-media");
-        std::fs::create_dir_all(&root)?;
+        Self::new_in(&std::env::temp_dir().canonicalize()?)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn from_bytes_for_test(bytes: &[u8]) -> Result<Self> {
+        let owner = Self::new()?;
+        tokio::fs::write(owner.path(), bytes).await?;
+        Ok(owner)
+    }
+
+    fn new_in(root: &Path) -> Result<Self> {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
         for _ in 0..100 {
             let path = root.join(format!(
-                "job-{}-{}-{}",
+                "{}{}-{}-{}",
+                TEMP_MEDIA_PREFIX,
                 std::process::id(),
                 chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default(),
                 TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
             ));
-            match std::fs::create_dir(&path) {
+            match builder.create(&path) {
                 Ok(()) => {
-                    LIVE_TEMP_DIRECTORIES
-                        .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(path.clone());
-                    return Ok(Self(Arc::new(TemporaryMediaDirectory(path))));
+                    #[cfg(unix)]
+                    let owner_lock = match lock_new_media_owner(root, &path) {
+                        Ok(owner_lock) => owner_lock,
+                        Err(error) => {
+                            let _ = std::fs::remove_dir(&path);
+                            return Err(error);
+                        }
+                    };
+                    return Ok(Self(Arc::new(TemporaryMediaDirectory {
+                        path,
+                        #[cfg(unix)]
+                        _owner_lock: owner_lock,
+                    })));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error.into()),
@@ -471,56 +763,169 @@ impl TemporaryMedia {
         }
         Err(anyhow!("Cannot reserve unique media directory"))
     }
+
     pub(crate) fn path(&self) -> PathBuf {
-        self.0 .0.join("video.mp4")
+        self.0.path.join("video.mp4")
     }
 }
 
 impl Drop for TemporaryMediaDirectory {
     fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+        // The owner file remains locked until the directory has been removed.
+        if let Err(error) = std::fs::remove_dir_all(&self.path) {
             if error.kind() != std::io::ErrorKind::NotFound {
                 log::warn!("Temporary media cleanup failed: {}", error);
             }
         }
-        if let Some(live) = LIVE_TEMP_DIRECTORIES.get() {
-            live.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&self.0);
-        }
     }
+}
+
+#[cfg(unix)]
+fn lock_new_media_owner(root: &Path, path: &Path) -> Result<std::fs::File> {
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let mut lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path.join(TEMP_MEDIA_OWNER))?;
+    let owner = lock.metadata()?.uid();
+    let root = std::fs::symlink_metadata(root)?;
+    anyhow::ensure!(
+        root.is_dir() && (root.uid() == 0 || root.uid() == owner),
+        "Temporary media directory must have a trusted owner"
+    );
+    anyhow::ensure!(
+        root.mode() & 0o022 == 0 || root.mode() & 0o1000 != 0,
+        "Shared temporary media directory must have the sticky bit"
+    );
+    let directory = std::fs::symlink_metadata(path)?;
+    anyhow::ensure!(
+        directory.is_dir() && directory.uid() == owner && directory.mode() & 0o077 == 0,
+        "Temporary media job must be private and owned by the service"
+    );
+    // Incomplete initialization never counts as ownership, even after a crash.
+    lock.lock()?;
+    lock.write_all(TEMP_MEDIA_MARKER)?;
+    Ok(lock)
 }
 
 pub(crate) fn cleanup_abandoned_media() {
-    let root = std::env::temp_dir().join("telegram-ha-owned-media");
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten().take(256) {
-        let path = entry.path();
-        let live = LIVE_TEMP_DIRECTORIES.get().is_some_and(|live| {
-            live.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&path)
-        });
-        if live || !entry.file_name().to_string_lossy().starts_with("job-") {
-            continue;
-        }
-        let old = entry
-            .metadata()
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|m| m.elapsed().ok())
-            .is_some_and(|age| age > Duration::from_secs(1800));
-        if old {
-            let _ = std::fs::remove_dir_all(path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        // A newly created directory identifies the effective filesystem owner
+        // independently of the ownership of a pre-existing temporary path.
+        let Ok(current) = TemporaryMedia::new() else {
+            return;
+        };
+        let Ok(metadata) = std::fs::symlink_metadata(&current.0.path) else {
+            return;
+        };
+        if let Some(root) = current.0.path.parent() {
+            cleanup_abandoned_media_in(root, metadata.uid(), Duration::from_secs(1800));
         }
     }
 }
 
-pub async fn compress_clip_for_telegram(
-    input_path: PathBuf,
-    input_owner: Option<TemporaryMedia>,
+#[cfg(unix)]
+fn cleanup_abandoned_media_in(root: &Path, owner: u32, minimum_age: Duration) {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(TEMP_MEDIA_PREFIX)
+        })
+        .take(256)
+    {
+        let path = entry.path();
+        let Ok(directory) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let old = directory
+            .modified()
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= minimum_age);
+        if directory.is_dir() && directory.uid() == owner && directory.mode() & 0o077 == 0 && old {
+            remove_abandoned_media(&path, &directory, owner);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn remove_abandoned_media(path: &Path, directory: &std::fs::Metadata, owner: u32) {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+
+    let marker_path = path.join(TEMP_MEDIA_OWNER);
+    let Ok(marker) = std::fs::symlink_metadata(&marker_path) else {
+        return;
+    };
+    if !marker.is_file()
+        || marker.uid() != owner
+        || marker.mode() & 0o077 != 0
+        || marker.nlink() != 1
+        || marker.len() != TEMP_MEDIA_MARKER.len() as u64
+    {
+        return;
+    }
+    let Ok(mut lock) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&marker_path)
+    else {
+        return;
+    };
+    if lock.try_lock().is_err() {
+        return;
+    }
+    let mut contents = [0; TEMP_MEDIA_MARKER.len()];
+    let same_file = |expected: &std::fs::Metadata, actual: &std::fs::Metadata| {
+        expected.dev() == actual.dev() && expected.ino() == actual.ino()
+    };
+    if lock
+        .metadata()
+        .is_ok_and(|actual| same_file(&marker, &actual))
+        && lock.read_exact(&mut contents).is_ok()
+        && contents == TEMP_MEDIA_MARKER
+        && std::fs::symlink_metadata(&marker_path).is_ok_and(|actual| same_file(&marker, &actual))
+        && std::fs::symlink_metadata(path).is_ok_and(|actual| same_file(directory, &actual))
+    {
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum VideoSource {
+    Temporary(TemporaryMedia),
+    Archive {
+        path: PathBuf,
+        _lease: super::camera_recording::ArchiveReadLease,
+    },
+}
+
+impl VideoSource {
+    pub(crate) fn path(&self) -> PathBuf {
+        match self {
+            Self::Temporary(owner) => owner.path(),
+            Self::Archive { path, .. } => path.clone(),
+        }
+    }
+}
+
+pub(crate) async fn compress_clip_for_telegram(
+    source: VideoSource,
     owner: TemporaryMedia,
     max_bytes: u64,
 ) -> Result<()> {
@@ -528,9 +933,8 @@ pub async fn compress_clip_for_telegram(
         CameraJobPool::LocalMedia,
         Duration::from_secs(180),
         move || {
-            // Keep both temporary input and output alive after async cancellation.
-            let _input_owner = input_owner;
-            compress_clip_blocking(&input_path, &owner.path(), max_bytes)
+            // The input lease and output owner survive cancellation of the caller.
+            compress_clip_blocking(&source.path(), &owner.path(), max_bytes)
         },
     )
     .await
@@ -540,8 +944,18 @@ pub(crate) async fn extract_owned_video_preview(owner: TemporaryMedia) -> Result
     run_isolated_job(
         CameraJobPool::LocalMedia,
         Duration::from_secs(30),
-        move || extract_video_preview_blocking(&owner.path()),
+        move || prepare_telegram_preview(extract_video_preview_blocking(&owner.path())?, None),
     )
+    .await
+}
+
+pub(super) async fn extract_background_preview(
+    owner: TemporaryMedia,
+    deadline: Instant,
+) -> Result<Vec<u8>> {
+    run_local_media_job_until(deadline, move || {
+        prepare_telegram_preview(extract_video_preview_blocking(&owner.path())?, None)
+    })
     .await
 }
 
@@ -549,7 +963,7 @@ pub async fn extract_video_preview(input_path: PathBuf) -> Result<Vec<u8>> {
     run_isolated_job(
         CameraJobPool::LocalMedia,
         Duration::from_secs(30),
-        move || extract_video_preview_blocking(&input_path),
+        move || prepare_telegram_preview(extract_video_preview_blocking(&input_path)?, None),
     )
     .await
 }
@@ -583,7 +997,41 @@ pub(crate) async fn run_local_media_job<T: Send + 'static>(
     run_isolated_job(CameraJobPool::LocalMedia, Duration::from_secs(180), job).await
 }
 
+pub(super) async fn run_local_media_job_until<T: Send + 'static>(
+    deadline: Instant,
+    job: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    run_isolated_job_with_deadline(
+        CameraJobPool::LocalMedia,
+        Duration::from_secs(180),
+        Some(deadline),
+        job,
+    )
+    .await
+}
+
+fn bounded_wait(deadline: Option<Instant>, limit: Duration) -> Result<Duration> {
+    let remaining = deadline
+        .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or(limit);
+    anyhow::ensure!(!remaining.is_zero(), "Истекло время обновления кадра.");
+    Ok(remaining.min(limit))
+}
+
 async fn run_isolated_job<T, F>(pool: CameraJobPool, timeout: Duration, job: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    run_isolated_job_with_deadline(pool, timeout, None, job).await
+}
+
+async fn run_isolated_job_with_deadline<T, F>(
+    pool: CameraJobPool,
+    timeout: Duration,
+    deadline: Option<Instant>,
+    job: F,
+) -> Result<T>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T> + Send + 'static,
@@ -603,9 +1051,12 @@ where
         )
         .await?
     } else {
-        tokio::time::timeout(Duration::from_secs(2), semaphore.acquire_owned())
-            .await
-            .map_err(|_| anyhow!(CameraCapacityBusy))??
+        tokio::time::timeout(
+            bounded_wait(deadline, Duration::from_secs(2))?,
+            semaphore.acquire_owned(),
+        )
+        .await
+        .map_err(|_| anyhow!(CameraCapacityBusy))??
     };
     anyhow::ensure!(
         !NATIVE_STOPPING.load(Ordering::Acquire),
@@ -621,7 +1072,8 @@ where
             // The real native job owns capacity until all I/O and file handles finish.
             let _permit = permit;
             let _file_owner = file_owner;
-            let deadline = Instant::now() + timeout;
+            let job_deadline = Instant::now() + timeout;
+            let deadline = deadline.map_or(job_deadline, |deadline| deadline.min(job_deadline));
             let result = with_native_control(thread_cancel, Some(deadline), || {
                 check_native_cancelled()?;
                 let value = job()?;
@@ -667,9 +1119,49 @@ where
 
 pub(crate) fn init_ffmpeg() {
     FFMPEG_INIT.call_once(|| {
+        unsafe { ffmpeg::ffi::av_log_set_callback(Some(log_ffmpeg_diagnostic)) };
+        ffmpeg::log::set_level(ffmpeg::log::Level::Warning);
         ffmpeg::init().expect("ffmpeg init failed");
         format::network::init();
-        ffmpeg::log::set_level(ffmpeg::log::Level::Warning);
+    });
+}
+
+// Let the generated binding choose the target's C va_list representation.
+// Native diagnostics can contain whole URLs or fragments of them. Only retain
+// LibAV metadata here; the Rust call sites report the typed operation error.
+unsafe extern "C" fn log_ffmpeg_diagnostic<Args>(
+    context: *mut std::ffi::c_void,
+    level: std::ffi::c_int,
+    _format: *const std::ffi::c_char,
+    _args: Args,
+) {
+    use ffmpeg::ffi;
+
+    // LibAV may include terminal-color bits in non-negative levels.
+    let level = if level >= 0 { level & 0xff } else { level };
+    if level <= ffi::AV_LOG_QUIET || level > unsafe { ffi::av_log_get_level() } {
+        return;
+    }
+    let severity = if level <= ffi::AV_LOG_ERROR {
+        log::Level::Error
+    } else {
+        log::Level::Warn
+    };
+    if !log::log_enabled!(target: "telegram_ha_bot::ffmpeg", severity) {
+        return;
+    }
+    // av_log documents a nullable pointer to an object whose first member is
+    // its AVClass pointer. Avoid reading names, which can include user data.
+    let category = unsafe {
+        context
+            .cast::<*const ffi::AVClass>()
+            .as_ref()
+            .and_then(|class| class.as_ref())
+            .map(|class| class.category)
+    };
+    let _ = std::panic::catch_unwind(|| {
+        log::log!(target: "telegram_ha_bot::ffmpeg", severity,
+            "operation=ffmpeg level={level} category={category:?}");
     });
 }
 
@@ -824,11 +1316,10 @@ fn encode_rgb_frame_as_jpeg(frame: &util::frame::video::Video) -> Result<Vec<u8>
     Ok(bytes)
 }
 
-fn capture_clip_blocking(camera: &Camera, seconds: u32) -> Result<Vec<u8>> {
+fn capture_clip_blocking(camera: &Camera, seconds: u32) -> Result<(TemporaryMedia, u64)> {
     let owner = TemporaryMedia::new()?;
-    let output_path = owner.path();
-    let result = write_clip_file_blocking(camera, seconds, &output_path).map(|_| ());
-    read_temp_file(output_path, result)
+    let size = write_clip_file_blocking(camera, seconds, &owner.path())?;
+    Ok((owner, size))
 }
 
 fn write_clip_file_blocking(camera: &Camera, seconds: u32, output_path: &Path) -> Result<u64> {
@@ -1578,7 +2069,7 @@ fn media_url_len(text: &str) -> usize {
     text.len()
 }
 
-fn normalize_packet_timestamps(
+pub(super) fn normalize_packet_timestamps(
     packet: &mut ffmpeg::Packet,
     next_synthetic_pts: &mut i64,
     fallback_duration: i64,
@@ -1614,7 +2105,7 @@ fn normalize_packet_timestamps(
     }
 }
 
-fn frame_duration_ticks(frame_rate: Rational, time_base: Rational) -> Option<i64> {
+pub(super) fn frame_duration_ticks(frame_rate: Rational, time_base: Rational) -> Option<i64> {
     if frame_rate.numerator() <= 0
         || frame_rate.denominator() <= 0
         || time_base.numerator() <= 0
@@ -1630,17 +2121,106 @@ fn frame_duration_ticks(frame_rate: Rational, time_base: Rational) -> Option<i64
 }
 
 pub(crate) fn open_camera_input(stream_url: &str) -> Result<format::context::Input> {
-    let _io_deadline = IoDeadline::new();
     let mut options = Dictionary::new();
-
     if stream_url.starts_with("rtsp://") || stream_url.starts_with("rtsps://") {
         options.set("rtsp_transport", "tcp");
     }
-
     options.set("timeout", "5000000");
     options.set("stimeout", "5000000");
     options.set("rw_timeout", "5000000");
+    open_media_input(stream_url, options)
+}
 
+pub(crate) async fn inspect_archived_mp4(path: PathBuf, check_box_sizes: bool) -> Result<bool> {
+    run_local_media_job_until(Instant::now() + Duration::from_secs(8), move || {
+        if check_box_sizes && !archived_mp4_boxes_fit(&path)? {
+            return Ok(false);
+        }
+        init_ffmpeg();
+        let path = path.to_str().context("Recording path is not UTF-8")?;
+        let mut options = Dictionary::new();
+        options.set("protocol_whitelist", "file");
+        options.set("format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2");
+        let mut input = match open_media_input(path, options) {
+            Ok(input) => input,
+            Err(error) if invalid_archived_mp4(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let Some(stream) = input.streams().best(media::Type::Video) else {
+            return Ok(false);
+        };
+        let stream_index = stream.index();
+        loop {
+            match read_packet(&mut input) {
+                Ok(Some(packet)) if packet.stream() == stream_index => {
+                    return Ok(packet.size() > 0 && !packet.is_corrupt());
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => return Ok(false),
+                Err(error) if invalid_archived_mp4(&error) => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        }
+    })
+    .await
+}
+
+// Legacy manual imports did not save their expected size. Faststart places
+// moov before the video data, so probing the first packet alone misses tails
+// truncated inside mdat. Inspect top-level box lengths using only seeks.
+fn archived_mp4_boxes_fit(path: &Path) -> Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    let mut offset = 0;
+    let mut has_movie = false;
+    let mut has_data = false;
+    while offset < size {
+        check_native_cancelled()?;
+        if size - offset < 8 {
+            return Ok(false);
+        }
+        file.seek(SeekFrom::Start(offset))?;
+        let mut header = [0; 8];
+        file.read_exact(&mut header)?;
+        let size32 = u32::from_be_bytes(header[..4].try_into().unwrap());
+        let (box_size, header_size) = if size32 == 1 {
+            if size - offset < 16 {
+                return Ok(false);
+            }
+            let mut size64 = [0; 8];
+            file.read_exact(&mut size64)?;
+            (u64::from_be_bytes(size64), 16)
+        } else {
+            (u64::from(size32), 8)
+        };
+        if box_size < header_size || box_size > size - offset {
+            return Ok(false);
+        }
+        if box_size > header_size {
+            has_movie |= &header[4..] == b"moov";
+            has_data |= &header[4..] == b"mdat";
+        }
+        offset += box_size;
+    }
+    Ok(has_movie && has_data)
+}
+
+fn invalid_archived_mp4(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<ffmpeg::Error>(),
+        Some(
+            ffmpeg::Error::InvalidData
+                | ffmpeg::Error::DemuxerNotFound
+                | ffmpeg::Error::Eof
+                | ffmpeg::Error::Other {
+                    errno: ffmpeg::error::EINVAL | ffmpeg::error::ENOENT
+                }
+        )
+    )
+}
+
+fn open_media_input(stream_url: &str, options: Dictionary<'_>) -> Result<format::context::Input> {
+    let _io_deadline = IoDeadline::new();
     check_native_cancelled()?;
     let path = std::ffi::CString::new(stream_url).context("Invalid media path")?;
     // ffmpeg-next 8.1 PacketIter retries every error, and input_with_interrupt
@@ -1664,20 +2244,14 @@ pub(crate) fn open_camera_input(stream_url: &str) -> Result<format::context::Inp
             if !context.is_null() {
                 ffmpeg::ffi::avformat_close_input(&mut context);
             }
-            return Err(anyhow!(
-                "Cannot open {}: {}",
-                safe_stream_label(stream_url),
-                ffmpeg::Error::from(opened)
-            ));
+            return Err(ffmpeg::Error::from(opened))
+                .with_context(|| format!("Cannot open {}", safe_stream_label(stream_url)));
         }
         let found = ffmpeg::ffi::avformat_find_stream_info(context, std::ptr::null_mut());
         if found < 0 {
             ffmpeg::ffi::avformat_close_input(&mut context);
-            return Err(anyhow!(
-                "Cannot inspect {}: {}",
-                safe_stream_label(stream_url),
-                ffmpeg::Error::from(found)
-            ));
+            return Err(ffmpeg::Error::from(found))
+                .with_context(|| format!("Cannot inspect {}", safe_stream_label(stream_url)));
         }
         Ok(format::context::Input::wrap(context))
     }
@@ -1707,26 +2281,9 @@ fn read_with_retry<T>(
                 retries += 1;
                 thread::sleep(Duration::from_millis(10));
             }
-            Err(error) => return Err(anyhow!("Media read failed: {}", error)),
+            Err(error) => return Err(error).context("Media read failed"),
         }
     }
-}
-
-fn read_temp_file(path: PathBuf, command_result: Result<()>) -> Result<Vec<u8>> {
-    if let Err(error) = command_result {
-        let _ = std::fs::remove_file(&path);
-        return Err(error);
-    }
-
-    let bytes =
-        std::fs::read(&path).with_context(|| format!("Не удалось прочитать файл {:?}", path))?;
-    let _ = std::fs::remove_file(&path);
-
-    if bytes.is_empty() {
-        return Err(anyhow!("LibAV создал пустой файл"));
-    }
-
-    Ok(bytes)
 }
 
 pub(crate) fn tmp_output_path(output_path: &Path) -> PathBuf {
@@ -1749,6 +2306,241 @@ pub(crate) fn tmp_output_path(output_path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_ffmpeg_diagnostics_keep_metadata_without_credentials() -> Result<()> {
+        const CHILD: &str = "TELEGRAM_HA_FFMPEG_LOG_TEST_CHILD";
+        const SECRET: &str = "native-fixture-secret";
+        if std::env::var_os(CHILD).is_some() {
+            pretty_env_logger::try_init()?;
+            init_ffmpeg();
+            let fixture = c"https://user:native-fixture-secret@example.invalid/segment";
+            unsafe {
+                use ffmpeg::ffi;
+                ffi::av_log(
+                    std::ptr::null_mut(),
+                    ffi::AV_LOG_WARNING,
+                    c"Synthetic input could not be opened: %s\n".as_ptr(),
+                    fixture.as_ptr(),
+                );
+                let mut codec = ffi::avcodec_alloc_context3(std::ptr::null());
+                anyhow::ensure!(!codec.is_null(), "Could not allocate test codec context");
+                ffi::av_log(
+                    codec.cast(),
+                    ffi::AV_LOG_ERROR,
+                    c"Synthetic decoder error for %s\n".as_ptr(),
+                    fixture.as_ptr(),
+                );
+                ffi::avcodec_free_context(&mut codec);
+            }
+            return Ok(());
+        }
+
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "core::cameras::tests::native_ffmpeg_diagnostics_keep_metadata_without_credentials",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("RUST_LOG", "warn")
+            .output()?;
+        assert!(output.status.success());
+        let stderr = std::str::from_utf8(&output.stderr)?;
+        assert!(!stderr.contains(SECRET));
+        assert!(stderr.contains("operation=ffmpeg level=24 category=None"));
+        assert!(stderr.contains("operation=ffmpeg level=16 category=Some("));
+        Ok(())
+    }
+    use image::ImageEncoder;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    async fn snapshot_response(response: &'static [u8]) -> Result<reqwest::Response> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/snapshot", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await?;
+            let mut socket = BufReader::new(socket);
+            let mut header = String::new();
+            loop {
+                if socket.read_line(&mut header).await? == 0 || header == "\r\n" {
+                    break;
+                }
+                header.clear();
+            }
+            socket.get_mut().write_all(response).await
+        });
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()?
+            .get(url)
+            .send()
+            .await?;
+        server.await??;
+        Ok(response)
+    }
+
+    #[tokio::test]
+    async fn snapshot_body_rejects_oversize_content_length_without_reading_body() -> Result<()> {
+        let response = snapshot_response(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n").await?;
+        let error = read_snapshot_body(response, "local", 8).await.unwrap_err();
+        assert!(is_snapshot_source_error(&error));
+        assert!(error.to_string().contains("exceeded 8 bytes"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn snapshot_body_caps_chunked_responses_at_exact_byte_limit() -> Result<()> {
+        let response = snapshot_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n12345\r\n3\r\n678\r\n0\r\n\r\n",
+        )
+        .await?;
+        assert_eq!(response.content_length(), None);
+        assert_eq!(read_snapshot_body(response, "local", 8).await?, b"12345678");
+
+        let response = snapshot_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n12345\r\n4\r\n6789\r\n0\r\n\r\n",
+        )
+        .await?;
+        let error = read_snapshot_body(response, "local", 8).await.unwrap_err();
+        assert!(is_snapshot_source_error(&error));
+        assert!(error.to_string().contains("exceeded 8 bytes"));
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_decode_checks_dimensions_before_decoding() -> Result<()> {
+        fn png(width: u32) -> Result<Vec<u8>> {
+            let mut output = Vec::new();
+            image::codecs::png::PngEncoder::new(&mut output).write_image(
+                &vec![0; width as usize],
+                width,
+                1,
+                image::ExtendedColorType::L8,
+            )?;
+            Ok(output)
+        }
+
+        assert!(process_http_snapshot(png(MAX_SNAPSHOT_DIMENSION)?, false).is_ok());
+        let large = png(MAX_SNAPSHOT_DIMENSION + 1)?;
+        assert!(image::load_from_memory(&large).is_ok());
+        assert!(is_snapshot_source_error(
+            &process_http_snapshot(large, false).unwrap_err()
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn telegram_preview_reencodes_an_over_limit_png() -> Result<()> {
+        use image::{codecs::png, ImageEncoder};
+
+        let (width, height) = (2048, 2048);
+        let mut pixels = vec![0; width * height * 3];
+        let mut random = 0xc98e_4ca7_u32;
+        for sample in &mut pixels {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            *sample = random as u8;
+        }
+        let mut png = Vec::new();
+        png::PngEncoder::new_with_quality(
+            &mut png,
+            png::CompressionType::Fast,
+            png::FilterType::NoFilter,
+        )
+        .write_image(
+            &pixels,
+            width as u32,
+            height as u32,
+            image::ExtendedColorType::Rgb8,
+        )?;
+        assert!(
+            png.len() > TELEGRAM_PHOTO_UPLOAD_LIMIT_BYTES && png.len() <= MAX_SNAPSHOT_BODY_BYTES
+        );
+        let jpeg = process_http_snapshot(png, true)?;
+        assert_eq!(image::guess_format(&jpeg)?, image::ImageFormat::Jpeg);
+        assert!(jpeg.len() <= TELEGRAM_PHOTO_UPLOAD_LIMIT_BYTES);
+        assert_eq!(
+            telegram_photo_dimensions(&jpeg)?,
+            (width as u32, height as u32)
+        );
+        assert!(check_telegram_photo_geometry(6_001, 4_000).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temporary_media_sweep_requires_unlocked_owned_directory() -> Result<()> {
+        use std::io::Read;
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        use std::process::{Command, Stdio};
+
+        const TEST_ROOT: &str = "TELEGRAM_HA_TEST_TEMP_MEDIA_ROOT";
+        if let Some(root) = std::env::var_os(TEST_ROOT) {
+            let root = PathBuf::from(root);
+            let owner = TemporaryMedia::new_in(&root)?;
+            std::fs::write(owner.path(), b"video")?;
+            std::fs::write(
+                root.join("child-ready-started"),
+                owner.0.path.file_name().unwrap().as_encoded_bytes(),
+            )?;
+            std::fs::rename(root.join("child-ready-started"), root.join("child-ready"))?;
+            // Exiting the subprocess without dropping the owner simulates a
+            // crash. The OS releases the file lock while the job remains.
+            let _ = std::io::stdin().read(&mut [0]);
+            std::process::exit(0);
+        }
+
+        let test_root = TemporaryMedia::new()?;
+        let root = &test_root.0.path;
+        let uid = std::fs::symlink_metadata(root)?.uid();
+        let unmarked = root.join(format!("{}unmarked", TEMP_MEDIA_PREFIX));
+        std::fs::DirBuilder::new().mode(0o700).create(&unmarked)?;
+        std::fs::write(unmarked.join(TEMP_MEDIA_OWNER), b"")?;
+        let symlink = root.join(format!("{}symlink", TEMP_MEDIA_PREFIX));
+        std::os::unix::fs::symlink(&unmarked, &symlink)?;
+
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "umask 022; exec \"$@\"", "temporary media test"])
+            .arg(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "core::cameras::tests::temporary_media_sweep_requires_unlocked_owned_directory",
+            ])
+            .env(TEST_ROOT, root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let ready = root.join("child-ready");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let job = root.join(std::fs::read_to_string(&ready)?);
+        assert_eq!(std::fs::metadata(&job)?.permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            std::fs::metadata(job.join(TEMP_MEDIA_OWNER))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        cleanup_abandoned_media_in(root, uid, Duration::ZERO);
+        assert!(job.join("video.mp4").exists());
+        drop(child.stdin.take());
+        assert!(child.wait()?.success());
+
+        cleanup_abandoned_media_in(root, uid, Duration::from_secs(1800));
+        assert!(job.exists());
+        cleanup_abandoned_media_in(root, uid, Duration::ZERO);
+        assert!(!job.exists());
+        assert!(unmarked.is_dir());
+        assert!(std::fs::symlink_metadata(&symlink)?.is_symlink());
+        Ok(())
+    }
 
     #[test]
     fn frame_duration_uses_stream_time_base() {

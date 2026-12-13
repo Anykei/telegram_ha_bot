@@ -95,11 +95,7 @@ async fn live_readonly_html_screens() -> Result<()> {
         .execute(&mut source)
         .await?;
     source.close().await?;
-    let pool = db::init(
-        &format!("sqlite://{}", copy.display()),
-        paths.migrations.to_str().context("Migration path")?,
-    )
-    .await?;
+    let pool = db::init(&copy, &paths.migrations).await?;
     let ha = Arc::new(ReadOnlyHa {
         inner: crate::ha::init(paths.ha_url, paths.ha_token.clone()),
         reads: AtomicUsize::new(0),

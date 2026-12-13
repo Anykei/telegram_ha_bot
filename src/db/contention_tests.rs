@@ -3,6 +3,70 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use std::time::Duration;
 
 #[tokio::test]
+async fn schedule_planner_skips_reserved_minutes_while_another_writer_is_active() -> Result<()> {
+    use super::action_groups::{self, runs, ActionScheduleCommand, ActionTargetRef, ALL_DAYS_MASK};
+    use crate::core::action_schedules::plan_at;
+    use chrono::{TimeZone, Utc};
+
+    let path = std::env::temp_dir().join(format!(
+        "ha-scheduled-minute-{}-{}.db",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    let pool = super::init(&path, std::path::Path::new("migrations")).await?;
+    let mut config = crate::test_support::config().await;
+    std::sync::Arc::get_mut(&mut config).unwrap().db = pool.clone();
+    let full = action_groups::create_action_group("Lights", &pool).await?;
+    let empty = action_groups::create_action_group("Empty", &pool).await?;
+    super::rooms::sync_rooms_from_ha("kitchen", "Kitchen", &pool).await?;
+    super::devices::sync_device("light.test", "kitchen", "Light", "light", &pool).await?;
+    let device_id = sqlx::query_scalar("SELECT id FROM devices WHERE entity_id = 'light.test'")
+        .fetch_one(&pool)
+        .await?;
+    assert!(action_groups::toggle_action_group_item(full, device_id, &pool).await?);
+    let now = Utc.with_ymd_and_hms(2026, 9, 30, 12, 0, 1).unwrap();
+    let run_key = "2026-09-30 12:00";
+    let mut schedules = Vec::new();
+    for group in [full, empty, full] {
+        schedules.push(
+            action_groups::create_action_schedule(
+                ActionTargetRef::BotGroup(group),
+                ActionScheduleCommand::TurnOn,
+                720,
+                ALL_DAYS_MASK,
+                &pool,
+            )
+            .await?,
+        );
+    }
+    action_groups::mark_action_schedule_run(schedules[2], run_key, &pool).await?;
+    plan_at(&config, now).await?;
+    let writer = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let tick = tokio::time::timeout(
+        Duration::from_secs(2),
+        plan_at(&config, now + chrono::Duration::seconds(1)),
+    )
+    .await;
+    writer.rollback().await?;
+
+    let statuses: Vec<String> =
+        sqlx::query_scalar("SELECT status FROM action_schedule_runs ORDER BY schedule_id")
+            .fetch_all(&pool)
+            .await?;
+    let next_day = action_groups::list_due_action_schedules(720, 1, "2026-10-01 12:00", &pool)
+        .await?
+        .len();
+    assert_eq!(runs::pending(&pool).await?.len(), 1);
+    pool.close().await;
+    std::fs::remove_file(path)?;
+
+    tick??;
+    assert_eq!(statuses, ["pending", "skipped"]);
+    assert_eq!(next_day, schedules.len());
+    Ok(())
+}
+
+#[tokio::test]
 async fn unchanged_sync_and_idle_expiry_do_not_wait_for_sqlite_writer() -> Result<()> {
     let path = std::env::temp_dir().join(format!(
         "ha-idle-writes-{}-{}.db",

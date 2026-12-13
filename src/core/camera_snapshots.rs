@@ -1,8 +1,9 @@
 use crate::db;
 use crate::models::{AppConfig, CameraSnapshotCache};
+use anyhow::Context;
 use chrono::{DateTime, Duration, Utc};
 use std::sync::Arc;
-use std::time::Duration as StdDuration;
+use std::time::{Duration as StdDuration, Instant};
 
 const CAMERA_SNAPSHOT_REFRESH_S: i64 = 15;
 const CAMERA_SNAPSHOT_FAILURE_BACKOFF_S: i64 = 30;
@@ -154,67 +155,73 @@ fn spawn_refresh(config: Arc<AppConfig>, camera: db::cameras::Camera) {
     });
 }
 
-pub(super) async fn capture_preview(
+async fn capture_preview(
     config: Arc<AppConfig>,
     camera: &db::cameras::Camera,
 ) -> anyhow::Result<Vec<u8>> {
-    match pre_roll_snapshot(config, camera.id).await {
-        Some(bytes) => Ok(bytes),
-        None => crate::core::cameras::capture_snapshot(camera).await,
-    }
-}
-
-async fn pre_roll_snapshot(config: Arc<AppConfig>, camera_id: i64) -> Option<Vec<u8>> {
-    if !config.camera_pre_roll_registry.has_ready_buffer(camera_id) {
-        return None;
-    }
-
-    let now = Utc::now();
-    let owner = match crate::core::cameras::TemporaryMedia::new() {
-        Ok(owner) => owner,
-        Err(error) => {
-            log::debug!("Cannot reserve pre-roll snapshot: {}", error);
-            return None;
-        }
-    };
-    let tmp_path = owner.path();
-    let write_result = config
-        .camera_pre_roll_registry
-        .write_to_file(
-            camera_id,
-            3,
-            now,
-            now,
-            tmp_path.clone(),
-            Some(owner.clone()),
-        )
-        .await;
-
-    let bytes = match write_result {
-        Ok(_) => match crate::core::cameras::extract_owned_video_preview(owner.clone()).await {
-            Ok(bytes) if !bytes.is_empty() => Some(bytes),
-            Ok(_) => None,
-            Err(error) => {
-                log::debug!(
-                    "Camera pre-roll snapshot preview failed: camera={}, error={:#}",
-                    camera_id,
-                    error
-                );
-                None
-            }
-        },
+    match pre_roll_snapshot(&config, camera.id, None).await {
+        Ok(Some(preview)) => return Ok(preview.bytes),
+        Ok(None) => {}
         Err(error) => {
             log::debug!(
                 "Camera pre-roll snapshot unavailable: camera={}, error={:#}",
-                camera_id,
+                camera.id,
                 error
             );
-            None
         }
-    };
+    }
+    crate::core::cameras::capture_snapshot_preview(camera).await
+}
 
-    drop(owner);
-    bytes
+pub(super) struct BufferedPreview {
+    pub bytes: Vec<u8>,
+    pub captured_at: DateTime<Utc>,
+}
+
+pub(super) async fn pre_roll_snapshot(
+    config: &AppConfig,
+    camera_id: i64,
+    background_budget: Option<(Instant, Duration)>,
+) -> anyhow::Result<Option<BufferedPreview>> {
+    if !config.camera_pre_roll_registry.has_ready_buffer(camera_id) {
+        return Ok(None);
+    }
+
+    let now = Utc::now();
+    let owner =
+        crate::core::cameras::TemporaryMedia::new().context("Cannot reserve pre-roll snapshot")?;
+    let registry = &config.camera_pre_roll_registry;
+    let written = if let Some((deadline, _)) = background_budget {
+        registry
+            .write_background_preview(camera_id, now, owner.clone(), deadline)
+            .await
+    } else {
+        registry
+            .write_to_file(camera_id, 3, now, now, owner.path(), Some(owner.clone()))
+            .await
+    }
+    .context("Cannot prepare pre-roll snapshot")?;
+    // The preview decoder returns the first decodable frame of the clip.
+    // Its first packet gives a conservative wall-clock age for that frame.
+    let too_old =
+        || background_budget.is_some_and(|(_, max_age)| Utc::now() - written.from >= max_age);
+    if too_old() {
+        return Ok(None);
+    }
+
+    let bytes = if let Some((deadline, _)) = background_budget {
+        crate::core::cameras::extract_background_preview(owner, deadline).await
+    } else {
+        crate::core::cameras::extract_owned_video_preview(owner).await
+    }
+    .context("Cannot decode pre-roll snapshot")?;
+    if bytes.is_empty() || too_old() {
+        return Ok(None);
+    }
+    Ok(Some(BufferedPreview {
+        bytes,
+        captured_at: written.from,
+    }))
 }
 
 fn mark_refresh_failed(

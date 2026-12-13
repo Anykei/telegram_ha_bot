@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use anyhow::Context;
 use chrono::{Duration as ChronoDuration, Utc};
 use log::{debug, error, info};
 use teloxide::Bot;
@@ -34,8 +35,6 @@ pub async fn start_background_maintenance(
     ));
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    info!("⚙️ Core: Worker Heartbeat View and Clear alerts started");
-
     loop {
         tokio::select! {
             _ = interval.tick() => {
@@ -54,7 +53,6 @@ pub async fn start_background_maintenance(
                     error!("UI draft cleanup error: {}", error);
                 }
                 cleanup_camera_recordings(&config).await;
-                refresh_all_active_sessions(&config).await;
                 refresh_system_data(&config).await;
             }
             _ = cancel_token.cancelled() => {
@@ -68,6 +66,12 @@ pub async fn start_background_maintenance(
 async fn cleanup_pending_commands(config: &Arc<AppConfig>) {
     if let Err(error) = db::ui_confirmations::purge_expired(&config.db).await {
         error!("UI confirmation cleanup error: {}", error);
+    }
+    if let Err(error) = db::ui_confirmations::purge_old_telegram_callbacks(&config.db).await {
+        error!("Telegram callback claim cleanup error: {}", error);
+    }
+    if let Err(error) = db::telegram_message_claims::purge_old(&config.db).await {
+        error!("Telegram message claim cleanup error: {}", error);
     }
     match db::pending_commands::expire_old(&config.db).await {
         Ok(count) if count > 0 => debug!("Maintenance: expired {} pending commands", count),
@@ -101,7 +105,7 @@ async fn refresh_system_data(config: &Arc<AppConfig>) {
         Ok(rooms) => match refresh_room(&rooms, config).await {
             Ok(()) => record_ha_sync_success(config).await,
             Err(e) => {
-                let message = e.to_string();
+                let message = format!("{e:#}");
                 error!("Background sync error: {}", message);
                 record_ha_sync_error(config, message).await;
             }
@@ -162,10 +166,11 @@ async fn refresh_room(rooms: &Vec<Room>, config: &Arc<AppConfig>) -> anyhow::Res
     }
 
     // После синхронизации всех устройств архивируем те, которых больше нет
-    match db::devices::archive_missing_devices(&all_synced_entity_ids, &config.db).await {
-        Ok(count) if count > 0 => info!("Архивировано {} устройств", count),
-        Err(e) => error!("Failed to archive missing devices: {}", e),
-        _ => {}
+    let archived = db::devices::archive_missing_devices(&all_synced_entity_ids, &config.db)
+        .await
+        .context("Failed to archive missing devices")?;
+    if archived > 0 {
+        info!("Архивировано {} устройств", archived);
     }
 
     Ok(())
@@ -198,8 +203,15 @@ async fn refresh_entities(
 }
 
 pub(crate) async fn cleanup_expired_sessions(config: &Arc<AppConfig>) {
-    let ttl_hours = i64::try_from(config.session_ttl_hours).unwrap_or(i64::MAX);
-    let cutoff = Utc::now() - ChronoDuration::hours(ttl_hours);
+    let Some(cutoff) =
+        crate::options::session_expiration_cutoff(Utc::now(), config.session_ttl_hours)
+    else {
+        error!(
+            "Cannot calculate session expiration cutoff for TTL {}h",
+            config.session_ttl_hours
+        );
+        return;
+    };
 
     let expired_user_ids: Vec<u64> = config
         .sessions
@@ -229,6 +241,7 @@ pub(crate) async fn cleanup_expired_sessions(config: &Arc<AppConfig>) {
             continue;
         }
         config.cancel_view_update(user_id);
+        config.clear_form_binding(user_id);
         config.sessions.remove(&user_id);
         config.html_ui.clear(user_id);
         config.html_ui.retry_delivery(user_id);
@@ -242,6 +255,15 @@ pub(crate) async fn cleanup_expired_sessions(config: &Arc<AppConfig>) {
 }
 
 pub(crate) async fn cleanup_camera_recordings(config: &Arc<AppConfig>) {
+    config.camera_recording_recovery.retry_pending(config).await;
+    if let Err(error) = config
+        .camera_recording_recovery
+        .retry_startup_recovery(config)
+        .await
+    {
+        error!("Maintenance: interrupted recording recovery unavailable: {error:#}");
+        return;
+    }
     // Retry existing deletions first. Storage errors never hide additional archives.
     match crate::core::camera_recording::retry_pending_recording_deletes(config).await {
         Ok(true) => {}
@@ -253,11 +275,11 @@ pub(crate) async fn cleanup_camera_recordings(config: &Arc<AppConfig>) {
     }
     crate::core::camera_recording::cleanup_recording_tmp_files(config).await;
 
-    match db::camera_recording_sessions::find_expired_sessions(&config.db).await {
-        Ok(sessions) => {
-            for session in sessions.into_iter().take(128) {
+    match db::camera_recording_sessions::expired_session_ids(&config.db).await {
+        Ok(session_ids) => {
+            for session_id in session_ids {
                 match crate::core::camera_recording::delete_recording_session_files_if_unpinned(
-                    config, session.id,
+                    config, session_id,
                 )
                 .await
                 {
@@ -266,7 +288,7 @@ pub(crate) async fn cleanup_camera_recordings(config: &Arc<AppConfig>) {
                     Err(error) => {
                         error!(
                             "Maintenance: failed to delete expired recording session {}: {}",
-                            session.id, error
+                            session_id, error
                         );
                         return;
                     }
@@ -302,24 +324,18 @@ pub(crate) async fn cleanup_camera_recordings(config: &Arc<AppConfig>) {
             break;
         }
 
-        let sessions = match db::camera_recording_segments::list_deletable_sessions_for_quota(
-            &config.db,
-        )
-        .await
-        {
-            Ok(sessions) => sessions,
-            Err(error) => {
-                error!("Maintenance: failed to list quota recordings: {}", error);
-                return;
-            }
-        };
-
-        let Some(session) = sessions.first() else {
-            break;
-        };
+        let session_id =
+            match db::camera_recording_segments::oldest_quota_candidate(&config.db).await {
+                Ok(Some(session_id)) => session_id,
+                Ok(None) => break,
+                Err(error) => {
+                    error!("Maintenance: failed to find a quota recording: {}", error);
+                    return;
+                }
+            };
 
         match crate::core::camera_recording::delete_recording_session_files_if_unpinned(
-            config, session.id,
+            config, session_id,
         )
         .await
         {
@@ -328,7 +344,7 @@ pub(crate) async fn cleanup_camera_recordings(config: &Arc<AppConfig>) {
             Err(error) => {
                 error!(
                     "Maintenance: failed to delete quota recording session {}: {}",
-                    session.id, error
+                    session_id, error
                 );
                 break;
             }
@@ -336,26 +352,54 @@ pub(crate) async fn cleanup_camera_recordings(config: &Arc<AppConfig>) {
     }
 }
 
-async fn refresh_all_active_sessions(config: &Arc<AppConfig>) {
-    // Copy only IDs; the shared queue captures current context and admission
-    // together. This producer never spawns tasks or waits for Telegram.
-    let users = config
-        .sessions
-        .iter()
-        .map(|entry| *entry.key())
-        .collect::<Vec<_>>();
-    if !users.is_empty() {
-        debug!(
-            "Heartbeat: enqueue refresh for {} active sessions",
-            users.len()
-        );
-    }
-    for user_id in users {
-        if let Err(error) = super::notification::enqueue_current_refresh(config, user_id).await {
-            debug!(
-                "Heartbeat: cannot enqueue refresh for {}: {}",
-                user_id, error
-            );
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_inventory_archive_preserves_last_success_until_the_next_sync(
+    ) -> anyhow::Result<()> {
+        let mut config = crate::test_support::config().await;
+        let (events, _) = tokio::sync::mpsc::channel(1);
+        let ha = crate::ha::mock::MockHa::open(config.db.clone(), events).await?;
+        ha.seed_inventory().await?;
+        Arc::get_mut(&mut config).unwrap().ha_client = Arc::new(ha);
+        db::rooms::sync_rooms_from_ha("old-room", "Old room", &config.db).await?;
+        db::devices::sync_device("light.stale", "old-room", "Old light", "light", &config.db)
+            .await?;
+        let previous = Utc::now() - ChronoDuration::days(1);
+        config.runtime_status.write().await.last_ha_sync_at = Some(previous);
+        sqlx::query(
+            "CREATE TRIGGER reject_device_archive BEFORE UPDATE OF archived ON devices
+             WHEN OLD.entity_id='light.stale' AND NEW.archived=1
+             BEGIN SELECT RAISE(ABORT, 'fixture rejected archival'); END",
+        )
+        .execute(&config.db)
+        .await?;
+
+        refresh_system_data(&config).await;
+        {
+            let status = config.runtime_status.read().await;
+            assert_eq!(status.last_ha_sync_at, Some(previous));
+            assert!(status
+                .last_ha_sync_error
+                .as_deref()
+                .is_some_and(|error| error.contains("archive missing devices")));
         }
+        sqlx::query("DROP TRIGGER reject_device_archive")
+            .execute(&config.db)
+            .await?;
+        refresh_system_data(&config).await;
+        let status = config.runtime_status.read().await;
+        assert!(status.last_ha_sync_at.is_some_and(|time| time > previous));
+        assert!(status.last_ha_sync_error.is_none());
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT archived FROM devices WHERE entity_id='light.stale'"
+            )
+            .fetch_one(&config.db)
+            .await?
+        );
+        Ok(())
     }
 }

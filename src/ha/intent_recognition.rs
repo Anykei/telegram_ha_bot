@@ -6,6 +6,8 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, time::Duration};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
+use super::{sanitized_websocket_connect_error, websocket_url};
+
 #[derive(Clone, Deserialize)]
 pub struct Slot {
     pub value: Value,
@@ -81,24 +83,6 @@ impl<'a> RecognitionClient<'a> {
     }
 }
 
-fn websocket_url(base: &str) -> Result<String> {
-    let mut url = reqwest::Url::parse(base).context("Invalid HA URL")?;
-    let scheme = match url.scheme() {
-        "http" => "ws",
-        "https" => "wss",
-        _ => anyhow::bail!("Unsupported HA URL scheme"),
-    };
-    url.set_scheme(scheme)
-        .map_err(|_| anyhow!("Invalid HA URL scheme"))?;
-    url.set_path(&format!(
-        "{}/api/websocket",
-        url.path().trim_end_matches('/')
-    ));
-    url.set_query(None);
-    url.set_fragment(None);
-    Ok(url.into())
-}
-
 pub fn valid_entity_id(id: &str) -> bool {
     id.split_once('.').is_some_and(|(domain, name)| {
         !domain.is_empty()
@@ -142,7 +126,8 @@ impl ReadonlyHa for RecognitionClient<'_> {
             )
             .await
             .context("HA recognition connection timeout")?
-            .map_err(|_| anyhow!("HA recognition connection failed"))?;
+            .map_err(sanitized_websocket_connect_error)
+            .context("HA recognition connection failed")?;
             async fn receive<S>(socket: &mut tokio_tungstenite::WebSocketStream<S>) -> Result<Value>
             where
                 S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,

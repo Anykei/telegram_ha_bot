@@ -1070,7 +1070,7 @@ pub async fn handle_input(
                 ),
             )
             .await?;
-            dialogue.exit().await?;
+            super::handlers::close_input_form(&config, user, &dialogue).await?;
             return Ok(());
         }
         let value = match parse_temperature(msg.text().unwrap_or("")) {
@@ -1093,6 +1093,7 @@ pub async fn handle_input(
         let critical = super::confirmations::is_critical_device(device_id, &config)
             .await
             .unwrap_or(true);
+        config.cancel_view_update(user);
         let queued = if critical {
             None
         } else {
@@ -1114,18 +1115,18 @@ pub async fn handle_input(
                 }
             }
         };
+        super::handlers::close_input_form(&config, user, &dialogue).await?;
         let token = config.begin_view_update(user);
         crate::db::user::spawn_with_admission(async move {
             let result: Result<()> = async {
                 let outcome = match queued { Some(reply) => Some(reply.await.context("Climate worker stopped")?), None => None };
-                let payload = if outcome.is_some() {
-                    Payload::Control(ControlPayload::DeviceControl { room: room_id, device: device_id })
-                } else {
-                    Payload::Control(ControlPayload::QuickAction { room: room_id, device: device_id, cmd: DeviceCmd::SetTemp(value) })
+                let payload = match &outcome {
+                    Some(Ok(_)) => Payload::Control(ControlPayload::DeviceControl { room: room_id, device: device_id }),
+                    Some(Err(_)) => Payload::TemperatureInput { room: room_id, device: device_id },
+                    None => Payload::Control(ControlPayload::QuickAction { room: room_id, device: device_id, cmd: DeviceCmd::SetTemp(value) }),
                 };
                 // Do not cancel an accepted write; navigation cancels only delivery.
                 let mut view = super::router::router(payload, user, config.clone()).await?;
-                let failed = matches!(&outcome, Some(Err(_))) || view.alert.is_some();
                 if let Some(outcome) = outcome {
                     match outcome {
                         Ok(result) => view.notice = Some(super::screens::control::temperature_command_notice(lang, &result)),
@@ -1133,23 +1134,27 @@ pub async fn handle_input(
                     }
                 }
                 if token.is_cancelled() { return Ok(()); }
-                if failed {
-                    let state = State::ExactTemperature { room_id, device_id };
-                    dialogue.update(state.clone()).await?;
-                    view.next_state = Some(state);
-                } else { dialogue.exit().await?; }
                 let mid = config.sessions.get(&user).map(|session| MessageId(session.last_menu_id));
                 if let Some(mid) = mid {
                     super::handlers::update_view_cancellable(&bot, msg.chat.id, mid, user, view, config.clone(), Some(&token)).await?;
                 } else {
-                    super::handlers::send_new_view_inner(&bot, msg.chat.id, user, view, config.clone(), Some(&token)).await?;
+                    super::handlers::send_new_view_cancellable(&bot, msg.chat.id, user, view, config.clone(), Some(&token)).await?;
                 }
                 Ok(())
             }.await;
             if let Err(error) = result {
                 log::warn!("Temperature input result delivery failed for {user}: {error}");
                 if !token.is_cancelled() {
-                    let _ = bot.send_message(msg.chat.id, words(lang, "Не удалось получить результат. Проверьте состояние устройства; ввод остаётся открытым.", "Could not read the result. Check the device state; input remains open.")).await;
+                    let _ = bot
+                        .send_message(
+                            msg.chat.id,
+                            words(
+                                lang,
+                                "Не удалось получить результат. Проверьте состояние устройства.",
+                                "Could not read the result. Check the device state.",
+                            ),
+                        )
+                        .await;
                 }
             }
             config.finish_view_update(user, &token);
@@ -1189,7 +1194,7 @@ pub async fn handle_input(
         if token.is_cancelled() {
             return Ok(());
         }
-        dialogue.exit().await?;
+        super::handlers::close_input_form(&config, user, &dialogue).await?;
         let mid = config
             .sessions
             .get(&user)

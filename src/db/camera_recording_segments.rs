@@ -21,6 +21,7 @@ pub struct RecordingSegment {
     pub created_at: DateTime<Utc>,
 }
 
+#[cfg(test)]
 pub async fn create_segment(
     session_id: i64,
     camera_id: i64,
@@ -28,35 +29,193 @@ pub async fn create_segment(
     duration_s: i64,
     pool: &SqlitePool,
 ) -> Result<i64> {
+    create_segment_inner(
+        session_id,
+        camera_id,
+        segment_index,
+        duration_s,
+        None,
+        false,
+        pool,
+    )
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("Recording session is no longer active"))
+}
+
+/// A live capture is admitted at this insert. A stop that wins the write
+/// boundary prevents a new part without revoking an already admitted writer.
+pub(crate) async fn create_live_segment(
+    session_id: i64,
+    camera_id: i64,
+    segment_index: i64,
+    duration_s: i64,
+    pool: &SqlitePool,
+) -> Result<Option<i64>> {
+    create_segment_inner(
+        session_id,
+        camera_id,
+        segment_index,
+        duration_s,
+        None,
+        true,
+        pool,
+    )
+    .await
+}
+
+pub(crate) async fn create_manual_segment(
+    session_id: i64,
+    camera_id: i64,
+    duration_s: i64,
+    expected_size: i64,
+    pool: &SqlitePool,
+) -> Result<i64> {
+    create_segment_inner(
+        session_id,
+        camera_id,
+        1,
+        duration_s,
+        Some(expected_size),
+        false,
+        pool,
+    )
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("Recording session is no longer active"))
+}
+
+async fn create_segment_inner(
+    session_id: i64,
+    camera_id: i64,
+    segment_index: i64,
+    duration_s: i64,
+    expected_size: Option<i64>,
+    live: bool,
+    pool: &SqlitePool,
+) -> Result<Option<i64>> {
     // A merge may extend retention while a writer waits for the pool. Read the
     // canonical deadline in the INSERT instead of trusting its earlier snapshot.
     let query = sqlx::query(
         r#"
         INSERT INTO camera_recording_segments (
-            session_id, camera_id, segment_index, duration_s, status, started_at, expires_at
+            session_id, camera_id, segment_index, duration_s, size_bytes, status, started_at, expires_at
         )
-        SELECT id, ?, ?, ?, 'recording', ?, expires_at
+        SELECT id, ?, ?, ?, ?, 'recording', ?, expires_at
         FROM camera_recording_sessions
         WHERE id=? AND deleted_at IS NULL AND status IN ('queued','recording')
+          AND (? = 0 OR (status = 'recording' AND stop_requested = 0
+                         AND julianday(stop_after_at) > julianday('now')))
         "#,
     )
     .bind(camera_id)
     .bind(segment_index)
     .bind(duration_s)
+    .bind(expected_size)
     .bind(Utc::now())
-    .bind(session_id);
+    .bind(session_id)
+    .bind(live);
     let result = crate::db::log_slow_operation(
         "camera_recording_segments.create_segment",
         query.execute(pool),
     )
     .await?;
 
-    anyhow::ensure!(
-        result.rows_affected() == 1,
-        "Recording session is no longer active"
-    );
-    Ok(result.last_insert_rowid())
+    Ok((result.rows_affected() == 1).then(|| result.last_insert_rowid()))
 }
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct InterruptedRecordingSegment {
+    pub(crate) session_id: i64,
+    pub(crate) segment_id: i64,
+    pub(crate) manual: bool,
+    pub(crate) registered_path: Option<String>,
+    pub(crate) status: String,
+    pub(crate) file_path: Option<String>,
+    pub(crate) expected_size: Option<i64>,
+}
+
+pub(crate) async fn interrupted_recording_segments(
+    session_id: i64,
+    after_segment: i64,
+    pool: &SqlitePool,
+) -> Result<Vec<InterruptedRecordingSegment>> {
+    Ok(sqlx::query_as(
+        r#"
+        SELECT r.id AS session_id, s.id AS segment_id, r.rule_id IS NULL AS manual,
+               s.status, s.file_path,
+               s.size_bytes AS expected_size,
+               (SELECT MIN(f.path) FROM recording_files f
+                WHERE f.session_id=r.id AND f.segment_id=s.id AND f.delete_pending=0
+                  AND f.path GLOB (
+                    '[0-9][0-9][0-9][0-9]/[0-9][0-9]/[0-9][0-9]/camera_' ||
+                    r.camera_id || '_session_' || r.id || '_segment_' || s.segment_index || '.mp4'
+                  )
+                HAVING COUNT(*)=1) AS registered_path
+        FROM camera_recording_sessions r
+        JOIN camera_recording_segments s ON s.session_id=r.id AND s.camera_id=r.camera_id
+        WHERE r.id=? AND s.id>? AND s.deleted_at IS NULL AND r.deleted_at IS NULL AND r.status='recovering'
+          AND (
+              (r.rule_id IS NULL AND r.event_group_id GLOB 'manual:*'
+               AND s.segment_index=1 AND s.status IN ('recording','ready')) OR
+              (r.rule_id IS NOT NULL AND s.segment_index>0
+               AND s.status='recording' AND s.file_path IS NULL)
+          )
+        ORDER BY s.id LIMIT 64
+        "#,
+    )
+    .bind(session_id)
+    .bind(after_segment)
+    .fetch_all(pool)
+    .await?)
+}
+
+pub(crate) async fn discard_interrupted_segment(
+    session_id: i64,
+    segment_id: i64,
+    pool: &SqlitePool,
+) -> Result<()> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let discarded = sqlx::query(
+        r#"
+        UPDATE camera_recording_segments AS s
+        SET status='failed', completed_at=COALESCE(completed_at, ?),
+            error='Incomplete or invalid recording file at startup'
+        WHERE s.id=? AND s.session_id=? AND s.deleted_at IS NULL
+          AND EXISTS(
+              SELECT 1 FROM camera_recording_sessions r
+              WHERE r.id=s.session_id AND r.camera_id=s.camera_id AND r.deleted_at IS NULL
+                AND r.status='recovering'
+                AND (s.status='recording' OR (r.rule_id IS NULL AND s.status='ready'))
+          )
+        "#,
+    )
+    .bind(Utc::now())
+    .bind(segment_id)
+    .bind(session_id)
+    .execute(&mut *tx)
+    .await?;
+    if discarded.rows_affected() != 0 {
+        sqlx::query("UPDATE recording_files SET delete_pending=1 WHERE session_id=? AND segment_id=? AND delete_pending=0")
+            .bind(session_id)
+            .bind(segment_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+#[derive(Debug)]
+pub(crate) struct PublicationRejected;
+
+impl std::fmt::Display for PublicationRejected {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(
+            "Recording publication rejected: owner removed, cancelled, or path unregistered",
+        )
+    }
+}
+
+impl std::error::Error for PublicationRejected {}
 
 pub async fn mark_ready(
     segment_id: i64,
@@ -65,27 +224,84 @@ pub async fn mark_ready(
     completed_at: DateTime<Utc>,
     pool: &SqlitePool,
 ) -> Result<()> {
+    mark_ready_in_state(
+        segment_id,
+        file_path,
+        size_bytes,
+        completed_at,
+        "recording",
+        pool,
+    )
+    .await
+}
+
+pub(crate) async fn restore_ready_segment(
+    segment_id: i64,
+    file_path: &str,
+    size_bytes: i64,
+    completed_at: DateTime<Utc>,
+    pool: &SqlitePool,
+) -> Result<()> {
+    mark_ready_in_state(
+        segment_id,
+        file_path,
+        size_bytes,
+        completed_at,
+        "recovering",
+        pool,
+    )
+    .await
+}
+
+async fn mark_ready_in_state(
+    segment_id: i64,
+    file_path: &str,
+    size_bytes: i64,
+    completed_at: DateTime<Utc>,
+    session_status: &str,
+    pool: &SqlitePool,
+) -> Result<()> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let updated = sqlx::query("UPDATE camera_recording_segments SET status='ready',file_path=?,size_bytes=?,completed_at=?,error=NULL WHERE id=? AND deleted_at IS NULL AND status='recording' AND EXISTS(SELECT 1 FROM camera_recording_sessions r WHERE r.id=camera_recording_segments.session_id AND r.deleted_at IS NULL AND r.status='recording') AND EXISTS(SELECT 1 FROM recording_files f WHERE f.path=? AND f.segment_id=camera_recording_segments.id AND f.session_id=camera_recording_segments.session_id AND f.delete_pending=0)")
-        .bind(file_path).bind(size_bytes).bind(completed_at).bind(segment_id).bind(file_path).execute(&mut *tx).await?.rows_affected();
-    if updated == 1 {
+    let updated = sqlx::query("UPDATE camera_recording_segments SET status='ready',file_path=?,size_bytes=?,completed_at=?,error=NULL WHERE id=? AND deleted_at IS NULL AND status='recording' AND EXISTS(SELECT 1 FROM camera_recording_sessions r WHERE r.id=camera_recording_segments.session_id AND r.deleted_at IS NULL AND r.status=?) AND EXISTS(SELECT 1 FROM recording_files f WHERE f.path=? AND f.segment_id=camera_recording_segments.id AND f.session_id=camera_recording_segments.session_id AND f.delete_pending=0)")
+        .bind(file_path).bind(size_bytes).bind(completed_at).bind(segment_id).bind(session_status).bind(file_path).execute(&mut *tx).await?.rows_affected();
+    let already_published = if updated == 1 {
         sqlx::query("UPDATE recording_files SET size_bytes=? WHERE path=? AND segment_id=?")
             .bind(size_bytes)
             .bind(file_path)
             .bind(segment_id)
             .execute(&mut *tx)
             .await?;
+        false
     } else {
-        sqlx::query("UPDATE recording_files SET delete_pending=1 WHERE segment_id=?")
+        let already_published: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM camera_recording_segments s \
+             JOIN camera_recording_sessions r ON r.id=s.session_id \
+             JOIN recording_files f ON f.segment_id=s.id AND f.session_id=s.session_id AND f.path=s.file_path \
+             WHERE s.id=? AND s.file_path=? AND s.status='ready' AND s.deleted_at IS NULL \
+               AND r.deleted_at IS NULL AND f.delete_pending=0 AND s.size_bytes=? AND f.size_bytes=?)",
+        )
+            .bind(segment_id)
+            .bind(file_path)
+            .bind(size_bytes)
+            .bind(size_bytes)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !already_published && session_status == "recording" {
+            // A retry or stale publication must never put a ready segment (or
+            // any of its owned derivatives) on the deletion queue.
+            sqlx::query(
+                "UPDATE recording_files SET delete_pending=1 WHERE segment_id=? \
+                 AND EXISTS(SELECT 1 FROM camera_recording_segments s WHERE s.id=? AND s.status<>'ready')",
+            )
+            .bind(segment_id)
             .bind(segment_id)
             .execute(&mut *tx)
             .await?;
-    }
+        }
+        already_published
+    };
     tx.commit().await?;
-    anyhow::ensure!(
-        updated == 1,
-        "Recording publication rejected: owner removed, cancelled, or path unregistered"
-    );
+    anyhow::ensure!(updated == 1 || already_published, PublicationRejected);
     Ok(())
 }
 
@@ -189,29 +405,6 @@ pub async fn discard_pre_roll_candidate(
     Ok(())
 }
 
-pub async fn mark_failed(segment_id: i64, error: &str, pool: &SqlitePool) -> Result<()> {
-    let query = sqlx::query(
-        r#"
-        UPDATE camera_recording_segments
-        SET status = 'failed',
-            completed_at = COALESCE(completed_at, ?),
-            error = ?
-        WHERE id = ?
-        "#,
-    )
-    .bind(Utc::now())
-    .bind(crate::db::sanitize_error(error))
-    .bind(segment_id);
-    crate::db::log_slow_operation("camera_recording_segments.mark_failed", query.execute(pool))
-        .await?;
-
-    sqlx::query("UPDATE recording_files SET delete_pending=1 WHERE segment_id=?")
-        .bind(segment_id)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
 pub async fn list_session_segments(
     session_id: i64,
     pool: &SqlitePool,
@@ -291,27 +484,19 @@ pub async fn sum_pinned_ready_size_bytes(pool: &SqlitePool) -> Result<i64> {
     .await?)
 }
 
-pub async fn list_deletable_sessions_for_quota(
-    pool: &SqlitePool,
-) -> Result<Vec<crate::db::camera_recording_sessions::RecordingSession>> {
-    Ok(
-        sqlx::query_as::<_, crate::db::camera_recording_sessions::RecordingSession>(
-            r#"
-        SELECT id, event_group_id, rule_id, camera_id, extended_by_rule_ids, trigger_summary,
-               status, error, first_event_at, last_event_at, stop_after_at, started_at,
-               completed_at, expires_at, notification_sent_at, deleted_at, created_at,
-               pinned_at, pinned_by, pin_note, pre_roll_from, pre_roll_seconds,
-               pre_roll_partial, pre_roll_warning, pre_roll_attempted_seconds, pre_roll_actual_seconds
-        FROM camera_recording_sessions
+pub async fn oldest_quota_candidate(pool: &SqlitePool) -> Result<Option<i64>> {
+    Ok(sqlx::query_scalar(
+        r#"
+        SELECT id FROM camera_recording_sessions
         WHERE deleted_at IS NULL
           AND status IN ('ready', 'failed')
           AND pinned_at IS NULL
         ORDER BY created_at ASC, id ASC
+        LIMIT 1
         "#,
-        )
-        .fetch_all(pool)
-        .await?,
     )
+    .fetch_optional(pool)
+    .await?)
 }
 
 /// Registers every possible output before any writer opens a file.
@@ -337,7 +522,7 @@ async fn register_paths_inner(
     pool: &SqlitePool,
 ) -> Result<()> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let owner: Option<i64> = sqlx::query_scalar("SELECT s.session_id FROM camera_recording_segments s JOIN camera_recording_sessions r ON r.id=s.session_id WHERE s.id=? AND s.deleted_at IS NULL AND r.deleted_at IS NULL AND s.status IN ('recording','ready','failed') AND r.status IN ('queued','recording','ready','failed')")
+    let owner: Option<i64> = sqlx::query_scalar("SELECT s.session_id FROM camera_recording_segments s JOIN camera_recording_sessions r ON r.id=s.session_id WHERE s.id=? AND s.deleted_at IS NULL AND r.deleted_at IS NULL AND s.status IN ('recording','ready','failed') AND r.status IN ('queued','recording','recovering','ready','failed')")
         .bind(segment_id).fetch_optional(&mut *tx).await?;
     let session_id =
         owner.ok_or_else(|| anyhow::anyhow!("Recording owner no longer permits writing"))?;
@@ -388,10 +573,23 @@ pub fn safe_relative_path(path: &str) -> bool {
 }
 
 pub async fn begin_writer(segment_id: i64, kind: &str, pool: &SqlitePool) -> Result<i64> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let id = sqlx::query_scalar::<_, i64>("INSERT INTO recording_writers(session_id,segment_id,kind) SELECT s.session_id,s.id,? FROM camera_recording_segments s JOIN camera_recording_sessions r ON r.id=s.session_id WHERE s.id=? AND s.deleted_at IS NULL AND r.deleted_at IS NULL AND s.status IN ('recording','ready') RETURNING id")
-        .bind(kind).bind(segment_id).fetch_optional(pool).await?;
+        .bind(kind).bind(segment_id).fetch_optional(&mut *tx).await?;
+    tx.commit().await?;
     id.ok_or_else(|| anyhow::anyhow!("Recording owner no longer permits writing"))
 }
+
+#[derive(Debug)]
+pub(crate) struct DerivativeWriterBusy;
+
+impl std::fmt::Display for DerivativeWriterBusy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Recording derivative is already being generated")
+    }
+}
+
+impl std::error::Error for DerivativeWriterBusy {}
 
 /// Authorize the exact published source and register outputs at the same write
 /// boundary as the lease. A head swap cannot turn an old path into a new writer.
@@ -403,7 +601,7 @@ pub async fn begin_derivative_writer(
 ) -> Result<i64> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let owner: Option<(i64, i64)> = sqlx::query_as(
-        "SELECT s.id,s.session_id FROM camera_recording_segments s JOIN camera_recording_sessions r ON r.id=s.session_id JOIN recording_files f ON f.path=s.file_path AND f.segment_id=s.id AND f.session_id=s.session_id WHERE s.file_path=? AND s.status='ready' AND s.deleted_at IS NULL AND r.deleted_at IS NULL AND r.status IN ('recording','ready','failed') AND f.delete_pending=0",
+        "SELECT s.id,s.session_id FROM camera_recording_segments s JOIN camera_recording_sessions r ON r.id=s.session_id JOIN recording_files f ON f.path=s.file_path AND f.segment_id=s.id AND f.session_id=s.session_id WHERE s.file_path=? AND s.status='ready' AND s.deleted_at IS NULL AND r.deleted_at IS NULL AND r.status IN ('recording','recovering','ready','failed') AND f.delete_pending=0",
     ).bind(source_path).fetch_optional(&mut *tx).await?;
     let (segment_id, session_id) = owner
         .ok_or_else(|| anyhow::anyhow!("Recording derivative source changed or was removed"))?;
@@ -424,16 +622,107 @@ pub async fn begin_derivative_writer(
             "Recording derivative path belongs to a removed or different owner"
         );
     }
-    let writer: i64 = sqlx::query_scalar(
-        "INSERT INTO recording_writers(session_id,segment_id,kind) VALUES(?,?,?) RETURNING id",
+    let writer: Option<i64> = sqlx::query_scalar(
+        "INSERT INTO recording_writers(session_id,segment_id,kind) VALUES(?,?,?) ON CONFLICT(segment_id,kind) DO NOTHING RETURNING id",
     )
     .bind(session_id)
     .bind(segment_id)
     .bind(kind)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let writer = writer.ok_or(DerivativeWriterBusy)?;
+    tx.commit().await?;
+    Ok(writer)
+}
+
+pub async fn begin_reader(
+    camera_id: i64,
+    session_id: i64,
+    segment_id: i64,
+    source_path: &str,
+    pool: &SqlitePool,
+) -> Result<Option<i64>> {
+    anyhow::ensure!(
+        safe_relative_path(source_path),
+        "Unsafe recording source path"
+    );
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let id = sqlx::query_scalar(
+        "INSERT INTO recording_readers(path) \
+         SELECT f.path FROM camera_recording_segments s \
+         JOIN camera_recording_sessions r ON r.id=s.session_id AND r.camera_id=s.camera_id \
+         JOIN recording_files f ON f.path=s.file_path AND f.segment_id=s.id AND f.session_id=r.id \
+         WHERE s.id=? AND s.session_id=? AND s.camera_id=? AND f.path=? AND f.delete_pending=0 \
+           AND s.status='ready' AND s.deleted_at IS NULL AND r.deleted_at IS NULL \
+         RETURNING id",
+    )
+    .bind(segment_id)
+    .bind(session_id)
+    .bind(camera_id)
+    .bind(source_path)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+pub async fn finish_reader(id: i64, pool: &SqlitePool) -> Result<()> {
+    sqlx::query("DELETE FROM recording_readers WHERE id=?")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct ArchiveBatchPart {
+    pub(crate) segment_id: i64,
+    pub(crate) segment_index: i64,
+    pub(crate) path: Option<String>,
+}
+
+pub(crate) async fn begin_session_reader(
+    camera_id: i64,
+    session_id: i64,
+    pool: &SqlitePool,
+) -> Result<Option<(i64, Vec<ArchiveBatchPart>)>> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    // The catalog paths and lease must agree at the same write boundary.
+    // Missing ownership still counts as a missing part in the batch result.
+    let parts: Vec<ArchiveBatchPart> = sqlx::query_as(
+        "SELECT s.id AS segment_id, s.segment_index, f.path
+         FROM camera_recording_sessions r
+         JOIN camera_recording_segments s ON s.session_id=r.id AND s.camera_id=r.camera_id
+         LEFT JOIN recording_files f ON f.path=s.file_path AND f.segment_id=s.id
+              AND f.session_id=r.id AND f.delete_pending=0
+         WHERE r.id=? AND r.camera_id=? AND r.deleted_at IS NULL
+           AND s.status='ready' AND s.deleted_at IS NULL AND s.file_path IS NOT NULL
+         ORDER BY s.segment_index",
+    )
+    .bind(session_id)
+    .bind(camera_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    if parts.iter().all(|part| part.path.is_none()) {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    let id = sqlx::query_scalar(
+        "INSERT INTO recording_session_readers(session_id) VALUES (?) RETURNING id",
+    )
+    .bind(session_id)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(writer)
+    Ok(Some((id, parts)))
+}
+
+pub(crate) async fn finish_session_reader(id: i64, pool: &SqlitePool) -> Result<()> {
+    sqlx::query("DELETE FROM recording_session_readers WHERE id=?")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 pub async fn finish_writer(id: i64, pool: &SqlitePool) -> Result<()> {

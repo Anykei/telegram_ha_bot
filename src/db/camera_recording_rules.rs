@@ -553,6 +553,7 @@ pub async fn find_candidate_rules_by_entity(
                r.noise_summary_sent_at, r.last_completed_at, r.deleted_at
         FROM camera_recording_rules r
         JOIN camera_recording_rule_conditions c ON c.rule_id = r.id
+        JOIN cameras camera ON camera.id = r.camera_id AND camera.enabled != 0
         WHERE r.enabled != 0
           AND r.deleted_at IS NULL
           AND c.entity_id = ?

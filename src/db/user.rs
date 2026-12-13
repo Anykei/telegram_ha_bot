@@ -103,10 +103,7 @@ pub async fn get_user_language(user_id: u64, pool: &SqlitePool) -> Result<Option
 }
 
 pub async fn set_user_language(user_id: u64, language: Language, pool: &SqlitePool) -> Result<()> {
-    let expected = REQUEST_ADMISSION
-        .try_with(|request| (request.user_id == user_id).then(|| request.generation.clone()))
-        .ok()
-        .flatten();
+    let expected = request_admission_generation(user_id);
     let result = sqlx::query(
         "UPDATE users SET language = ? WHERE id = ? AND (? IS NULL OR admission_generation = ?)",
     )
@@ -317,10 +314,20 @@ struct AdmissionTaskState {
     tasks: std::collections::HashMap<u64, tokio::task::AbortHandle>,
 }
 
-#[derive(Default)]
 struct AdmissionTasks {
     state: std::sync::Mutex<AdmissionTaskState>,
     changed: tokio::sync::Notify,
+    capacity: usize,
+}
+
+impl Default for AdmissionTasks {
+    fn default() -> Self {
+        Self {
+            state: Default::default(),
+            changed: Default::default(),
+            capacity: MAX_ADMISSION_TASKS,
+        }
+    }
 }
 
 struct AdmissionTaskGuard {
@@ -341,19 +348,35 @@ impl AdmissionTasks {
         F: std::future::Future + Send + 'static,
         F::Output: Send + 'static,
     {
+        match self.try_spawn(future) {
+            Ok(task) => task,
+            Err(future) => {
+                // Keep the generic JoinHandle API without ever polling rejected work.
+                let task = tokio::spawn(async move {
+                    std::future::pending::<()>().await;
+                    future.await
+                });
+                task.abort();
+                task
+            }
+        }
+    }
+
+    fn try_spawn<F>(
+        self: &std::sync::Arc<Self>,
+        future: F,
+    ) -> std::result::Result<tokio::task::JoinHandle<F::Output>, F>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
         let mut state = self.state.lock().unwrap();
-        if state.stopping || state.tasks.len() >= MAX_ADMISSION_TASKS {
+        if state.stopping || state.tasks.len() >= self.capacity {
             log::warn!(
                 "operation=admission_task stage=enqueue result=rejected stopping={}",
                 state.stopping
             );
-            // Keep the generic JoinHandle API without ever polling rejected work.
-            let task = tokio::spawn(async move {
-                std::future::pending::<()>().await;
-                future.await
-            });
-            task.abort();
-            return task;
+            return Err(future);
         }
         state.next_id = state.next_id.wrapping_add(1);
         let id = state.next_id;
@@ -366,7 +389,7 @@ impl AdmissionTasks {
             future.await
         });
         state.tasks.insert(id, task.abort_handle());
-        task
+        Ok(task)
     }
 
     fn stop(&self) {
@@ -394,9 +417,28 @@ impl AdmissionTasks {
     }
 }
 
-fn admission_tasks() -> &'static std::sync::Arc<AdmissionTasks> {
+#[cfg(test)]
+tokio::task_local! { static TEST_ADMISSION_TASKS: std::sync::Arc<AdmissionTasks>; }
+
+#[cfg(test)]
+pub(crate) async fn with_test_admission_capacity<F: std::future::Future>(
+    capacity: usize,
+    future: F,
+) -> F::Output {
+    let tasks = std::sync::Arc::new(AdmissionTasks {
+        capacity,
+        ..Default::default()
+    });
+    TEST_ADMISSION_TASKS.scope(tasks, future).await
+}
+
+fn admission_tasks() -> std::sync::Arc<AdmissionTasks> {
+    #[cfg(test)]
+    if let Ok(tasks) = TEST_ADMISSION_TASKS.try_with(Clone::clone) {
+        return tasks;
+    }
     static TASKS: std::sync::OnceLock<std::sync::Arc<AdmissionTasks>> = std::sync::OnceLock::new();
-    TASKS.get_or_init(Default::default)
+    TASKS.get_or_init(Default::default).clone()
 }
 
 pub fn stop_admission_tasks() {
@@ -416,17 +458,63 @@ where
     F: std::future::Future + Send + 'static,
     F::Output: Send + 'static,
 {
+    admission_tasks().spawn(inherit_admission(future))
+}
+
+fn inherit_admission<F: std::future::Future>(
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
     let admission = REQUEST_ADMISSION.try_with(Clone::clone).ok();
-    admission_tasks().spawn(async move {
+    async move {
         match admission {
             Some(admission) => with_admission(admission, future).await,
             None => future.await,
         }
-    })
+    }
+}
+
+type AdmissionWork = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+pub(crate) struct AdmissionTaskSlot(tokio::sync::oneshot::Sender<AdmissionWork>);
+
+impl AdmissionTaskSlot {
+    pub(crate) fn start(
+        self,
+        future: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> bool {
+        self.0.send(Box::pin(future)).is_ok()
+    }
+}
+
+/// Acquire tracked capacity before acknowledging an update. Dropping an unused
+/// slot releases capacity, and already reserved work can drain at shutdown.
+pub(crate) fn reserve_admission_task() -> Option<AdmissionTaskSlot> {
+    let (sender, receiver) = tokio::sync::oneshot::channel::<AdmissionWork>();
+    admission_tasks()
+        .try_spawn(inherit_admission(async move {
+            if let Ok(work) = receiver.await {
+                work.await;
+            }
+        }))
+        .ok()?;
+    Some(AdmissionTaskSlot(sender))
 }
 
 pub async fn with_admission<F: std::future::Future>(admission: Admission, future: F) -> F::Output {
     REQUEST_ADMISSION.scope(admission, future).await
+}
+
+pub(crate) fn request_admission_generation(user_id: u64) -> Option<String> {
+    REQUEST_ADMISSION
+        .try_with(|request| (request.user_id == user_id).then(|| request.generation.clone()))
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn request_admission_matches(user_id: u64, generation: &str) -> bool {
+    REQUEST_ADMISSION
+        .try_with(|request| request.user_id != user_id || request.generation == generation)
+        .unwrap_or(true)
 }
 
 pub async fn admission_generation(user_id: u64, pool: &SqlitePool) -> Result<Option<String>> {
@@ -435,12 +523,7 @@ pub async fn admission_generation(user_id: u64, pool: &SqlitePool) -> Result<Opt
             .bind(user_id as i64)
             .fetch_optional(pool)
             .await?;
-    let revoked = REQUEST_ADMISSION
-        .try_with(|request| {
-            request.user_id == user_id && current.as_ref() != Some(&request.generation)
-        })
-        .unwrap_or(false);
-    Ok(if revoked { None } else { current })
+    Ok(current.filter(|generation| request_admission_matches(user_id, generation)))
 }
 
 pub async fn admission_is_current(
@@ -449,6 +532,26 @@ pub async fn admission_is_current(
     pool: &SqlitePool,
 ) -> Result<bool> {
     Ok(admission_generation(user_id, pool).await?.as_deref() == Some(generation))
+}
+
+pub(crate) async fn retire_menu(
+    user_id: u64,
+    message: i32,
+    context: &str,
+    generation: &str,
+    pool: &SqlitePool,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE users SET last_menu_id = -1, current_context = '', ui_message_mode = NULL
+         WHERE id = ? AND admission_generation = ? AND last_menu_id = ? AND current_context = ?",
+    )
+    .bind(user_id as i64)
+    .bind(generation)
+    .bind(message)
+    .bind(context)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 pub async fn clear_user_session(user_id: u64, pool: &SqlitePool) -> Result<()> {

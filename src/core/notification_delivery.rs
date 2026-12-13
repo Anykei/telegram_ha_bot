@@ -48,9 +48,22 @@ pub(crate) async fn suppress_device_message(
 
 pub async fn enqueue(config: &AppConfig, data: NotificationData) -> anyhow::Result<()> {
     for recipient in data.recipients {
-        let user_id = u64::try_from(recipient)?;
-        let Some(generation) = crate::db::admission_generation(user_id, &config.db).await? else {
-            continue;
+        let admission = async {
+            let user_id = u64::try_from(recipient)?;
+            Ok::<_, anyhow::Error>(
+                crate::db::admission_generation(user_id, &config.db)
+                    .await?
+                    .map(|generation| (user_id, generation)),
+            )
+        };
+        let (user_id, generation) = match admission.await {
+            Ok(Some(admission)) => admission,
+            Ok(None) => continue,
+            Err(error) => {
+                config.runtime_status.write().await.notifications_failed += 1;
+                log::warn!("operation=notification owner={recipient} stage=admission result=failed reason={error}");
+                continue;
+            }
         };
         if suppress_device_message(config, user_id, &data.scope).await {
             continue;
@@ -62,43 +75,46 @@ pub async fn enqueue(config: &AppConfig, data: NotificationData) -> anyhow::Resu
             critical: data.critical,
             scope: data.scope.clone(),
         };
-        let accepted = config
-            .notification_delivery
-            .tx
-            .get()
-            .is_some_and(|tx| tx.try_send(item).is_ok());
+        let sender = config.notification_delivery.tx.get();
+        let result = sender.map(|tx| tx.try_send(item));
         let mut status = config.runtime_status.write().await;
-        status.notifications_queued = config
-            .notification_delivery
-            .tx
-            .get()
+        status.notifications_queued = sender
             .map(|tx| tx.max_capacity() - tx.capacity())
             .unwrap_or(0);
-        if !accepted {
-            status.notification_overflow += 1;
-            drop(status);
-            log::warn!(
-                "operation=notification owner={} stage=enqueue result=notification_overflow",
-                user_id
-            );
-            if let Err(error) = crate::db::activity_log::log(
-                crate::db::activity_log::NewActivity {
-                    user_id: Some(user_id),
-                    kind: "notification",
-                    entity_type: "user",
-                    entity_id: None,
-                    action: "notification_overflow",
-                    status: "error",
-                    message: None,
-                },
-                &config.db,
-            )
-            .await
-            {
-                log::warn!(
-                    "operation=notification stage=overflow_log result=failed reason={error}"
-                );
+        match result {
+            Some(Ok(())) => continue,
+            Some(Err(mpsc::error::TrySendError::Full(_))) => {
+                status.notification_overflow += 1;
             }
+            Some(Err(mpsc::error::TrySendError::Closed(_))) => {
+                status.notifications_failed += 1;
+                anyhow::bail!("Notification delivery queue is closed");
+            }
+            None => {
+                status.notifications_failed += 1;
+                anyhow::bail!("Notification delivery worker has not started");
+            }
+        }
+        drop(status);
+        log::warn!(
+            "operation=notification owner={} stage=enqueue result=notification_overflow",
+            user_id
+        );
+        if let Err(error) = crate::db::activity_log::log(
+            crate::db::activity_log::NewActivity {
+                user_id: Some(user_id),
+                kind: "notification",
+                entity_type: "user",
+                entity_id: None,
+                action: "notification_overflow",
+                status: "error",
+                message: None,
+            },
+            &config.db,
+        )
+        .await
+        {
+            log::warn!("operation=notification stage=overflow_log result=failed reason={error}");
         }
     }
     Ok(())

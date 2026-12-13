@@ -1,5 +1,7 @@
 use super::*;
-use crate::core::devices::{CriticalConsent, CriticalConsentRequired, DeviceAction};
+use crate::core::devices::{
+    CriticalConsent, CriticalConsentRequired, DeviceAction, DeviceDispatchAuthorization,
+};
 
 async fn wait_for_ha_read(ha: &FakeHa) -> anyhow::Result<()> {
     tokio::time::timeout(
@@ -128,6 +130,103 @@ async fn queued_temperature_rechecks_criticality_after_slow_ha_read() -> anyhow:
 }
 
 #[tokio::test]
+async fn temperature_confirmation_preserves_dispatch_outcome_without_replaying(
+) -> anyhow::Result<()> {
+    use std::time::Duration;
+
+    let unavailable = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let ha_client = crate::ha::client::HAClient::new(
+        format!("http://{}", unavailable.local_addr()?),
+        "test".into(),
+        2,
+        1,
+    );
+    drop(unavailable);
+    let connection_error = ha_client
+        .call_service("climate", "set_temperature", "climate.bedroom")
+        .await
+        .expect_err("No HA server is listening");
+    assert!(crate::core::action_results::definitely_not_sent(
+        &connection_error
+    ));
+
+    for (write_error, expected) in [
+        (connection_error, Outcome::Failed),
+        (
+            anyhow::anyhow!("HA response lost after dispatch"),
+            Outcome::Unknown,
+        ),
+    ] {
+        let (config, ha) = setup().await?;
+        db::devices::toggle_device_critical(1, &config.db).await?;
+        let review = open(
+            &config,
+            ControlPayload::QuickAction {
+                room: 1,
+                device: 1,
+                cmd: DeviceCmd::SetTemp(23.0),
+            },
+        )
+        .await?;
+        let id = confirmation_id(&review);
+        *ha.next_write_error.lock().unwrap() = Some(write_error);
+        ha.pause_next_write.store(true, Ordering::SeqCst);
+        let claim = tokio::spawn({
+            let config = config.clone();
+            async move { open(&config, ControlPayload::ConfirmAction { id }).await }
+        });
+        let deadline = Duration::from_secs(3);
+        tokio::time::timeout(deadline, ha.write_started.notified()).await?;
+
+        let next = config
+            .climate_controls
+            .enqueue_confirmed(
+                config.clone(),
+                42,
+                1,
+                24.0,
+                CriticalConsent::new(
+                    1,
+                    "climate.bedroom".into(),
+                    DeviceAction::SetTemperature(24.0),
+                ),
+            )
+            .await?;
+        ha.release_write.notify_one();
+        tokio::time::timeout(deadline, claim).await???;
+        let next = tokio::time::timeout(deadline, next).await??;
+        let expected_targets = if expected == Outcome::Unknown {
+            assert!(next.is_err());
+            vec![23.0]
+        } else {
+            assert_eq!(next?.target, 24.0);
+            vec![23.0, 24.0]
+        };
+
+        let stored = db::ui_confirmations::get(id, 42, &config.db)
+            .await?
+            .unwrap();
+        let receipt: ActionResult = serde_json::from_str(stored.result_json.as_deref().unwrap())?;
+        assert_eq!(receipt.outcome, expected);
+        open(&config, ControlPayload::ConfirmAction { id }).await?;
+        let repeated = db::ui_confirmations::get(id, 42, &config.db)
+            .await?
+            .unwrap();
+        assert_eq!(repeated.result_json, stored.result_json);
+        let attempted = ha
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, _, data)| data["temperature"].as_f64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(attempted, expected_targets);
+        config.climate_controls.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn critical_consent_is_limited_to_its_device_entity_and_action() -> anyhow::Result<()> {
     let (config, ha) = setup().await?;
     db::devices::toggle_device_critical(3, &config.db).await?;
@@ -144,7 +243,10 @@ async fn critical_consent_is_limited_to_its_device_entity_and_action() -> anyhow
             3,
             DeviceAction::TurnOff,
             None,
-            Some(&scope),
+            DeviceDispatchAuthorization {
+                consent: Some(&scope),
+                ..Default::default()
+            },
         )
         .await
         .unwrap_err();
@@ -269,7 +371,9 @@ async fn assert_expired_claims_after_wait(
         pool,
     )
     .await?;
-    let choice = db::command_choices::create_until(42, "{}", expires.timestamp(), pool).await?;
+    let generation = db::admission_generation(42, pool).await?.unwrap();
+    let choice =
+        db::command_choices::create_until(42, &generation, "{}", expires.timestamp(), pool).await?;
     let save_draft = db::ui_drafts::create(42, "test", "{}", 24, pool).await?;
     let cancel_draft = db::ui_drafts::create(42, "test", "{}", 24, pool).await?;
     let group = db::action_groups::create_action_group("Expiry regression", pool).await?;
@@ -303,8 +407,9 @@ async fn assert_expired_claims_after_wait(
     let text_claim =
         tokio::spawn(async move { db::pending_commands::claim(text, 42, &text_pool).await });
     let choice_pool = pool.clone();
-    let choice_claim =
-        tokio::spawn(async move { db::command_choices::claim(choice, 42, &choice_pool).await });
+    let choice_claim = tokio::spawn(async move {
+        db::command_choices::claim(choice, 42, &generation, &choice_pool).await
+    });
     let save_pool = pool.clone();
     let save_claim = tokio::spawn(async move {
         db::ui_drafts::save(

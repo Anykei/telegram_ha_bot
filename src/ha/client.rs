@@ -16,6 +16,7 @@ struct HaHistoryItemFull {
 pub struct HAClient {
     url: String,
     client: Client,
+    service_client: Client,
 }
 
 pub struct HistoryResult {
@@ -75,14 +76,20 @@ impl HAClient {
         auth_val.set_sensitive(true);
         headers.insert(header::AUTHORIZATION, auth_val);
 
-        Self {
-            url: url.trim_end_matches('/').to_string(),
-            client: Client::builder()
-                .default_headers(headers)
+        let client = || {
+            Client::builder()
+                .default_headers(headers.clone())
                 .timeout(std::time::Duration::from_secs(timeout_secs))
                 .connect_timeout(std::time::Duration::from_secs(connect_timeout))
+        };
+        Self {
+            url: url.trim_end_matches('/').to_string(),
+            client: client().build().expect("Failed to build HA HTTP client"),
+            service_client: client()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
                 .build()
-                .expect("Failed to build HA HTTP client"),
+                .expect("Failed to build HA service client"),
         }
     }
 
@@ -261,18 +268,8 @@ impl HAClient {
     }
 
     pub async fn call_service(&self, domain: &str, service: &str, entity_id: &str) -> Result<()> {
-        let url = format!("{}/api/services/{}/{}", self.url, domain, service);
-        let res = self
-            .client
-            .post(&url)
-            .json(&json!({ "entity_id": entity_id }))
-            .send()
-            .await?;
-
-        if !res.status().is_success() {
-            return Err(anyhow::anyhow!("Service call failed: {}", res.status()));
-        }
-        Ok(())
+        self.call_service_with_data(domain, service, entity_id, json!({}))
+            .await
     }
 
     pub async fn call_service_with_data(
@@ -289,18 +286,19 @@ impl HAClient {
         body["entity_id"] = serde_json::json!(entity_id);
 
         let res = self
-            .client
+            .service_client
             .post(&url)
             .json(&body)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("Failed to call HA service with data")?;
 
-        if !res.status().is_success() {
-            let status = res.status();
-            let body = res.text().await.unwrap_or_default();
-            return Err(anyhow::anyhow!("HA API Error {}: {}", status, body));
-        }
+        anyhow::ensure!(
+            res.status().is_success(),
+            "HA service returned {}",
+            res.status()
+        );
         Ok(())
     }
 }
@@ -370,7 +368,113 @@ impl HomeAssistantClient for HAClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::devices::{DeviceAction, InteractionResult, SmartDevice, SmartEntity};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn read_service_request(stream: &mut tokio::net::TcpStream) -> Result<String> {
+        let mut bytes = Vec::new();
+        let header_end = loop {
+            let mut chunk = [0; 1024];
+            let read = stream.read(&mut chunk).await?;
+            anyhow::ensure!(read > 0, "Incomplete request");
+            bytes.extend_from_slice(&chunk[..read]);
+            if let Some(position) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+        };
+        let head = std::str::from_utf8(&bytes[..header_end])?;
+        let request = head
+            .lines()
+            .next()
+            .context("Missing request line")?
+            .to_owned();
+        let size = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>())
+            })
+            .transpose()?
+            .unwrap_or_default();
+        if bytes.len() < header_end + size {
+            stream
+                .read_exact(&mut vec![0; header_end + size - bytes.len()])
+                .await?;
+        }
+        Ok(request)
+    }
+
+    #[tokio::test]
+    async fn service_writes_keep_redirects_and_missing_responses_out_of_success() -> Result<()> {
+        let device = SmartDevice::new(serde_json::from_value(json!({"entity_id":"light.test"}))?);
+        for status in [Some(200), Some(302), Some(307), None] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let client = HAClient::new(
+                format!("http://{}", listener.local_addr()?),
+                "test".into(),
+                2,
+                1,
+            );
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await?;
+                let mut requests = vec![read_service_request(&mut stream).await?];
+                if let Some(status) = status {
+                    stream.write_all(format!("HTTP/1.1 {status} Fixture\r\nLocation: /welcome\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await?;
+                }
+                drop(stream);
+                if let Ok(accepted) =
+                    tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept())
+                        .await
+                {
+                    let (mut redirected, _) = accepted?;
+                    requests.push(read_service_request(&mut redirected).await?);
+                    redirected
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await?;
+                }
+                Ok::<_, anyhow::Error>(requests)
+            });
+            let action = if status == Some(307) {
+                DeviceAction::SetLevel(60)
+            } else {
+                DeviceAction::TurnOn
+            };
+            let result = device.on_click(&client, action, None).await?;
+            let requests = server.await??;
+            assert_eq!(
+                requests.len(),
+                1,
+                "Unexpected write redirect or retry for {status:?}"
+            );
+            assert!(requests[0].starts_with("POST /api/services/light/turn_on "));
+            if status == Some(200) {
+                assert!(matches!(result, InteractionResult::Processed));
+            } else {
+                assert!(
+                    matches!(result, InteractionResult::Error { .. }),
+                    "{result:?}"
+                );
+            }
+        }
+
+        let unavailable = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let client = HAClient::new(
+            format!("http://{}", unavailable.local_addr()?),
+            "test".into(),
+            2,
+            1,
+        );
+        drop(unavailable);
+        let result = device.on_click(&client, DeviceAction::TurnOn, None).await?;
+        assert!(
+            matches!(result, InteractionResult::Rejected { .. }),
+            "{result:?}"
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn empty_history_never_reads_or_inserts_current_state() -> Result<()> {

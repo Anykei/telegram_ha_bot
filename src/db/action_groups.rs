@@ -394,6 +394,27 @@ pub async fn list_action_group_items(
     .await?)
 }
 
+pub(crate) async fn member_dispatch_allowed(
+    group_id: i64,
+    is_admin: bool,
+    target: &ActionGroupDevice,
+    pool: &SqlitePool,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM action_groups g
+            JOIN action_group_items i ON i.group_id = g.id
+            JOIN devices d ON d.id = i.device_id
+            WHERE g.id = ?1 AND g.enabled = 1 AND (?2 OR g.access_scope = 'all_users')
+              AND d.id = ?3 AND d.entity_id = ?4 AND d.room_id IS ?5 AND COALESCE(d.archived, 0) = 0
+              AND COALESCE(NULLIF(TRIM(d.device_domain), ''),
+                  CASE WHEN instr(d.entity_id, '.') > 0 THEN substr(d.entity_id, 1, instr(d.entity_id, '.') - 1) ELSE '' END
+              ) = ?6
+        )",
+    ).bind(group_id).bind(is_admin).bind(target.device_id).bind(&target.entity_id)
+        .bind(target.room_id).bind(&target.device_domain).fetch_one(pool).await?)
+}
+
 pub async fn list_action_group_device_candidates(
     group_id: i64,
     pool: &SqlitePool,
@@ -431,10 +452,11 @@ pub async fn toggle_action_group_item(
     device_id: i64,
     pool: &SqlitePool,
 ) -> Result<bool> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let group_exists =
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM action_groups WHERE id = ?")
             .bind(group_id)
-            .fetch_one(pool)
+            .fetch_one(&mut *tx)
             .await?
             > 0;
     ensure!(group_exists, "Action group not found");
@@ -444,7 +466,7 @@ pub async fn toggle_action_group_item(
     )
     .bind(group_id)
     .bind(device_id)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?
         > 0;
 
@@ -452,9 +474,8 @@ pub async fn toggle_action_group_item(
         sqlx::query("DELETE FROM action_group_items WHERE group_id = ? AND device_id = ?")
             .bind(group_id)
             .bind(device_id)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
-        Ok(false)
     } else {
         let domain = sqlx::query_scalar::<_, String>(
             r#"
@@ -466,7 +487,7 @@ pub async fn toggle_action_group_item(
             "#,
         )
         .bind(device_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| anyhow!("Device not found or archived"))?;
         ensure!(
@@ -474,13 +495,14 @@ pub async fn toggle_action_group_item(
             "Unsupported device domain"
         );
 
-        sqlx::query("INSERT OR IGNORE INTO action_group_items (group_id, device_id) VALUES (?, ?)")
+        sqlx::query("INSERT INTO action_group_items (group_id, device_id) VALUES (?, ?)")
             .bind(group_id)
             .bind(device_id)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
-        Ok(true)
     }
+    tx.commit().await?;
+    Ok(!selected)
 }
 
 pub async fn sync_ha_native_targets(
@@ -812,9 +834,12 @@ pub async fn list_due_action_schedules(
         LEFT JOIN ha_native_targets h
           ON s.target_type = 'ha_native' AND s.target_id = h.id
         WHERE s.enabled = 1
-          AND s.time_minute = ?
-          AND (s.days_mask & ?) != 0
-          AND COALESCE(s.last_run_at, '') != ?
+          AND s.time_minute = ?1
+          AND (s.days_mask & ?2) != 0
+          AND COALESCE(s.last_run_at, '') != ?3
+          AND NOT EXISTS (
+              SELECT 1 FROM action_schedule_runs r WHERE r.schedule_id = s.id AND r.local_run_key = ?3
+          )
           AND (
               (s.target_type = 'bot_group' AND g.id IS NOT NULL AND g.enabled = 1)
               OR
@@ -928,41 +953,7 @@ mod tests {
             .max_connections(1)
             .connect("sqlite::memory:")
             .await?;
-        sqlx::query(
-            r#"
-            CREATE TABLE rooms (
-                id INTEGER PRIMARY KEY,
-                area TEXT NOT NULL UNIQUE,
-                alias TEXT,
-                hide INTEGER NOT NULL DEFAULT 0
-            )
-            "#,
-        )
-        .execute(&pool)
-        .await?;
-        sqlx::query(
-            r#"
-            CREATE TABLE devices (
-                id INTEGER PRIMARY KEY,
-                room_id INTEGER NOT NULL,
-                entity_id TEXT NOT NULL UNIQUE,
-                alias TEXT,
-                ha_name TEXT,
-                device_class TEXT,
-                device_domain TEXT,
-                archived INTEGER NOT NULL DEFAULT 0
-            )
-            "#,
-        )
-        .execute(&pool)
-        .await?;
-        for statement in include_str!("../../migrations/20260607110000_add_action_groups.sql")
-            .split(';')
-            .map(str::trim)
-            .filter(|statement| !statement.is_empty())
-        {
-            sqlx::query(statement).execute(&pool).await?;
-        }
+        sqlx::migrate!("./migrations").run(&pool).await?;
         Ok(pool)
     }
 
@@ -1179,6 +1170,8 @@ mod tests {
         assert!(candidates.iter().any(|item| item.entity_id == "switch.old"
             && item.is_archived()
             && item.is_selected()));
+        assert!(!toggle_action_group_item(group_id, 2, &pool).await?);
+        assert!(toggle_action_group_item(group_id, 2, &pool).await.is_err());
         Ok(())
     }
 }

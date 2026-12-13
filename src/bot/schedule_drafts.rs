@@ -471,7 +471,7 @@ pub async fn handle_time(
 ) -> Result<()> {
     let user = msg.from.as_ref().context("User missing")?.id.0;
     if user != config.root_user {
-        dialogue.exit().await?;
+        super::handlers::close_input_form(&config, user, &dialogue).await?;
         return Ok(());
     }
     // Navigation invalidates delivery even while the accepted draft write waits for SQLite.
@@ -540,7 +540,7 @@ pub async fn handle_time(
         if token.is_cancelled() {
             return Ok(());
         }
-        dialogue.exit().await?;
+        super::handlers::close_input_form(&config, user, &dialogue).await?;
         let mid = config
             .sessions
             .get(&user)

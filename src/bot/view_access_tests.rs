@@ -210,6 +210,7 @@ async fn header_device_state_rechecks_view_and_notification_access_at_delivery(
         db::device_event_log::EventLogger::record_event(
             "sensor.temperature",
             PRIVATE_STATE,
+            chrono::Utc::now(),
             &config.db,
         )
         .await?;
@@ -482,7 +483,13 @@ async fn room_source_preserves_individual_device_grant_and_rechecks_header_bread
     assert!(serde_json::to_string(&deliver(&config, view).await?)?.contains(PRIVATE_STATE));
 
     db::subscriptions::toggle_subscription(42, "sensor.temperature", &config.db).await?;
-    db::device_event_log::EventLogger::record_event("sensor.temperature", "21", &config.db).await?;
+    db::device_event_log::EventLogger::record_event(
+        "sensor.temperature",
+        "21",
+        chrono::Utc::now(),
+        &config.db,
+    )
+    .await?;
     let view = router(Payload::Home, 42, config.clone()).await?;
     assert!(view.get_plain_text().contains(PRIVATE_STATE));
     assert!(view.notifications.iter().any(|item| item

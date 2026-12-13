@@ -1,32 +1,31 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::SqlitePool;
+use sqlx::{Row, SqlitePool};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
 #[serde(rename_all = "snake_case")]
+#[sqlx(rename_all = "snake_case")]
 pub enum PendingCommandSource {
     Text,
     Voice,
 }
 
-impl PendingCommandSource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Text => "text",
-            Self::Voice => "voice",
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct PendingCommand {
     pub id: i64,
+    pub source: PendingCommandSource,
     pub intent_json: String,
     pub expires_at: DateTime<Utc>,
     pub status: String,
     pub result_text: Option<String>,
     pub result_json: Option<String>,
+}
+
+impl PendingCommand {
+    pub(crate) fn is_active(&self) -> bool {
+        self.status == "pending" && self.expires_at > Utc::now()
+    }
 }
 
 pub async fn create(
@@ -46,7 +45,7 @@ pub async fn create(
         "#,
     )
     .bind(user_id as i64)
-    .bind(source.as_str())
+    .bind(source)
     .bind(command_text)
     .bind(intent_json)
     .bind(reason)
@@ -62,9 +61,9 @@ pub async fn get_pending(
     user_id: u64,
     pool: &SqlitePool,
 ) -> Result<Option<PendingCommand>> {
-    let row = sqlx::query_as::<_, (i64, String, String, String, Option<String>, Option<String>)>(
+    let row = sqlx::query(
         r#"
-        SELECT id, intent_json, expires_at, status, result_text, result_json
+        SELECT id, source, intent_json, expires_at, status, result_text, result_json
         FROM pending_commands
         WHERE id = ? AND user_id = ?
         "#,
@@ -74,19 +73,20 @@ pub async fn get_pending(
     .fetch_optional(pool)
     .await?;
 
-    let Some((id, intent_json, expires_at, status, result_text, result_json)) = row else {
+    let Some(row) = row else {
         return Ok(None);
     };
 
-    let expires_at = DateTime::parse_from_rfc3339(&expires_at)?.with_timezone(&Utc);
+    let expires_at = DateTime::parse_from_rfc3339(row.try_get("expires_at")?)?.with_timezone(&Utc);
 
     Ok(Some(PendingCommand {
-        id,
-        intent_json,
+        id: row.try_get("id")?,
+        source: row.try_get("source")?,
+        intent_json: row.try_get("intent_json")?,
         expires_at,
-        status,
-        result_text,
-        result_json,
+        status: row.try_get("status")?,
+        result_text: row.try_get("result_text")?,
+        result_json: row.try_get("result_json")?,
     }))
 }
 
@@ -123,6 +123,28 @@ pub async fn mark_cancelled(id: i64, pool: &SqlitePool) -> Result<()> {
     .await?;
 
     Ok(())
+}
+
+pub(crate) async fn cancel_active_review(
+    id: i64,
+    user_id: u64,
+    generation: &str,
+    pool: &SqlitePool,
+) -> Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE pending_commands
+         SET status = 'cancelled', cancelled_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE id = ?1 AND user_id = ?2 AND status = 'pending'
+           AND julianday(expires_at) > julianday('now')
+           AND EXISTS (SELECT 1 FROM users WHERE id = ?2 AND admission_generation = ?3)",
+    )
+    .bind(id)
+    .bind(user_id as i64)
+    .bind(generation)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1)
 }
 
 pub async fn expire_old(pool: &SqlitePool) -> Result<u64> {

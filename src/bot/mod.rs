@@ -5,21 +5,28 @@ pub(crate) mod handlers;
 pub(crate) mod help;
 pub(crate) mod html_ui;
 pub(crate) mod models;
+#[cfg(test)]
+mod native_callback_tests;
 pub(crate) mod notification;
 pub(crate) mod personal;
+#[cfg(test)]
+mod published_form_tests;
 pub(crate) mod recording_rule_wizard;
 pub(crate) mod router;
 pub(crate) mod schedule_drafts;
 pub(crate) mod screen_structure;
 mod screens;
+#[cfg(test)]
+mod telegram_message_tests;
 pub(crate) mod text_commands;
 pub(crate) mod text_pages;
 pub(crate) mod utils;
 pub(crate) mod view_access;
 
+use self::html_ui::transport::WidgetArrival;
 pub(crate) use crate::bot::router::State;
 use crate::db;
-use crate::models::AppConfig;
+use crate::models::{AppConfig, DialogueAdmission};
 use std::sync::Arc;
 use std::time::Duration;
 use teloxide::net;
@@ -29,6 +36,14 @@ use teloxide::{
     prelude::*,
     types::Update,
 };
+
+#[derive(Clone)]
+struct AcceptedUpdate {
+    admission: db::user::Admission,
+    dialogue: handlers::MyDialogue,
+    state: State,
+    widget_deadline: Option<tokio::time::Instant>,
+}
 
 /// Инициализирует экземпляр бота.
 pub fn init(token: String) -> Bot {
@@ -63,24 +78,48 @@ pub fn schema() -> UpdateHandler<anyhow::Error> {
     let auth_filter = dptree::filter_map_async(
         |update: Update, config: Arc<AppConfig>, storage: Arc<InMemStorage<State>>, bot: Bot| async move {
             use teloxide::dispatching::dialogue::Storage;
+            let widget = match &update.kind {
+                UpdateKind::CallbackQuery(query) if html_ui::is_widget(query) => Some(query),
+                _ => None,
+            };
+            let ingress = &config.html_ui.ingress;
+            let widget_expired = || {
+                widget.is_some_and(|query| matches!(ingress.arrival(query), WidgetArrival::Expired))
+            };
+            if widget_expired() {
+                return None;
+            }
             let user = update.from()?;
             let user_id = user.id.0;
             let _lifecycle = config.admission_lifecycle.lock().await;
+            if widget_expired() {
+                return None;
+            }
             if config.root_user == user_id {
                 if let Err(error) = db::add_user(user_id, &config.db).await {
                     log::error!("Root initialization failed: {}", error);
                     return None;
                 }
             }
-            let Ok(Some(generation)) = db::user::admission_generation(user_id, &config.db).await
-            else {
+            let admission = db::user::admission_generation(user_id, &config.db).await;
+            // SQLite work already in progress finishes under the lifecycle lock.
+            // The ingress watchdog can acknowledge a timed-out widget independently.
+            if widget_expired() || (widget.is_some() && admission.is_err()) {
+                return None;
+            }
+            let Ok(Some(generation)) = admission else {
                 let _ = storage
                     .clone()
                     .remove_dialogue(ChatId(user_id as i64))
                     .await;
                 config.sessions.remove(&user_id);
+                config.dialogue_generations.remove(&user_id);
+                config.active_dialogues.remove(&user_id);
                 drop(_lifecycle);
-                if let UpdateKind::CallbackQuery(query) = &update.kind {
+                let UpdateKind::CallbackQuery(query) = &update.kind else {
+                    return None;
+                };
+                if !matches!(ingress.take(query), WidgetArrival::Expired) {
                     let _ = html_ui::reject(
                         &bot,
                         query,
@@ -90,18 +129,84 @@ pub fn schema() -> UpdateHandler<anyhow::Error> {
                 }
                 return None;
             };
+            match &update.kind {
+                UpdateKind::Message(msg) if msg.text().is_some() || msg.voice().is_some() => {
+                    if msg.id.0 <= 0 {
+                        return None;
+                    }
+                    match db::telegram_message_claims::claim(
+                        msg.chat.id.0,
+                        msg.id.0,
+                        &generation,
+                        &config.db,
+                    )
+                    .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => return None,
+                        Err(error) => {
+                            log::error!("Could not claim Telegram message: {}", error);
+                            drop(_lifecycle);
+                            let _ = bot.send_message(
+                                msg.chat.id,
+                                "Не удалось обработать сообщение / Could not process the message",
+                            ).await;
+                            return None;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let input_suspended = config
+                .dialogue_generations
+                .get(&user_id)
+                .is_some_and(|entry| entry.generation == generation && entry.input_suspended);
+            if (input_suspended || config.form_transition_is_pending(user_id, &generation))
+                && matches!(&update.kind, UpdateKind::Message(msg)
+                    if msg.text().is_some_and(|text| !text.trim_start().starts_with('/')))
+            {
+                return None;
+            }
             let same = config
                 .dialogue_generations
                 .get(&user_id)
-                .is_some_and(|old| *old == generation);
+                .is_some_and(|old| old.generation == generation);
+            let expired = config.sessions.get(&user_id).is_some_and(|session| {
+                let age = chrono::Utc::now().signed_duration_since(session.last_seen_at);
+                age.num_hours().max(0) as u64 >= config.session_ttl_hours
+            });
+            let dialogue = Dialogue::new(storage.clone(), ChatId(user_id as i64));
+            let mut state = dialogue.get().await.ok()?;
+            if widget_expired() {
+                return None;
+            }
+            if !same || expired || !config.published_form_is_current(user_id) {
+                let has_input = state
+                    .as_ref()
+                    .is_some_and(|state| !matches!(state, State::Idle));
+                if has_input || !same {
+                    let _ = storage
+                        .clone()
+                        .remove_dialogue(ChatId(user_id as i64))
+                        .await;
+                    state = None;
+                }
+                if expired {
+                    config.cancel_view_update(user_id);
+                }
+                let had_published_form = config.clear_form_binding(user_id);
+                // A value typed for a closed form cannot become a free-text command.
+                if (has_input || had_published_form)
+                    && matches!(&update.kind, UpdateKind::Message(msg)
+                        if msg.text().is_some_and(|text| !text.trim_start().starts_with('/')))
+                {
+                    return None;
+                }
+            }
             if !same {
-                let _ = storage
-                    .clone()
-                    .remove_dialogue(ChatId(user_id as i64))
-                    .await;
                 config
                     .dialogue_generations
-                    .insert(user_id, generation.clone());
+                    .insert(user_id, DialogueAdmission::new(generation.clone()));
             }
             if let Err(error) = db::user_display::capture(
                 user_id,
@@ -114,13 +219,23 @@ pub fn schema() -> UpdateHandler<anyhow::Error> {
             {
                 log::warn!("Could not save Telegram display metadata: {}", error);
             }
-            config
-                .active_dialogues
-                .insert(user_id, Dialogue::new(storage, ChatId(user_id as i64)));
-            drop(_lifecycle);
-            match crate::core::record_user_activity_for_admission(&config, user_id, &generation)
-                .await
-            {
+            if widget_expired() {
+                return None;
+            }
+            // Re-reading at the next routing step could accept text sent before
+            // an asynchronous form edit reached Telegram.
+            let state = match state {
+                Some(state) => state,
+                None => {
+                    dialogue.update(State::Idle).await.ok()?;
+                    State::Idle
+                }
+            };
+            if widget_expired() {
+                return None;
+            }
+            config.active_dialogues.insert(user_id, dialogue.clone());
+            match crate::core::record_user_activity_locked(&config, user_id, &generation).await {
                 Ok(true) => {}
                 Ok(false) => return None,
                 Err(error) => {
@@ -128,9 +243,19 @@ pub fn schema() -> UpdateHandler<anyhow::Error> {
                     return None;
                 }
             }
-            Some(db::user::Admission {
-                user_id,
-                generation,
+            let widget_deadline = match widget.map(|query| ingress.take(query)) {
+                Some(WidgetArrival::Ready(deadline)) => Some(deadline),
+                Some(WidgetArrival::Expired) => return None,
+                Some(WidgetArrival::Untracked) | None => None,
+            };
+            Some(AcceptedUpdate {
+                admission: db::user::Admission {
+                    user_id,
+                    generation,
+                },
+                dialogue,
+                state,
+                widget_deadline,
             })
         },
     );
@@ -140,7 +265,9 @@ pub fn schema() -> UpdateHandler<anyhow::Error> {
         .endpoint(handlers::handle_command);
 
     // 3. Ветка Callback-запросов: обрабатывает нажатия инлайн-кнопок.
-    let callback_handler = Update::filter_callback_query().endpoint(handlers::handle_callback);
+    let callback_handler = Update::filter_callback_query()
+        .map(|accepted: AcceptedUpdate| accepted.widget_deadline)
+        .endpoint(handlers::handle_callback);
 
     let voice_handler = Update::filter_message()
         .filter(|msg: Message| msg.voice().is_some())
@@ -368,8 +495,10 @@ pub fn schema() -> UpdateHandler<anyhow::Error> {
     dptree::entry()
         .chain(private_filter)
         .chain(auth_filter)
+        .chain(dptree::map(|accepted: AcceptedUpdate| accepted.admission))
         .chain(admission_scope())
-        .enter_dialogue::<Update, InMemStorage<State>, State>()
+        .chain(dptree::map(|accepted: AcceptedUpdate| accepted.dialogue))
+        .chain(dptree::map(|accepted: AcceptedUpdate| accepted.state))
         .branch(command_handler)
         .branch(callback_handler)
         .branch(voice_handler)

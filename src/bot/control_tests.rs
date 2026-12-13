@@ -15,6 +15,7 @@ struct FakeHa {
     fail_read: AtomicBool,
     empty_history: AtomicBool,
     fail_write: AtomicBool,
+    next_write_error: Mutex<Option<anyhow::Error>>,
     fail_entity: Mutex<Option<String>>,
     stale_temperature: AtomicBool,
     pause_next_read: AtomicBool,
@@ -101,6 +102,9 @@ impl HomeAssistantClient for FakeHa {
             self.write_started.notify_one();
             self.release_write.notified().await;
         }
+        if let Some(error) = self.next_write_error.lock().unwrap().take() {
+            return Err(error);
+        }
         anyhow::ensure!(
             !self.fail_write.load(Ordering::SeqCst)
                 && self.fail_entity.lock().unwrap().as_deref() != Some(id),
@@ -178,6 +182,7 @@ async fn setup() -> anyhow::Result<(Arc<AppConfig>, Arc<FakeHa>)> {
         html_ui: Default::default(),
         db,
         ha_client: ha.clone(),
+        ha_current_states: None,
         ha_url: "http://unused.invalid".into(),
         ha_token: "unused".into(),
         root_user: 1,
@@ -195,12 +200,12 @@ async fn setup() -> anyhow::Result<(Arc<AppConfig>, Arc<FakeHa>)> {
         camera_recording_max_parallel_jobs: 4,
         camera_recording_storage_root: "unused".into(),
         camera_recording_tx,
+        camera_recording_recovery: Default::default(),
         voice_enabled: false,
         voice_stt_provider: Default::default(),
         voice_command_engine: Default::default(),
         voice_ha_pipeline_id: None,
         voice_stt_sample_rate: 16000,
-        voice_confirm_dangerous: true,
         voice_pending_ttl_s: 60,
         voice_max_audio_size_mb: 10,
         voice_max_audio_duration_s: 30,
@@ -217,7 +222,7 @@ async fn setup() -> anyhow::Result<(Arc<AppConfig>, Arc<FakeHa>)> {
         recording_sends_in_progress: DashMap::new(),
         name_aliases: DashMap::new(),
         state_aliases: DashMap::new(),
-        ui_background_cache: tokio::sync::Mutex::new(None),
+        ui_background_cache: Default::default(),
         camera_snapshot_cache: tokio::sync::Mutex::new(Default::default()),
         camera_pre_roll_registry: Arc::new(
             crate::core::camera_pre_roll::CameraPreRollRegistry::new(),
@@ -743,8 +748,19 @@ async fn heating_mode_respects_critical_confirmation_permissions_and_availabilit
     let id = confirmation_id(&review);
     assert!(review.text.contains("Выключить отопление"));
     assert!(ha.calls.lock().unwrap().is_empty());
-    open(&config, ControlPayload::ConfirmAction { id }).await?;
-    open(&config, ControlPayload::ConfirmAction { id }).await?;
+    let confirmed = open(&config, ControlPayload::ConfirmAction { id }).await?;
+    assert!(confirmed.text.contains("Команды отправлены 1 из 1"));
+    let persisted = db::ui_confirmations::get(id, 42, &config.db)
+        .await?
+        .unwrap();
+    let receipt: crate::core::action_results::ActionResult =
+        serde_json::from_str(persisted.result_json.as_deref().unwrap())?;
+    assert_eq!(receipt.outcome, crate::core::action_results::Outcome::Sent);
+    assert_eq!(receipt.targets[0].outcome, receipt.outcome);
+    db::set_user_language(42, Language::En, &config.db).await?;
+    let replay = open(&config, ControlPayload::ConfirmAction { id }).await?;
+    assert!(replay.text.contains("Commands sent: 1 of 1"));
+    db::set_user_language(42, Language::Ru, &config.db).await?;
     assert_eq!(
         *ha.calls.lock().unwrap(),
         vec![(
@@ -765,6 +781,45 @@ async fn heating_mode_respects_critical_confirmation_permissions_and_availabilit
         .contains(&Payload::Control(command.clone())));
     open(&config, command).await?;
     assert_eq!(ha.calls.lock().unwrap().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn text_heating_mode_distinguishes_sent_rejected_and_unknown() -> anyhow::Result<()> {
+    use crate::core::commands::{execute_text, CommandExecution, CommandSource};
+
+    let (config, ha) = setup().await?;
+    for (modes, fail_write, expected, calls) in [
+        (vec!["heat", "off"], false, "Команды отправлены 1 из 1", 1),
+        (vec!["heat"], false, "Команды не отправлены", 1),
+        (
+            vec!["heat", "off"],
+            true,
+            "Результат отправки не удалось определить",
+            2,
+        ),
+    ] {
+        ha.states.lock().unwrap()[0].attributes.hvac_modes =
+            Some(modes.into_iter().map(str::to_owned).collect());
+        ha.fail_write.store(fail_write, Ordering::SeqCst);
+        let result =
+            execute_text(42, false, CommandSource::Text, "выключи термостат", &config).await?;
+        let CommandExecution::Done { message, .. } = result else {
+            panic!("Expected a heating command receipt, got {result:?}");
+        };
+        assert!(message.contains(expected), "{message}");
+        assert_eq!(ha.calls.lock().unwrap().len(), calls);
+        assert!(ha
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(service, _, _)| service == "climate.set_hvac_mode"));
+    }
+    let audit = db::activity_log::list_recent(Some("device"), false, 5, &config.db).await?;
+    assert!(audit
+        .iter()
+        .any(|entry| entry.status == "ok" && entry.action == "command"));
     Ok(())
 }
 
@@ -1451,9 +1506,26 @@ pub(crate) async fn mock_telegram_edits(
     mock_telegram_responses(responses, None).await
 }
 
-async fn mock_telegram_responses(
+pub(crate) async fn mock_telegram_responses(
     responses: Vec<(u16, serde_json::Value)>,
     pause_first: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+) -> anyhow::Result<(
+    teloxide::Bot,
+    tokio::task::JoinHandle<anyhow::Result<Vec<serde_json::Value>>>,
+)> {
+    mock_telegram_responses_with_pauses(
+        responses,
+        pause_first
+            .into_iter()
+            .map(|(started, release)| (0, started, release))
+            .collect(),
+    )
+    .await
+}
+
+pub(crate) async fn mock_telegram_responses_with_pauses(
+    responses: Vec<(u16, serde_json::Value)>,
+    pauses: Vec<(usize, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 ) -> anyhow::Result<(
     teloxide::Bot,
     tokio::task::JoinHandle<anyhow::Result<Vec<serde_json::Value>>>,
@@ -1530,11 +1602,12 @@ async fn mock_telegram_responses(
             );
             parsed["method"] = request_path.into();
             requests.push(parsed);
-            if requests.len() == 1 {
-                if let Some((started, release)) = &pause_first {
-                    started.notify_one();
-                    release.notified().await;
-                }
+            if let Some((_, started, release)) = pauses
+                .iter()
+                .find(|(index, _, _)| *index + 1 == requests.len())
+            {
+                started.notify_one();
+                release.notified().await;
             }
             let body = body.to_string();
             let response = format!("HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -1543,6 +1616,152 @@ async fn mock_telegram_responses(
         Ok(requests)
     });
     Ok((teloxide::Bot::new("123:test").set_api_url(api_url), server))
+}
+
+#[tokio::test]
+async fn concurrent_group_membership_toggles_record_both_transitions() -> anyhow::Result<()> {
+    use db::action_groups::{self, ActionGroupItemsFilter};
+    use std::time::Duration;
+
+    let path = std::env::temp_dir().join(format!(
+        "ha-group-toggle-{}-{}.db",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    let pool = db::init(&path, std::path::Path::new("migrations")).await?;
+    let mut config = crate::test_support::config().await;
+    Arc::get_mut(&mut config).unwrap().db = pool.clone();
+    db::add_user(1, &pool).await?;
+    db::rooms::sync_rooms_from_ha("room", "Room", &pool).await?;
+    db::devices::sync_device("light.group", "room", "Light", "light", &pool).await?;
+    let device = sqlx::query_scalar("SELECT id FROM devices WHERE entity_id = 'light.group'")
+        .fetch_one(&pool)
+        .await?;
+    let group = action_groups::create_action_group("Lights", &pool).await?;
+    let toggle = Payload::Admin(AdminPayload::ToggleActionGroupItem {
+        group,
+        device,
+        page: 0,
+        filter: ActionGroupItemsFilter::All,
+    });
+
+    for selected in [false, true] {
+        if selected {
+            assert!(action_groups::toggle_action_group_item(group, device, &pool).await?);
+        }
+        let writer = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let start = Arc::new(tokio::sync::Barrier::new(3));
+        let submit = || {
+            let (start, toggle, config) = (start.clone(), toggle.clone(), config.clone());
+            tokio::spawn(async move {
+                start.wait().await;
+                router(toggle, 1, config).await
+            })
+        };
+        let (first, second) = (submit(), submit());
+        start.wait().await;
+        let queued = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if pool.size() as usize >= pool.num_idle() + 3 {
+                    // Both workers hold connections waiting on the test writer.
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    if pool.size() as usize >= pool.num_idle() + 3 {
+                        break;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        writer.rollback().await?;
+        queued?;
+        assert!(first.await??.alert.is_none());
+        assert!(second.await??.alert.is_none());
+        assert_eq!(
+            action_groups::list_action_group_items(group, &pool)
+                .await?
+                .len(),
+            usize::from(selected)
+        );
+    }
+
+    let actions: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM activity_log WHERE kind = 'action_group' AND status = 'ok' ORDER BY action",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        actions,
+        [
+            "action_group.add_item",
+            "action_group.add_item",
+            "action_group.remove_item",
+            "action_group.remove_item"
+        ]
+    );
+    pool.close().await;
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn classic_photo_caption_preserves_literal_backslashes_on_send_and_edit() -> anyhow::Result<()>
+{
+    let (config, _) = setup().await?;
+    let (bot, server) = mock_telegram_edits(vec![
+        (200, telegram_message(7, true)),
+        (200, telegram_message(7, true)),
+    ])
+    .await?;
+    let chat = teloxide::types::ChatId(42);
+    let view = View {
+        text: r"Имя \*свет\".into(),
+        image: Some(crate::bot::utils::UI_PLACEHOLDER_BYTES.to_vec()),
+        ..Default::default()
+    };
+    assert!(
+        crate::bot::handlers::send_new_view_inner(
+            &bot,
+            chat,
+            42,
+            view.clone(),
+            config.clone(),
+            None,
+        )
+        .await?
+    );
+    crate::bot::handlers::update_view_cancellable(
+        &bot,
+        chat,
+        teloxide::types::MessageId(7),
+        42,
+        view,
+        config,
+        None,
+    )
+    .await?;
+
+    let requests = server.await??;
+    let expected = r"Имя \\\*свет\\";
+    assert!(requests[0]["method"]
+        .as_str()
+        .unwrap()
+        .to_lowercase()
+        .contains("sendphoto"));
+    let send = requests[0]["multipart"].as_str().unwrap();
+    assert!(send.contains("name=\"parse_mode\"\r\n\r\nMarkdownV2\r\n"));
+    assert!(send.contains(expected));
+    assert!(requests[1]["method"]
+        .as_str()
+        .unwrap()
+        .to_lowercase()
+        .contains("editmessagemedia"));
+    let edit = requests[1]["multipart"].as_str().unwrap();
+    let media = edit.split("name=\"media\"\r\n\r\n").nth(1).unwrap();
+    let media: serde_json::Value = serde_json::from_str(media.lines().next().unwrap())?;
+    assert_eq!(media["parse_mode"], "MarkdownV2");
+    assert!(media["caption"].as_str().unwrap().contains(expected));
+    Ok(())
 }
 
 fn graph_update_view() -> View {
@@ -1807,6 +2026,23 @@ async fn climate_respects_reported_step_and_handles_range_and_missing_targets() 
         .collect();
     assert_eq!(directions, vec![1]);
     assert!(view.text.contains("Target temperature: 16°"));
+    ha.states.lock().unwrap()[0].attributes.temperature = Some(30.0);
+    let upper = open(
+        &config,
+        ControlPayload::DeviceControl { room: 1, device: 1 },
+    )
+    .await?;
+    let adjustments: Vec<_> = callbacks(&upper)
+        .into_iter()
+        .filter_map(|payload| match payload {
+            Payload::Control(ControlPayload::QuickAction {
+                cmd: DeviceCmd::AdjustTemp(step),
+                ..
+            }) => Some(step),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(adjustments, vec![-1]);
     {
         let mut states = ha.states.lock().unwrap();
         states[0].state = "heat_cool".into();
@@ -2205,19 +2441,60 @@ async fn archive_pages_keep_filter_on_back_and_refresh_without_revealing_denied_
 }
 
 #[tokio::test]
+async fn background_rtsp_requires_opt_in_for_the_selected_camera() -> anyhow::Result<()> {
+    let (config, _) = setup().await?;
+    let camera = camera_for_ui_tests(&config).await?;
+    sqlx::query("UPDATE cameras SET snapshot_url = 'http://unused.invalid/photo' WHERE id = ?")
+        .bind(camera)
+        .execute(&config.db)
+        .await?;
+    let root = config.root_user;
+    let key = db::settings::UI_BACKGROUND_RTSP_FALLBACK_CAMERA_ID;
+    let enable = Payload::Admin(AdminPayload::SetUiBackgroundRtspFallback {
+        camera,
+        enabled: true,
+    });
+    router(enable.clone(), root, config.clone()).await?;
+    assert_eq!(db::settings::get_i64(key, &config.db).await?, None);
+
+    let selected = router(
+        Payload::Admin(AdminPayload::SetUiBackgroundCamera {
+            camera: Some(camera),
+        }),
+        root,
+        config.clone(),
+    )
+    .await?;
+    assert!(callbacks(&selected).contains(&enable));
+    assert_eq!(db::settings::get_i64(key, &config.db).await?, None);
+    router(enable.clone(), 42, config.clone()).await?;
+    assert_eq!(db::settings::get_i64(key, &config.db).await?, None);
+
+    let enabled = router(enable, root, config.clone()).await?;
+    let disable = Payload::Admin(AdminPayload::SetUiBackgroundRtspFallback {
+        camera,
+        enabled: false,
+    });
+    assert!(callbacks(&enabled).contains(&disable));
+    assert_eq!(db::settings::get_i64(key, &config.db).await?, Some(camera));
+    router(disable, root, config.clone()).await?;
+    assert_eq!(db::settings::get_i64(key, &config.db).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
 async fn background_graph_snapshot_and_long_text_switch_back_to_camera_background(
 ) -> anyhow::Result<()> {
     let (config, ha) = setup().await?;
     let camera = camera_for_ui_tests(&config).await?;
     db::settings::set_i64(db::settings::UI_BACKGROUND_CAMERA_ID, camera, &config.db).await?;
-    *config.ui_background_cache.lock().await = Some(crate::models::UiBackgroundCache {
+    config.ui_background_cache.lock().await.cache = Some(crate::models::UiBackgroundCache {
         camera_id: camera,
         captured_at: Some(Utc::now()),
         failed_at: None,
         last_warned_at: None,
         last_error: None,
         bytes: Some(b"configured-camera-background".to_vec()),
-        refreshing: false,
     });
     crate::core::update_user_state_with_mode(
         &config,
@@ -3080,6 +3357,154 @@ async fn device_rename_form_validates_owner_state_and_updates_cache() -> anyhow:
     );
     server.abort();
     Ok(())
+}
+
+#[tokio::test]
+async fn slow_room_navigation_does_not_consume_an_unrelated_text_command() -> anyhow::Result<()> {
+    use crate::bot::{published_form_tests::dispatch, State};
+    use teloxide::dispatching::dialogue::InMemStorage;
+
+    let (config, ha) = setup().await?;
+    let storage = InMemStorage::<State>::new();
+    save_home_for_form_test(&config).await;
+    ha.pause_next_read.store(true, Ordering::SeqCst);
+    let (bot, navigation) = mock_telegram_edits(vec![form_ack()]).await?;
+    assert!(
+        dispatch(
+            &config,
+            &bot,
+            &storage,
+            form_callback(
+                9001,
+                Payload::Control(ControlPayload::RoomDetail { room: 1 })
+            ),
+        )
+        .await?
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        ha.read_started.notified(),
+    )
+    .await?;
+
+    let (bot, text) = mock_telegram_edits(vec![form_card(), form_ack()]).await?;
+    assert!(
+        dispatch(
+            &config,
+            &bot,
+            &storage,
+            form_text(9002, "выключи light.bedroom")
+        )
+        .await?
+    );
+    assert_eq!(ha.calls.lock().unwrap()[0].0, "light.turn_off");
+    assert_eq!(ha.calls.lock().unwrap()[0].1, "light.bedroom");
+    ha.release_read.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), navigation).await???;
+    tokio::time::timeout(std::time::Duration::from_secs(5), text).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn new_temperature_form_accepts_input_while_an_old_write_is_waiting() -> anyhow::Result<()> {
+    use crate::bot::{published_form_tests::dispatch, State};
+    use teloxide::dispatching::dialogue::InMemStorage;
+
+    let (config, ha) = setup().await?;
+    let storage = InMemStorage::<State>::new();
+    save_home_for_form_test(&config).await;
+    ha.pause_next_write.store(true, Ordering::SeqCst);
+    let (bot, action) = mock_telegram_edits(vec![form_ack()]).await?;
+    assert!(
+        dispatch(
+            &config,
+            &bot,
+            &storage,
+            form_callback(
+                9011,
+                Payload::Control(ControlPayload::QuickAction {
+                    room: 1,
+                    device: 3,
+                    cmd: DeviceCmd::TurnOff,
+                })
+            ),
+        )
+        .await?
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        ha.write_started.notified(),
+    )
+    .await?;
+    assert_eq!(ha.calls.lock().unwrap()[0].1, "light.bedroom");
+
+    let (bot, form) = mock_telegram_edits(vec![form_ack(), form_card()]).await?;
+    assert!(
+        dispatch(
+            &config,
+            &bot,
+            &storage,
+            form_callback(9012, Payload::TemperatureInput { room: 1, device: 1 }),
+        )
+        .await?
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), form).await???;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while config.view_updates.contains_key(&42) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert!(config.published_form_is_current(42));
+
+    let (bot, input) = mock_telegram_edits(vec![form_card()]).await?;
+    assert!(dispatch(&config, &bot, &storage, form_text(9013, "23")).await?);
+    tokio::time::timeout(std::time::Duration::from_secs(5), input).await???;
+    let writes = ha.calls.lock().unwrap().clone();
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[1].1, "climate.bedroom");
+    assert_eq!(writes[1].2["temperature"], 23.0);
+    ha.release_write.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), action).await???;
+    config.climate_controls.shutdown().await?;
+    Ok(())
+}
+
+async fn save_home_for_form_test(config: &Arc<AppConfig>) {
+    crate::core::update_user_state_with_mode(
+        config,
+        42,
+        7,
+        &Payload::Home.to_string(),
+        crate::models::UiMessageMode::Photo,
+    )
+    .await;
+}
+
+fn form_callback(id: u32, payload: Payload) -> serde_json::Value {
+    serde_json::json!({"update_id":id,"callback_query":{
+        "id":format!("callback-{id}"),"from":{"id":42,"is_bot":false,"first_name":"Owner"},
+        "chat_instance":"private","data":payload.to_string(),
+        "message":{"message_id":7,"date":1,"chat":{"id":42,"type":"private"},"text":"Control"}
+    }})
+}
+
+fn form_text(id: u32, text: &str) -> serde_json::Value {
+    serde_json::json!({"update_id":id,"message":{"message_id":id,"date":1,
+        "from":{"id":42,"is_bot":false,"first_name":"Owner"},
+        "chat":{"id":42,"type":"private"},"text":text}})
+}
+
+fn form_ack() -> (u16, serde_json::Value) {
+    (200, serde_json::json!({"ok":true,"result":true}))
+}
+
+fn form_card() -> (u16, serde_json::Value) {
+    (
+        200,
+        serde_json::json!({"ok":true,"result":{"message_id":7,"date":1,
+        "chat":{"id":42,"type":"private"},"text":"OK"}}),
+    )
 }
 
 #[tokio::test]

@@ -186,6 +186,7 @@ mod tests {
                 actions: Default::default(),
                 index: 0,
                 claimed: false,
+                page_sync_pending: false,
                 anchor: None,
                 origin,
                 origin_request: None,

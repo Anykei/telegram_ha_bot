@@ -3,14 +3,30 @@ use anyhow::{ensure, Context, Result};
 use futures_util::{stream, Stream};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{collections::VecDeque, pin::Pin, time::Duration};
+use std::{
+    collections::{HashSet, VecDeque},
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
+};
 use teloxide::{
     prelude::*,
-    stop::{mk_stop_token, StopToken},
-    types::{Update, UpdateId, UpdateKind},
+    stop::{mk_stop_token, StopFlag, StopToken},
+    types::{CallbackQuery, Update, UpdateId, UpdateKind},
     update_listeners::{StatefulListener, UpdateListener},
     ApiError, RequestError,
 };
+use tokio::time::Instant;
+use tokio_util::sync::{CancellationToken, DropGuard};
+
+#[path = "widget_ingress.rs"]
+mod ingress;
+pub(crate) use ingress::WidgetArrival;
+pub use ingress::WidgetIngress;
+
+pub(super) fn is_widget(query: &CallbackQuery) -> bool {
+    ingress::is_widget(query)
+}
 
 #[cfg(test)]
 #[path = "transport_tests.rs"]
@@ -67,10 +83,24 @@ pub async fn call(bot: &Bot, method: &str, body: Value) -> Result<Value> {
                 return Err(RequestError::Api(error).into());
             }
         }
+        if result["ok"] == false && (400..500).contains(&code) && !status.is_server_error() {
+            return Err(TelegramRequestRejected(format!("Telegram {method}: {reason}")).into());
+        }
         anyhow::bail!("Telegram {method}: {reason}");
     }
     Ok(result["result"].clone())
 }
+
+#[derive(Debug)]
+pub(super) struct TelegramRequestRejected(String);
+
+impl std::fmt::Display for TelegramRequestRejected {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TelegramRequestRejected {}
 
 fn widget_edit_error(reason: &str) -> Option<ApiError> {
     let reason = reason.to_ascii_lowercase();
@@ -128,14 +158,22 @@ pub fn normalize(raw: &Value) -> Result<Update> {
         // UpdateKind probes a borrowed &str key first. An owned Value consumes
         // that key on the failed probe, silently producing Error({}) even for
         // ordinary messages/callbacks. Borrow the JSON so the probe succeeds.
-        let update = Update::deserialize(raw).context("Invalid Telegram update")?;
+        let mut update = Update::deserialize(raw).context("Invalid Telegram update")?;
         ensure!(
             !matches!(update.kind, UpdateKind::Error(_)),
             "Unsupported or malformed Telegram update"
         );
+        if let UpdateKind::CallbackQuery(query) = &mut update.kind {
+            if ingress::widget_marker(&query.chat_instance) {
+                query.chat_instance.clear();
+            }
+        }
         return Ok(update);
     };
-    let id = q["id"].as_str().context("Missing query ID")?;
+    let id = q["id"]
+        .as_str()
+        .filter(|id| ingress::usable_query_id(id))
+        .context("Missing or invalid query ID")?;
     ensure!(
         q["inline_message_id"].is_null() && q["message_id"].as_i64().is_some_and(|id| id > 0),
         "Unsupported inline/copy widget query"
@@ -144,8 +182,14 @@ pub fn normalize(raw: &Value) -> Result<Update> {
         q.get("type").is_none_or(|kind| kind["type"] == "data"),
         "Unsupported widget query type"
     );
+    ensure!(
+        q["data"]
+            .as_str()
+            .is_some_and(|data| !data.is_empty() && data.len() <= 64),
+        "Missing or invalid widget query data"
+    );
     let callback=serde_json::from_value(json!({
-        "id":format!("html:{id}"),"from":q["from"],"chat_instance":"html-transport",
+        "id":format!("html:{id}"),"from":q["from"],"chat_instance":ingress::WIDGET_TRANSPORT,
         "data":q["data"],"message":{"message_id":q["message_id"],"date":1,"chat":q["chat"],"text":"HTML"}
     })).context("Invalid widget query")?;
     Ok(Update {
@@ -163,97 +207,145 @@ type Updates = Pin<Box<dyn Stream<Item = Result<Update>> + Send>>;
 struct ListenerState {
     updates: Updates,
     stop: StopToken,
+    _watchdogs: DropGuard,
 }
 fn as_stream(state: &mut ListenerState) -> &mut Updates {
     &mut state.updates
 }
-pub fn listener(
+
+struct PollState<R> {
     bot: Bot,
-    on_widget_updates_rejected: impl FnOnce() + Send + 'static,
-) -> impl UpdateListener<Err = anyhow::Error> {
-    let (stop, flag) = mk_stop_token();
-    let updates = stream::unfold(
-        (
-            bot,
-            0_i64,
-            VecDeque::<Value>::new(),
-            flag,
-            Some(on_widget_updates_rejected),
-        ),
-        |(bot, mut offset, mut pending, mut stop_flag, mut on_rejection)| async move {
-            loop {
-                if stop_flag.is_stopped() {
-                    return None;
+    ingress: Arc<WidgetIngress>,
+    offset: i64,
+    pending: VecDeque<Update>,
+    stop: StopFlag,
+    watchdog_stop: CancellationToken,
+    on_rejection: Option<R>,
+}
+
+impl<R> PollState<R> {
+    fn normalize_batch(&mut self, values: Vec<Value>, received_at: Instant) {
+        self.ingress.prune(received_at);
+        let previous_offset = self.offset;
+        let mut seen = HashSet::new();
+        for raw in values {
+            if let Some(id) = raw["update_id"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+            {
+                if i64::from(id) < previous_offset || !seen.insert(id) {
+                    continue;
                 }
-                if let Some(raw) = pending.pop_front() {
-                    if let Some(id) = raw["update_id"]
-                        .as_u64()
-                        .and_then(|id| u32::try_from(id).ok())
-                    {
-                        offset = i64::from(id) + 1;
-                    }
-                    match normalize(&raw) {
-                        Ok(update) => {
-                            return Some((
-                                Ok(update),
-                                (bot, offset, pending, stop_flag, on_rejection),
-                            ))
+                self.offset = self.offset.max(i64::from(id) + 1);
+            }
+            match normalize(&raw) {
+                Ok(mut update) => {
+                    if raw.get("widget_query").is_some() {
+                        if !crate::bot::is_verified_private_update(&update) {
+                            self.deny_widget(&raw, received_at);
+                            continue;
                         }
-                        Err(_) => {
-                            // Log envelope fields only: message bodies, callback data,
-                            // and user details must not end up in diagnostics.
-                            let fields = raw
-                                .as_object()
-                                .map(|object| object.keys().map(String::as_str).collect::<Vec<_>>())
-                                .unwrap_or_default();
-                            log::warn!(
-                                "Skipping unsupported or malformed Telegram update: id={:?}, fields={:?}",
-                                raw["update_id"].as_u64(),
-                                fields
-                            );
-                            if let Some(id) = raw["widget_query"]["id"].as_str() {
-                                let _ = call(
-                                    &bot,
-                                    "answerWidgetQuery",
-                                    json!({"widget_query_id":id,"data":"{\"denied\":true}"}),
-                                )
-                                .await;
-                            }
+                        let UpdateKind::CallbackQuery(query) = &mut update.kind else {
+                            continue;
+                        };
+                        if !self
+                            .ingress
+                            .arm(&self.bot, query, received_at, &self.watchdog_stop)
+                        {
                             continue;
                         }
                     }
+                    self.pending.push_back(update);
                 }
-                let allowed_updates: &[&str] = if on_rejection.is_some() {
+                Err(_) => {
+                    // Report envelope fields only, excluding callback data and names.
+                    let fields = raw
+                        .as_object()
+                        .map(|object| object.keys().map(String::as_str).collect::<Vec<_>>())
+                        .unwrap_or_default();
+                    log::warn!(
+                        "Skipping unsupported or malformed Telegram update: id={:?}, fields={:?}",
+                        raw["update_id"].as_u64(),
+                        fields
+                    );
+                    self.deny_widget(&raw, received_at);
+                }
+            }
+        }
+    }
+
+    fn deny_widget(&self, raw: &Value, received_at: Instant) {
+        if let Some(id) = raw["widget_query"]["id"].as_str() {
+            self.ingress
+                .deny(&self.bot, id, received_at, &self.watchdog_stop);
+        }
+    }
+}
+
+pub fn listener(
+    bot: Bot,
+    ingress: Arc<WidgetIngress>,
+    on_widget_updates_rejected: impl FnOnce() + Send + 'static,
+) -> impl UpdateListener<Err = anyhow::Error> {
+    let (stop, stop_flag) = mk_stop_token();
+    let watchdog_stop = CancellationToken::new();
+    let watchdogs = watchdog_stop.clone().drop_guard();
+    let updates = stream::unfold(
+        PollState {
+            bot,
+            ingress,
+            offset: 0,
+            pending: VecDeque::new(),
+            stop: stop_flag,
+            watchdog_stop,
+            on_rejection: Some(on_widget_updates_rejected),
+        },
+        |mut state| async move {
+            loop {
+                if state.stop.is_stopped() {
+                    state.watchdog_stop.cancel();
+                    return None;
+                }
+                if let Some(update) = state.pending.pop_front() {
+                    return Some((Ok(update), state));
+                }
+                let allowed_updates: &[&str] = if state.on_rejection.is_some() {
                     &["message", "callback_query", "widget_query"]
                 } else {
                     &["message", "callback_query"]
                 };
                 let result = tokio::select! {
-                    _=&mut stop_flag=>return None,
-                    result=call(&bot,"getUpdates",json!({"offset":offset,"timeout":25,"allowed_updates":allowed_updates}))=>result,
+                    _ = &mut state.stop => { state.watchdog_stop.cancel(); return None; }
+                    result = call(&state.bot,"getUpdates",json!({"offset":state.offset,"timeout":25,"allowed_updates":allowed_updates})) => result,
                 };
                 match result {
-                    Ok(updates) => {
-                        if let Some(values) = updates.as_array() {
-                            pending.extend(values.iter().cloned());
-                        } else {
-                            return Some((
-                                Err(anyhow::anyhow!("Invalid Telegram updates")),
-                                (bot, offset, pending, stop_flag, on_rejection),
-                            ));
-                        }
+                    // Arm every widget before yielding the first update. The
+                    // dispatcher may stop polling while a chat queue is full.
+                    Ok(Value::Array(values)) => state.normalize_batch(values, Instant::now()),
+                    Ok(_) => {
+                        return Some((Err(anyhow::anyhow!("Invalid Telegram updates")), state))
                     }
                     Err(error) => {
-                        if let Some(on_rejection) =
-                            on_rejection.take_if(|_| error.is::<WidgetUpdatesUnsupported>())
+                        if let Some(on_rejection) = state
+                            .on_rejection
+                            .take_if(|_| error.is::<WidgetUpdatesUnsupported>())
                         {
                             log::warn!("{error}; continuing polling with Telegram buttons");
                             on_rejection();
                             // The failed request did not yield updates. Keep the last offset.
                             continue;
                         }
-                        tokio::select! {_=&mut stop_flag=>return None,_=tokio::time::sleep(Duration::from_secs(2))=>{}}
-                        return Some((Err(error), (bot, offset, pending, stop_flag, on_rejection)));
+                        let delay = match error.downcast_ref::<RequestError>() {
+                            Some(RequestError::RetryAfter(retry_after)) => {
+                                Duration::from_secs(u64::from(retry_after.seconds()))
+                            }
+                            _ => Duration::from_secs(2),
+                        };
+                        tokio::select! {
+                            _ = &mut state.stop => { state.watchdog_stop.cancel(); return None; }
+                            _ = tokio::time::sleep(delay) => {},
+                        }
+                        return Some((Err(error), state));
                     }
                 }
             }
@@ -264,6 +356,7 @@ pub fn listener(
         ListenerState {
             updates: Box::pin(updates),
             stop,
+            _watchdogs: watchdogs,
         },
         as_stream,
         |state: &mut ListenerState| state.stop.clone(),

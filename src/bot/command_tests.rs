@@ -8,6 +8,9 @@ mod critical_claim;
 #[path = "group_dispatch_tests.rs"]
 mod group_dispatch;
 
+#[path = "voice_confirmation_tests.rs"]
+mod voice_confirmation;
+
 async fn second_light(config: &Arc<AppConfig>, ha: &FakeHa) -> anyhow::Result<()> {
     db::devices::sync_device("light.second", "bedroom", "Свет", "light", &config.db).await?;
     db::subscriptions::toggle_hidden("light.second", &config.db).await?;
@@ -309,6 +312,28 @@ async fn readonly_camera_ambiguity_preserves_video_duration_and_engine() -> anyh
 }
 
 #[tokio::test]
+async fn local_commands_with_distinct_targets_require_confirmation() -> anyhow::Result<()> {
+    for source in [CommandSource::Text, CommandSource::Voice] {
+        let (config, ha) = setup().await?;
+        second_light(&config, &ha).await?;
+        let text = "выключи light.bedroom и light.second";
+        let execution = match source {
+            CommandSource::Text => commands::execute_text(42, false, source, text, &config).await?,
+            CommandSource::Voice => commands::execute_voice_text(42, false, text, &config).await?,
+        };
+        let CommandExecution::NeedsConfirmation { pending_id } = execution else {
+            panic!("Two devices must require confirmation for {source:?}: {execution:?}");
+        };
+        assert!(ha.calls.lock().unwrap().is_empty());
+        commands::confirm_pending(42, false, pending_id, &config).await?;
+        let calls = ha.calls.lock().unwrap();
+        let entities = calls.iter().map(|call| call.1.as_str()).collect::<Vec<_>>();
+        assert_eq!(entities, ["light.bedroom", "light.second"]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn multi_target_clarification_executes_nothing_until_all_parts_resolve() -> anyhow::Result<()>
 {
     let (config, ha) = setup().await?;
@@ -334,6 +359,14 @@ async fn multi_target_clarification_executes_nothing_until_all_parts_resolve() -
         panic!();
     };
     assert!(ha.calls.lock().unwrap().is_empty());
+    let review = router(
+        Payload::Command(CommandPayload::Result { id: pending_id }),
+        42,
+        config.clone(),
+    )
+    .await?;
+    assert!(review.text.contains("• Свет"));
+    assert!(review.text.contains("• Стол"));
     commands::confirm_pending(42, false, pending_id, &config).await?;
     assert_eq!(ha.calls.lock().unwrap().len(), 2);
     assert!(ha
@@ -342,6 +375,108 @@ async fn multi_target_clarification_executes_nothing_until_all_parts_resolve() -
         .unwrap()
         .iter()
         .any(|call| call.1 == "switch.desk"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_confirmation_lists_only_currently_authorized_active_targets() -> anyhow::Result<()>
+{
+    let (config, ha) = setup().await?;
+    second_light(&config, &ha).await?;
+    db::devices::set_manual_alias(3, "Люстра", &config.db).await?;
+    db::devices::toggle_device_critical(3, &config.db).await?;
+    let CommandExecution::NeedsConfirmation { pending_id } = commands::execute_text(
+        42,
+        false,
+        CommandSource::Text,
+        "выключи light.bedroom и light.second",
+        &config,
+    )
+    .await?
+    else {
+        panic!("Expected an explicit confirmation");
+    };
+    let route = Payload::Command(CommandPayload::Result { id: pending_id });
+    let review = router(route.clone(), 42, config.clone()).await?;
+    assert!(review.text.contains("⚠ Люстра"));
+    assert!(review.text.contains("• Свет"));
+    assert_eq!(review.displayed_resources.len(), 2);
+
+    db::devices::set_manual_alias(3, "Новая люстра", &config.db).await?;
+    let review = router(route.clone(), 42, config.clone()).await?;
+    assert!(review.text.contains("⚠ Новая люстра"));
+    assert!(!review.text.contains("⚠ Люстра"));
+
+    db::access::set_device_access(42, "light.bedroom", false, true, &config.db).await?;
+    let review = router(route, 42, config.clone()).await?;
+    assert!(!review.text.contains("Новая люстра"));
+    assert!(review.text.contains("• Свет"));
+    assert!(review.text.contains("Сейчас недоступно целей: 1"));
+    assert!(matches!(
+        review.displayed_resources.as_slice(),
+        [crate::core::types::DisplaySource::Device { entity_id, .. }] if entity_id == "light.second"
+    ));
+    assert!(ha.calls.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn long_pending_confirmation_keeps_its_classic_pager() -> anyhow::Result<()> {
+    let (config, ha) = setup().await?;
+    sqlx::query(
+        "WITH RECURSIVE targets(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM targets WHERE n < 64)
+         INSERT INTO devices (id, room_id, entity_id, alias, device_domain)
+         SELECT 1000+n, (SELECT id FROM rooms WHERE area = 'bedroom'),
+                printf('light.review%d', n), printf('Device %03d %064d', n, n), 'light'
+         FROM targets",
+    )
+    .execute(&config.db)
+    .await?;
+    let intent = commands::CommandIntent::MultiDeviceAction {
+        device_ids: (1001..=1064).collect(),
+        action: commands::SerializableDeviceAction::TurnOn,
+    };
+    let id = db::pending_commands::create(
+        42,
+        db::pending_commands::PendingCommandSource::Text,
+        "test",
+        &serde_json::to_string(&intent)?,
+        None,
+        chrono::Utc::now() + chrono::Duration::minutes(1),
+        &config.db,
+    )
+    .await?;
+    let first = router(
+        Payload::Command(CommandPayload::Result { id }),
+        42,
+        config.clone(),
+    )
+    .await?;
+    let Payload::TextPage { screen, page: 0 } = first.payload else {
+        panic!("Long confirmation must start on the first text page");
+    };
+    let second = router(Payload::TextPage { screen, page: 1 }, 42, config).await?;
+    assert!(first.text.contains("light.review1"));
+    assert!(second.text.contains("light.review64"));
+    assert!(ha.calls.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn clarification_resolving_to_the_same_device_dispatches_only_once() -> anyhow::Result<()> {
+    let (config, ha) = setup().await?;
+    second_light(&config, &ha).await?;
+    let CommandExecution::NeedsChoice { choice_id } =
+        commands::execute_voice_text(42, false, "выключи light.bedroom и свет", &config).await?
+    else {
+        panic!("Expected a choice for the ambiguous name");
+    };
+    assert!(ha.calls.lock().unwrap().is_empty());
+    let result = commands::choose_target(42, choice_id, 3, &config).await?;
+    assert!(matches!(result, CommandExecution::Done { .. }));
+    let calls = ha.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1, "light.bedroom");
     Ok(())
 }
 
@@ -820,6 +955,39 @@ async fn thirty_group_renders_reuse_pending_and_expiry_cleanup_cannot_replay_old
 }
 
 #[tokio::test]
+async fn voice_cancellation_after_the_ha_state_read_skips_the_service_call() -> anyhow::Result<()> {
+    let (config, ha) = setup().await?;
+    ha.pause_next_read.store(true, Ordering::SeqCst);
+    let token = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn({
+        let token = token.clone();
+        async move {
+            let dispatch = commands::VoiceDispatch::new(&token);
+            let result = commands::execute_voice_text_with_dispatch(
+                42,
+                false,
+                "выключи люстру",
+                &config,
+                Some(&dispatch),
+            )
+            .await?;
+            assert!(!dispatch.attempted());
+            anyhow::Ok(result)
+        }
+    });
+    let deadline = std::time::Duration::from_secs(3);
+    tokio::time::timeout(deadline, ha.read_started.notified()).await?;
+    token.cancel();
+    ha.release_read.notify_one();
+    let result = tokio::time::timeout(deadline, task).await???;
+    assert!(
+        matches!(result, CommandExecution::Done { message, .. } if message.contains("Отменено до отправки"))
+    );
+    assert!(ha.calls.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn full_voice_errors_after_dispatch_never_fall_back_to_local_write() -> anyhow::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     for response in [
@@ -853,6 +1021,69 @@ async fn full_voice_errors_after_dispatch_never_fall_back_to_local_write() -> an
 }
 
 #[tokio::test]
+async fn full_voice_rechecks_policy_and_admission_before_post() -> anyhow::Result<()> {
+    use std::time::Duration;
+
+    for revocation in ["voice", "readonly", "admission"] {
+        let (mut config, ha) = setup().await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let cfg = Arc::get_mut(&mut config).unwrap();
+        cfg.ha_url = format!("http://{}", listener.local_addr()?);
+        cfg.voice_command_engine = crate::options::VoiceCommandEngine::HaConversationFull;
+
+        let choice = db::command_choices::create(42, "{}", &config.db).await?;
+        let dispatch = config.runtime_status.write().await;
+        let task = tokio::spawn({
+            let config = config.clone();
+            async move {
+                commands::execute_voice_text(42, false, "выключи люстру", &config).await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if db::command_choices::get(choice, 42, &config.db)
+                    .await?
+                    .is_some_and(|choice| choice.status == "cancelled")
+                {
+                    return anyhow::Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await??;
+        match revocation {
+            "voice" => assert!(!db::access::toggle_user_voice_access(42, &config.db).await?),
+            "readonly" => {
+                sqlx::query("INSERT INTO user_profiles(user_id, voice_command_engine) VALUES (42, 'ha_conversation_readonly') ON CONFLICT(user_id) DO UPDATE SET voice_command_engine = excluded.voice_command_engine")
+                    .execute(&config.db)
+                    .await?;
+            }
+            "admission" => {
+                db::delete_user(42, &config.db).await?;
+                db::add_user(42, &config.db).await?;
+            }
+            _ => unreachable!(),
+        }
+        drop(dispatch);
+
+        let result = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::select! {
+                accepted = listener.accept() => panic!("Conversation POST reached HA after {revocation} changed: {accepted:?}"),
+                result = task => result?,
+            }
+        })
+        .await??;
+        assert!(
+            matches!(result, CommandExecution::Done { message, .. }
+            if message.contains("Команда не отправлена")),
+            "{revocation}"
+        );
+        assert!(ha.calls.lock().unwrap().is_empty(), "{revocation}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn full_voice_connect_failure_keeps_local_fallback() -> anyhow::Result<()> {
     let (mut config, ha) = setup().await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -875,8 +1106,7 @@ async fn bulk_light_scope_is_frozen_and_confirmation_cannot_be_disabled() -> any
         (CommandSource::Text, "выключи весь свет на кухне"),
         (CommandSource::Voice, "turn off all lights in kitchen"),
     ] {
-        let (mut config, ha) = setup().await?;
-        Arc::get_mut(&mut config).unwrap().voice_confirm_dangerous = false;
+        let (config, ha) = setup().await?;
         db::rooms::sync_rooms_from_ha("kitchen", "Кухня", &config.db).await?;
         db::devices::sync_device("light.kitchen", "kitchen", "Кухня", "light", &config.db).await?;
         db::subscriptions::toggle_hidden("light.kitchen", &config.db).await?;
@@ -1145,8 +1375,7 @@ async fn literal_location_aliases_keep_existing_choice_semantics_without_bulk_pr
 #[tokio::test]
 async fn explicit_bulk_grammar_overrides_literal_names_and_preserves_complete_room_names(
 ) -> anyhow::Result<()> {
-    let (mut config, ha) = setup().await?;
-    Arc::get_mut(&mut config).unwrap().voice_confirm_dangerous = false;
+    let (config, ha) = setup().await?;
     db::rooms::sync_rooms_from_ha("living_room", "Living room", &config.db).await?;
     db::devices::sync_device("light.living", "living_room", "Other", "light", &config.db).await?;
     db::subscriptions::toggle_hidden("light.living", &config.db).await?;

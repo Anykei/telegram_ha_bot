@@ -200,7 +200,7 @@ pub async fn execute_action_group(
     actor: ActionActor,
     config: Arc<AppConfig>,
 ) -> Result<ActionExecutionResult> {
-    execute_action_group_with_targets(group_id, command, actor, config, None, None).await
+    execute_action_group_with_targets(group_id, command, actor, config, None, &[], None).await
 }
 
 pub(crate) async fn execute_action_group_with_targets(
@@ -209,6 +209,7 @@ pub(crate) async fn execute_action_group_with_targets(
     actor: ActionActor,
     config: Arc<AppConfig>,
     approved_targets: Option<&[i64]>,
+    approved_identities: &[(i64, String)],
     approved_critical_targets: Option<&[super::devices::CriticalConsent]>,
 ) -> Result<ActionExecutionResult> {
     // Interactive callers must explicitly carry the approved critical targets.
@@ -267,6 +268,25 @@ pub(crate) async fn execute_action_group_with_targets(
         );
     }
 
+    // Older persisted reviews may have only device IDs. Every execution
+    // captures identities now, and newer reviews also bind the reviewed entities.
+    if !approved_identities.is_empty() {
+        let mut current = targets
+            .iter()
+            .map(|target| (target.device_id, target.entity_id.as_str()))
+            .collect::<Vec<_>>();
+        let mut approved = approved_identities
+            .iter()
+            .map(|(id, entity)| (*id, entity.as_str()))
+            .collect::<Vec<_>>();
+        current.sort_unstable();
+        approved.sort_unstable();
+        ensure!(
+            current == approved,
+            "Устройства группы изменились. Откройте группу заново."
+        );
+    }
+
     let service = match command {
         db::action_groups::ActionGroupCommand::Toggle => {
             let entity_ids = targets
@@ -286,100 +306,80 @@ pub(crate) async fn execute_action_group_with_targets(
     let mut succeeded = 0usize;
     let mut failed = Vec::new();
     let mut outcomes = Vec::new();
+    let action = if service == db::action_groups::COMMAND_TURN_ON {
+        super::devices::DeviceAction::TurnOn
+    } else {
+        super::devices::DeviceAction::TurnOff
+    };
     for target in &targets {
-        if let Some((user, generation)) = &admission {
-            if !db::user::admission_is_current(*user, generation, &config.db).await?
-                || !db::access::can_control_device(*user, is_admin, target.device_id, &config.db)
-                    .await?
-            {
-                let outcome = TargetResult::new(
-                    TargetKind::Device,
-                    target.device_id,
-                    Outcome::Failed,
-                    Some("Access revoked / Доступ отозван"),
+        let local_check = async {
+            if let Some((user, generation)) = &admission {
+                if !db::user::admission_is_current(*user, generation, &config.db).await?
+                    || !db::access::can_control_device(*user, is_admin, target.device_id, &config.db)
+                        .await?
+                {
+                    return Ok(Some("Access revoked / Доступ отозван"));
+                }
+            }
+            if config.runtime_status.read().await.shutdown_requested_at.is_some() {
+                return Ok(Some("Application is stopping; command was not sent"));
+            }
+            if let Some(approved) = approved_critical_targets {
+                let consent = approved.iter().find(|scope| scope.targets_device(target.device_id));
+                if let Err(error) = super::devices::validate_critical_consent(
+                    &config.db, target.device_id, &target.entity_id, &action, consent,
+                ).await {
+                    if error.is::<super::devices::CriticalConsentRequired>()
+                        || error.is::<super::devices::DeviceTargetChanged>()
+                    {
+                        return Ok(Some("Critical status changed; review the group again / Критичность изменилась; подтвердите группу заново"));
+                    }
+                    return Err(error);
+                }
+            }
+            // A previous HA request may outlast edits to the selected targets.
+            if !db::action_groups::member_dispatch_allowed(group_id, is_admin, target, &config.db).await? {
+                return Ok(Some("Group membership, access or device changed / Группа, доступ или устройство изменились"));
+            }
+            Ok(None)
+        }.await;
+        let skipped = match local_check {
+            Ok(reason) => reason,
+            Err(_) => {
+                log::warn!(
+                    "Group {group_id}: could not validate device {} before dispatch",
+                    target.device_id
                 );
-                failed.push(outcome.clone());
-                outcomes.push(outcome);
-                continue;
+                Some("Could not validate target before dispatch / Не удалось проверить цель перед отправкой")
             }
-        }
-        if config
-            .runtime_status
-            .read()
-            .await
-            .shutdown_requested_at
-            .is_some()
-        {
-            let outcome = TargetResult::new(
+        };
+        let outcome = if let Some(reason) = skipped {
+            TargetResult::new(
                 TargetKind::Device,
                 target.device_id,
                 Outcome::Failed,
-                Some("Application is stopping; command was not sent"),
-            );
-            failed.push(outcome.clone());
-            outcomes.push(outcome);
-            continue;
-        }
-        if let Some(approved) = approved_critical_targets {
-            let action = if service == db::action_groups::COMMAND_TURN_ON {
-                super::devices::DeviceAction::TurnOn
-            } else {
-                super::devices::DeviceAction::TurnOff
-            };
-            let consent = approved
-                .iter()
-                .find(|scope| scope.targets_device(target.device_id));
-            if super::devices::validate_critical_consent(
-                &config.db,
-                target.device_id,
-                &target.entity_id,
-                &action,
-                consent,
+                Some(reason),
             )
-            .await
-            .is_err()
+        } else {
+            match config
+                .ha_client
+                .call_service(&target.device_domain, service, &target.entity_id)
+                .await
             {
-                let outcome = TargetResult::new(TargetKind::Device, target.device_id, Outcome::Failed,
-                    Some("Critical status changed; review the group again / Критичность изменилась; подтвердите группу заново"));
-                failed.push(outcome.clone());
-                outcomes.push(outcome);
-                continue;
+                Ok(()) => {
+                    TargetResult::new(TargetKind::Device, target.device_id, Outcome::Sent, None)
+                }
+                Err(error) => {
+                    super::action_results::send_error(TargetKind::Device, target.device_id, &error)
+                }
             }
-        }
-        // A group's policy may change while a previous member or Toggle's
-        // state read is awaiting HA. Keep this check at the dispatch boundary.
-        if !group_dispatch_allowed(group_id, is_admin, &config.db).await? {
-            let outcome = TargetResult::new(
-                TargetKind::Device,
-                target.device_id,
-                Outcome::Failed,
-                Some("Group removed, paused or access revoked / Группа удалена, приостановлена или доступ отозван"),
-            );
+        };
+        if outcome.outcome == Outcome::Sent {
+            succeeded += 1;
+        } else {
             failed.push(outcome.clone());
-            outcomes.push(outcome);
-            continue;
         }
-        match config
-            .ha_client
-            .call_service(&target.device_domain, service, &target.entity_id)
-            .await
-        {
-            Ok(()) => {
-                succeeded += 1;
-                outcomes.push(TargetResult::new(
-                    TargetKind::Device,
-                    target.device_id,
-                    Outcome::Sent,
-                    None,
-                ));
-            }
-            Err(error) => {
-                let outcome =
-                    super::action_results::send_error(TargetKind::Device, target.device_id, &error);
-                failed.push(outcome.clone());
-                outcomes.push(outcome);
-            }
-        }
+        outcomes.push(outcome);
     }
 
     let result = ActionExecutionResult {
@@ -875,6 +875,7 @@ mod tests {
         Arc::new(AppConfig {
             html_ui: Default::default(),
             ha_client: Arc::new(FakeHaClient { calls }),
+            ha_current_states: None,
             ha_url: "http://ha".to_string(),
             ha_token: "token".to_string(),
             db,
@@ -893,12 +894,12 @@ mod tests {
             camera_recording_max_parallel_jobs: 4,
             camera_recording_storage_root: "data/recordings".to_string(),
             camera_recording_tx: recording_tx,
+            camera_recording_recovery: Default::default(),
             voice_enabled: false,
             voice_stt_provider: VoiceSttProvider::HaPipeline,
             voice_command_engine: VoiceCommandEngine::LocalParser,
             voice_ha_pipeline_id: None,
             voice_stt_sample_rate: 16_000,
-            voice_confirm_dangerous: true,
             voice_pending_ttl_s: 60,
             voice_max_audio_size_mb: 10,
             voice_max_audio_duration_s: 30,
@@ -915,7 +916,7 @@ mod tests {
             recording_sends_in_progress: DashMap::new(),
             name_aliases: DashMap::new(),
             state_aliases: DashMap::new(),
-            ui_background_cache: tokio::sync::Mutex::new(None),
+            ui_background_cache: Default::default(),
             camera_snapshot_cache: tokio::sync::Mutex::new(HashMap::new()),
             camera_pre_roll_registry: Arc::new(
                 crate::core::camera_pre_roll::CameraPreRollRegistry::new(),

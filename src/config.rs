@@ -1,7 +1,7 @@
 use anyhow::{ensure, Result};
-use log::{info, warn};
+use log::info;
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct EnvPaths {
     pub options: PathBuf,
@@ -54,23 +54,27 @@ impl EnvPaths {
         info!("📄 Options: {:?}", self.options);
         info!("🗄 Database: {:?}", self.database);
         info!("🛠 Migration: {:?}", self.migrations);
-        info!("🔗 HA URL: {}", self.ha_url);
+        let ha_mock = self.ha_url == "mock://home-assistant";
+        info!("🔗 HA mode: {}", if ha_mock { "mock" } else { "live" });
 
         ensure!(
-            self.ha_url == "mock://home-assistant" || !self.ha_token.is_empty(),
+            ha_mock || !self.ha_token.is_empty(),
             "Critical Error: HA_TOKEN not set!"
         );
 
-        if !self.migrations.exists() {
-            warn!("⚠️ Folder migration not found {:?}", self.migrations);
-        }
+        validate_migrations_directory(&self.migrations)?;
 
         Ok(self)
     }
+}
 
-    pub fn db_url(&self) -> String {
-        format!("sqlite://{}", self.database.to_string_lossy())
-    }
+pub(crate) fn validate_migrations_directory(path: &Path) -> Result<()> {
+    ensure!(
+        path.is_dir(),
+        "MIGRATIONS_PATH must point to an existing directory: {}",
+        path.display()
+    );
+    Ok(())
 }
 
 #[cfg(test)]

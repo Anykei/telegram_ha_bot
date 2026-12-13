@@ -3,6 +3,7 @@ use sqlx::SqlitePool;
 
 pub const UI_BACKGROUND_CAMERA_ID: &str = "ui_background_camera_id";
 pub const UI_BACKGROUND_REFRESH_S: &str = "ui_background_refresh_s";
+pub const UI_BACKGROUND_RTSP_FALLBACK_CAMERA_ID: &str = "ui_background_rtsp_fallback_camera_id";
 #[allow(dead_code)]
 pub const CAMERA_RECORDING_DEFAULT_TAIL_SECONDS: &str = "camera_recording_default_tail_seconds";
 #[allow(dead_code)]

@@ -439,6 +439,8 @@ pub enum CommandPayload {
     Choose { id: i64, target: i64 },
     CancelChoice { id: i64 },
     Result { id: i64 },
+    // Append to preserve existing postcard callback encodings.
+    ConfirmReviewed { id: i64, scope: [u8; 16] },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -1061,6 +1063,10 @@ pub enum AdminPayload {
         camera: i64,
         enabled: bool,
     },
+    SetUiBackgroundRtspFallback {
+        camera: i64,
+        enabled: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
@@ -1179,6 +1185,7 @@ fn legacy_admin_mutation(payload: &AdminPayload) -> bool {
             | AdminPayload::CycleRecordingStorageQuota { .. }
             | AdminPayload::SetUiBackgroundCamera { .. }
             | AdminPayload::CycleUiBackgroundInterval
+            | AdminPayload::SetUiBackgroundRtspFallback { .. }
             | AdminPayload::CycleUserRole { .. }
             | AdminPayload::CycleUserLanguage { .. }
             | AdminPayload::ResetUserAccess { .. }
@@ -1312,6 +1319,7 @@ impl Payload {
             }
             Self::Command(
                 CommandPayload::Confirm { id }
+                | CommandPayload::ConfirmReviewed { id, .. }
                 | CommandPayload::Cancel { id }
                 | CommandPayload::Result { id },
             ) => Self::Command(CommandPayload::Result { id: *id }),
@@ -1535,6 +1543,7 @@ pub async fn router(
             Payload::Command(
                 CommandPayload::Result { id }
                 | CommandPayload::Confirm { id }
+                | CommandPayload::ConfirmReviewed { id, .. }
                 | CommandPayload::Cancel { id },
             ) => super::command_choices::result(&ctx, id).await?,
             Payload::Admin(sub_payload) => router_admin(ctx, sub_payload).await?,
@@ -1995,9 +2004,17 @@ async fn router_control_inner(ctx: RenderContext, payload: ControlPayload) -> an
                     view.notice = Some(t(lang, "control.sent").into());
                     Ok(view)
                 }
-                InteractionResult::RequiresDetail => Ok(
-                    super::screens::control::device_control::render(ctx, room, device, cmd).await?,
-                ),
+                result @ (InteractionResult::ProcessedWithDetail
+                | InteractionResult::RequiresDetail) => {
+                    let lang = ctx.lang;
+                    let mut view =
+                        super::screens::control::device_control::render(ctx, room, device, cmd)
+                            .await?;
+                    if matches!(result, InteractionResult::ProcessedWithDetail) {
+                        view.notice = Some(t(lang, "control.sent").into());
+                    }
+                    Ok(view)
+                }
                 InteractionResult::RequiresInput(intent) => {
                     let state = State::from_intent(intent, device, room);
                     let mut view = super::screens::control::sensor_view::render_manual_input(
@@ -2016,7 +2033,9 @@ async fn router_control_inner(ctx: RenderContext, payload: ControlPayload) -> an
                     );
                     Ok(view)
                 }
-                InteractionResult::Error { error } => Err(anyhow::anyhow!(error)),
+                InteractionResult::Rejected { error } | InteractionResult::Error { error } => {
+                    Err(anyhow::anyhow!(error))
+                }
             }
         }
     }
@@ -4571,6 +4590,19 @@ async fn router_admin_inner(mut ctx: RenderContext, payload: AdminPayload) -> an
             ));
             Ok(view)
         }
+        AdminPayload::SetUiBackgroundRtspFallback { camera, enabled } => {
+            let selected = crate::core::ui_background::selected_camera_id(&ctx.config).await;
+            if selected == Some(camera) {
+                let key = db::settings::UI_BACKGROUND_RTSP_FALLBACK_CAMERA_ID;
+                if enabled {
+                    db::settings::set_i64(key, camera, &ctx.config.db).await?;
+                } else {
+                    db::settings::delete(key, &ctx.config.db).await?;
+                }
+                crate::core::ui_background::clear(&ctx.config).await;
+            }
+            super::screens::admin::list_actions::render_ui_background(ctx).await
+        }
         AdminPayload::UserProfile { id } => {
             Ok(super::screens::admin::list_actions::render_user_profile(ctx, id).await?)
         }
@@ -5447,6 +5479,10 @@ mod tests {
             Payload::Command(CommandPayload::Choose { id: 1, target: 2 }),
             Payload::Command(CommandPayload::CancelChoice { id: 1 }),
             Payload::Command(CommandPayload::Result { id: 1 }),
+            Payload::Command(CommandPayload::ConfirmReviewed {
+                id: i64::MAX,
+                scope: [u8::MAX; 16],
+            }),
         ];
 
         payloads.push(Payload::Help);
@@ -5688,6 +5724,10 @@ mod tests {
             AdminPayload::SetUiBackgroundCamera { camera: None },
             AdminPayload::SetUiBackgroundCamera { camera: Some(2) },
             AdminPayload::CycleUiBackgroundInterval,
+            AdminPayload::SetUiBackgroundRtspFallback {
+                camera: 2,
+                enabled: true,
+            },
             AdminPayload::UserProfile { id: 9 },
             AdminPayload::CycleUserRole { id: 9 },
             AdminPayload::CycleUserLanguage { id: 9 },
@@ -6082,6 +6122,7 @@ mod tests {
     fn command_route_name(payload: &CommandPayload) -> &'static str {
         match payload {
             CommandPayload::Confirm { .. } => "CommandPayload::Confirm",
+            CommandPayload::ConfirmReviewed { .. } => "CommandPayload::ConfirmReviewed",
             CommandPayload::Cancel { .. } => "CommandPayload::Cancel",
             CommandPayload::Choice { .. } => "CommandPayload::Choice",
             CommandPayload::Choose { .. } => "CommandPayload::Choose",
@@ -6211,6 +6252,9 @@ mod tests {
             AdminPayload::UiBackground => "AdminPayload::UiBackground",
             AdminPayload::SetUiBackgroundCamera { .. } => "AdminPayload::SetUiBackgroundCamera",
             AdminPayload::CycleUiBackgroundInterval => "AdminPayload::CycleUiBackgroundInterval",
+            AdminPayload::SetUiBackgroundRtspFallback { .. } => {
+                "AdminPayload::SetUiBackgroundRtspFallback"
+            }
             AdminPayload::UserProfile { .. } => "AdminPayload::UserProfile",
             AdminPayload::CycleUserRole { .. } => "AdminPayload::CycleUserRole",
             AdminPayload::CycleUserLanguage { .. } => "AdminPayload::CycleUserLanguage",
@@ -6472,15 +6516,9 @@ mod tests {
             .validate()
             .context("Error checking env variables.")?;
 
-        let db_pool = db::init(
-            &paths.db_url(),
-            paths
-                .migrations
-                .to_str()
-                .context("Путь к миграциям не валиден")?,
-        )
-        .await
-        .context("Error initializing database pool.")?;
+        let db_pool = db::init(&paths.database, &paths.migrations)
+            .await
+            .context("Error initializing database pool.")?;
 
         let ha_client: Arc<dyn ha::HomeAssistantClient> =
             Arc::new(ha::init(paths.ha_url.clone(), paths.ha_token.clone()));
@@ -6490,6 +6528,7 @@ mod tests {
         let app_config = Arc::new(AppConfig {
             html_ui: Default::default(),
             ha_client: ha_client.clone(),
+            ha_current_states: None,
             ha_url: paths.ha_url.clone(),
             ha_token: paths.ha_token.clone(),
             db: db_pool,
@@ -6512,12 +6551,12 @@ mod tests {
             camera_recording_max_parallel_jobs: 4,
             camera_recording_storage_root: "data/recordings".to_string(),
             camera_recording_tx: recording_tx,
+            camera_recording_recovery: Default::default(),
             voice_enabled: false,
             voice_stt_provider: crate::options::VoiceSttProvider::HaPipeline,
             voice_command_engine: crate::options::VoiceCommandEngine::LocalParser,
             voice_ha_pipeline_id: None,
             voice_stt_sample_rate: 16_000,
-            voice_confirm_dangerous: true,
             voice_pending_ttl_s: 60,
             voice_max_audio_size_mb: 10,
             voice_max_audio_duration_s: 30,
@@ -6537,7 +6576,7 @@ mod tests {
             name_aliases: DashMap::new(),
 
             state_aliases: DashMap::new(),
-            ui_background_cache: tokio::sync::Mutex::new(None),
+            ui_background_cache: Default::default(),
             camera_snapshot_cache: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             camera_pre_roll_registry: Arc::new(
                 crate::core::camera_pre_roll::CameraPreRollRegistry::new(),
