@@ -2069,7 +2069,7 @@ fn media_url_len(text: &str) -> usize {
     text.len()
 }
 
-fn normalize_packet_timestamps(
+pub(super) fn normalize_packet_timestamps(
     packet: &mut ffmpeg::Packet,
     next_synthetic_pts: &mut i64,
     fallback_duration: i64,
@@ -2105,7 +2105,7 @@ fn normalize_packet_timestamps(
     }
 }
 
-fn frame_duration_ticks(frame_rate: Rational, time_base: Rational) -> Option<i64> {
+pub(super) fn frame_duration_ticks(frame_rate: Rational, time_base: Rational) -> Option<i64> {
     if frame_rate.numerator() <= 0
         || frame_rate.denominator() <= 0
         || time_base.numerator() <= 0

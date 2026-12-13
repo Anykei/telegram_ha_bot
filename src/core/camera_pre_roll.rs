@@ -1,3 +1,4 @@
+use super::cameras::{frame_duration_ticks, normalize_packet_timestamps};
 use crate::db;
 use crate::models::AppConfig;
 use anyhow::{anyhow, Context, Result};
@@ -948,57 +949,6 @@ fn prune_buffer(buffer: &mut PreRollBufferInner, now: Instant) {
             break;
         }
     }
-}
-
-fn normalize_packet_timestamps(
-    packet: &mut ffmpeg::Packet,
-    next_synthetic_pts: &mut i64,
-    fallback_duration: i64,
-) {
-    let duration = if packet.duration() > 0 {
-        packet.duration()
-    } else {
-        fallback_duration
-    };
-
-    match (packet.pts(), packet.dts()) {
-        (Some(pts), Some(dts)) => {
-            *next_synthetic_pts = pts.max(dts).saturating_add(duration);
-        }
-        (Some(pts), None) => {
-            packet.set_dts(Some(pts));
-            *next_synthetic_pts = pts.saturating_add(duration);
-        }
-        (None, Some(dts)) => {
-            packet.set_pts(Some(dts));
-            *next_synthetic_pts = dts.saturating_add(duration);
-        }
-        (None, None) => {
-            let pts = *next_synthetic_pts;
-            packet.set_pts(Some(pts));
-            packet.set_dts(Some(pts));
-            *next_synthetic_pts = next_synthetic_pts.saturating_add(duration);
-        }
-    }
-
-    if packet.duration() <= 0 {
-        packet.set_duration(duration);
-    }
-}
-
-fn frame_duration_ticks(frame_rate: Rational, time_base: Rational) -> Option<i64> {
-    if frame_rate.numerator() <= 0
-        || frame_rate.denominator() <= 0
-        || time_base.numerator() <= 0
-        || time_base.denominator() <= 0
-    {
-        return None;
-    }
-
-    let numerator = i64::from(frame_rate.denominator()) * i64::from(time_base.denominator());
-    let denominator = i64::from(frame_rate.numerator()) * i64::from(time_base.numerator());
-
-    Some((numerator / denominator).max(1))
 }
 
 #[cfg(test)]
