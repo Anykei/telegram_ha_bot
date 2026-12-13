@@ -1248,6 +1248,71 @@ pub(super) fn callback_exports_chart(payload: &Payload) -> bool {
     )
 }
 
+enum ClassicCallbackRejection {
+    Ignore,
+    Busy,
+    ClimateBusy,
+    Claim(anyhow::Error),
+}
+
+async fn accept_classic_callback(
+    query: &CallbackQuery,
+    config: &Arc<AppConfig>,
+    payload: &Payload,
+) -> Result<(CallbackSlots, Option<QueuedCallbackTemperature>), ClassicCallbackRejection> {
+    use ClassicCallbackRejection::{Busy, Claim, ClimateBusy, Ignore};
+
+    if !matches!(payload, Payload::Control(ControlPayload::QuickAction { cmd, .. })
+        if super::router::action_requires_control(cmd))
+    {
+        return Ok((CallbackSlots::reserve(payload).ok_or(Busy)?, None));
+    }
+    let user = query.from.id.0;
+    let message = query.message.as_ref().ok_or(Ignore)?;
+    if !message.chat().is_private() || message.chat().id.0 != user as i64 || message.id().0 <= 0 {
+        return Err(Ignore);
+    }
+    let current_classic_menu = || {
+        config.sessions.get(&user).is_some_and(|session| {
+            session.last_menu_id == message.id().0
+                && match session.ui_message_mode {
+                    UiMessageMode::Photo | UiMessageMode::Text => true,
+                    // Legacy persisted menus can predate the mode column.
+                    UiMessageMode::Unknown => message
+                        .regular_message()
+                        .is_some_and(|menu| menu.text().is_some() || menu.photo().is_some()),
+                    UiMessageMode::Html => false,
+                }
+        })
+    };
+    if !current_classic_menu() {
+        return Err(Ignore);
+    }
+    // Validate the same anchor through claim and climate enqueue. A slow
+    // Telegram edit must not delay the acknowledgement of a competing tap.
+    let ui_lock = config.ui_lock_for(user);
+    let _guard = ui_lock.try_lock().map_err(|_| Busy)?;
+    if !current_classic_menu() {
+        return Err(Ignore);
+    }
+    let slots = CallbackSlots::reserve(payload).ok_or(Busy)?;
+    let generation = db::admission_generation(user, &config.db)
+        .await
+        .map_err(Claim)?
+        .ok_or(Ignore)?;
+    let claimed =
+        db::ui_confirmations::claim_telegram_callback(user, &generation, &query.id.0, &config.db)
+            .await
+            .map_err(Claim)?;
+    if !claimed {
+        return Err(Ignore);
+    }
+    let temperature = enqueue_callback_temperature(config, user, payload)
+        .await
+        .map_err(|_| ClimateBusy)?;
+    Ok((slots, temperature))
+}
+
 /// Основной диспетчер нажатий на кнопки.
 pub async fn handle_callback(
     bot: Bot,
@@ -1257,7 +1322,7 @@ pub async fn handle_callback(
 ) -> Result<()> {
     let user_id = q.from.id.0;
     let widget = super::html_ui::is_widget(&q);
-    let (payload, slots, widget_update, widget_temperature) = if widget {
+    let (payload, slots, widget_update, temperature_request) = if widget {
         let Some(accepted) = super::html_ui::resolve_for_callback(&bot, &q, &config).await? else {
             return Ok(());
         };
@@ -1281,16 +1346,34 @@ pub async fn handle_callback(
                 return Ok(());
             }
         };
-        let Some(slots) = CallbackSlots::reserve(&payload) else {
-            let _ = super::html_ui::reject(
-                &bot,
-                &q,
-                crate::i18n::t(config.default_language, "control.busy"),
-            )
-            .await;
-            return Ok(());
+        let (slots, temperature) = match accept_classic_callback(&q, &config, &payload).await {
+            Ok(accepted) => accepted,
+            Err(rejection) => {
+                let text = match &rejection {
+                    ClassicCallbackRejection::Ignore => "",
+                    ClassicCallbackRejection::Busy => {
+                        crate::i18n::t(config.default_language, "control.busy")
+                    }
+                    ClassicCallbackRejection::ClimateBusy => {
+                        let lang = db::get_user_language(user_id, &config.db)
+                            .await
+                            .ok()
+                            .flatten()
+                            .unwrap_or(config.default_language);
+                        crate::i18n::t(lang, "climate.busy")
+                    }
+                    ClassicCallbackRejection::Claim(_) => {
+                        crate::i18n::t(config.default_language, "control.action_failed")
+                    }
+                };
+                let _ = super::html_ui::answer(&bot, &q, text).await;
+                return match rejection {
+                    ClassicCallbackRejection::Claim(error) => Err(error),
+                    _ => Ok(()),
+                };
+            }
         };
-        (payload, slots, None, None)
+        (payload, slots, None, temperature)
     };
     let msg = q.message.as_ref().context("Message missing")?;
     let CallbackSlots { view: slot, media } = slots;
@@ -1309,52 +1392,6 @@ pub async fn handle_callback(
         let _slot = slot;
         return super::html_ui::chart_export::send(&bot, &q, &config, &payload).await;
     }
-    if !super::html_ui::is_widget(&q)
-        && matches!(&payload, Payload::Control(ControlPayload::QuickAction { cmd, .. })
-            if crate::bot::router::action_requires_control(cmd))
-    {
-        let accepted = async {
-            let Some(generation) = db::admission_generation(user_id, &config.db).await? else {
-                return Ok(false);
-            };
-            db::ui_confirmations::claim_telegram_callback(user_id, &generation, &q.id.0, &config.db)
-                .await
-        }
-        .await;
-        match accepted {
-            Ok(true) => {}
-            Ok(false) => {
-                let _ = super::html_ui::answer(&bot, &q, "").await;
-                return Ok(());
-            }
-            Err(error) => {
-                let _ = super::html_ui::answer(
-                    &bot,
-                    &q,
-                    crate::i18n::t(config.default_language, "control.action_failed"),
-                )
-                .await;
-                return Err(error);
-            }
-        }
-    }
-    let temperature_request = if widget {
-        widget_temperature
-    } else {
-        match enqueue_callback_temperature(&config, user_id, &payload).await {
-            Ok(temperature) => temperature,
-            Err(_) => {
-                let lang = db::get_user_language(user_id, &config.db)
-                    .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or(config.default_language);
-                let _ =
-                    super::html_ui::reject(&bot, &q, crate::i18n::t(lang, "climate.busy")).await;
-                return Ok(());
-            }
-        }
-    };
     // Replace the previous token atomically. An accepted callback owns the
     // foreground while its acknowledgement and rendering are in flight.
     let update = widget_update.unwrap_or_else(|| {
