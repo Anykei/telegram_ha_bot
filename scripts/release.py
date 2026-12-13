@@ -11,6 +11,11 @@ import tomllib
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
 DIGEST = re.compile(r"sha256:[a-f0-9]{64}\Z")
 RESERVATION_PREFIX = "release-reservations/"
+RUNTIME_PLATFORMS = ("linux/amd64", "linux/arm64")
+RUNTIME_MANIFEST_TYPES = (
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+)
 
 
 def semver(value):
@@ -199,14 +204,62 @@ def update_store(path, version, image, changelog=None, check=False, config_sourc
 
 def verify_image(manifest, version, sha):
     semver(version)
+    if not isinstance(manifest, dict):
+        raise ValueError("Release image index must be a JSON object")
     annotations = manifest.get("annotations", {})
     for key, expected in [("version", version), ("revision", sha)]:
-        if annotations.get("org.opencontainers.image." + key) != expected:
+        if not isinstance(annotations, dict) or annotations.get("org.opencontainers.image." + key) != expected:
             raise ValueError(f"Existing image has a different or missing {key}; refusing to overwrite")
-    platforms = {(m.get("platform", {}).get("os"), m.get("platform", {}).get("architecture"))
-                 for m in manifest.get("manifests", [])}
-    if not {("linux", "amd64"), ("linux", "arm64")} <= platforms:
-        raise ValueError("Release image is missing a required architecture")
+    descriptors = manifest.get("manifests", [])
+    if not isinstance(descriptors, list):
+        raise ValueError("Release image index has an invalid manifest list")
+    digests = {}
+    for descriptor in descriptors:
+        if not isinstance(descriptor, dict):
+            raise ValueError("Release image index has an invalid manifest descriptor")
+        annotations = descriptor.get("annotations", {})
+        if isinstance(annotations, dict) and annotations.get("vnd.docker.reference.type") == "attestation-manifest":
+            continue
+        platform = descriptor.get("platform", {})
+        if not isinstance(platform, dict):
+            raise ValueError("Release image index has an invalid platform descriptor")
+        platform = f"{platform.get('os')}/{platform.get('architecture')}"
+        if platform not in RUNTIME_PLATFORMS:
+            continue
+        if platform in digests:
+            raise ValueError(f"Release image lists multiple manifests for {platform}")
+        if descriptor.get("mediaType") not in RUNTIME_MANIFEST_TYPES:
+            raise ValueError(f"Release image needs a single-platform image manifest for {platform}")
+        digest = descriptor.get("digest")
+        if not isinstance(digest, str) or not DIGEST.fullmatch(digest):
+            raise ValueError(f"Release image has an invalid manifest digest for {platform}")
+        digests[platform] = digest
+
+    missing = ", ".join(platform for platform in RUNTIME_PLATFORMS if platform not in digests)
+    if missing:
+        raise ValueError(f"Release image is missing the required platform(s) {missing}")
+    if len(set(digests.values())) != len(RUNTIME_PLATFORMS):
+        raise ValueError("Release runtime platforms must use distinct manifest digests")
+    return {platform: digests[platform] for platform in RUNTIME_PLATFORMS}
+
+
+def verify_runtime(image, version, digests):
+    expected = f"telegram_ha_bot {version}"
+    for platform, digest in digests.items():
+        reference = f"{image}@{digest}"
+        result = subprocess.run(
+            ["docker", "run", "--rm", "--network", "none", "--platform", platform, reference, "--version"],
+            capture_output=True, text=True,
+        )
+        if result.returncode:
+            detail = result.stderr.strip() or result.stdout.strip() or f"Docker exited with status {result.returncode}"
+            raise ValueError(f"Runtime smoke failed for {platform} ({reference}): {detail}")
+        version_output = result.stdout.rstrip("\n")
+        if version_output != expected:
+            raise ValueError(
+                f"Runtime version mismatch for {platform} ({reference}): expected {expected!r}, got {version_output!r}"
+            )
+        print(f"Verified {platform} {reference} with {version_output}")
 
 
 def resolve_image_digest(image, tag, allow_missing=False):
@@ -285,6 +338,7 @@ def main():
     p.add_argument("--path", required=True)
     p.add_argument("--version", required=True)
     p.add_argument("--sha", required=True)
+    p.add_argument("--runtime-image", help="Run --version on each verified platform manifest in this repository")
     p = commands.add_parser("resolve-image")
     p.add_argument("--image", required=True)
     p.add_argument("--tag", required=True)
@@ -313,7 +367,9 @@ def main():
             update_store(args.path, args.version, args.image, args.changelog, args.check, args.config_source,
                          args.require_current)
         elif args.command == "verify-image":
-            verify_image(json.loads(Path(args.path).read_text()), args.version, args.sha)
+            digests = verify_image(json.loads(Path(args.path).read_text()), args.version, args.sha)
+            if args.runtime_image is not None:
+                verify_runtime(args.runtime_image, args.version, digests)
         elif args.command == "resolve-image":
             digest = resolve_image_digest(args.image, args.tag, args.allow_missing)
             if args.expect is not None and digest != args.expect:

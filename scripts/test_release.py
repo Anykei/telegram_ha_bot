@@ -1,4 +1,4 @@
-import copy
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -380,17 +380,106 @@ class ReleaseFilesTest(unittest.TestCase):
         self.assertIn("## 0.4.0", path.with_name("CHANGELOG.md").read_text())
         self.assertEqual((source.read_bytes(), notes.read_bytes()), originals[:2])
 
-    def test_registry_image_requires_matching_source_version_and_both_architectures(self):
-        manifest = {
-            "annotations": {"org.opencontainers.image.version": "0.3.0", "org.opencontainers.image.revision": "a" * 40},
-            "manifests": [{"platform": {"os": "linux", "architecture": arch}} for arch in ["amd64", "arm64"]],
+class RegistryImageTest(unittest.TestCase):
+    image = "ghcr.io/anykei/telegram_ha_bot"
+    version = "0.3.0"
+    sha = "a" * 40
+    amd64 = f"sha256:{'b' * 64}"
+    arm64 = f"sha256:{'c' * 64}"
+
+    def setUp(self):
+        self.manifest = {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "annotations": {
+                "org.opencontainers.image.version": self.version,
+                "org.opencontainers.image.revision": self.sha,
+            },
+            "manifests": [
+                {"platform": {"os": "linux", "architecture": "arm64", "variant": "v8"},
+                 "digest": self.arm64, "mediaType": "application/vnd.oci.image.manifest.v1+json"},
+                {"platform": {"os": "linux", "architecture": "amd64"},
+                 "digest": self.amd64, "mediaType": "application/vnd.docker.distribution.manifest.v2+json"},
+            ],
         }
-        verify_image(manifest, "0.3.0", "a" * 40)
-        bad = copy.deepcopy(manifest)
-        bad["manifests"].pop()
-        for data, version, sha in [(manifest, "0.4.0", "a" * 40), (manifest, "0.3.0", "b" * 40), (bad, "0.3.0", "a" * 40)]:
+
+    def test_registry_image_requires_matching_source_version_and_both_architectures(self):
+        self.manifest["manifests"].extend([
+            {"platform": {"os": "unknown", "architecture": "unknown"}},
+            {"platform": {"os": "linux", "architecture": "amd64"},
+             "annotations": {"vnd.docker.reference.type": "attestation-manifest"}},
+        ])
+        digests = verify_image(self.manifest, self.version, self.sha)
+        self.assertEqual(list(digests.items()), [("linux/amd64", self.amd64), ("linux/arm64", self.arm64)])
+        for version, sha in [("0.4.0", self.sha), (self.version, "b" * 40)]:
             with self.subTest(version=version, sha=sha), self.assertRaises(ValueError):
-                verify_image(data, version, sha)
+                verify_image(self.manifest, version, sha)
+
+    def test_registry_image_rejects_missing_ambiguous_or_invalid_runtime_manifests(self):
+        arm, amd = self.manifest["manifests"]
+        cases = {
+            "missing": [amd],
+            "duplicate": [arm, amd, {**amd, "digest": f"sha256:{'d' * 64}"}],
+            "same digest": [arm, {**amd, "digest": self.arm64}],
+            "malformed digest": [{**arm, "digest": "latest"}, amd],
+            "non-string digest": [{**arm, "digest": 42}, amd],
+            "nested index": [{**arm, "mediaType": "application/vnd.oci.image.index.v1+json"}, amd],
+        }
+        for case, manifests in cases.items():
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                verify_image({**self.manifest, "manifests": manifests}, self.version, self.sha)
+
+    def test_cli_smokes_exact_child_references_and_reports_runtime_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            index = directory / "index.json"
+            calls = directory / "calls"
+            docker = directory / "docker"
+            docker.write_text(
+                '#!/bin/sh\n'
+                'printf "%s\\n" "$*" >> "$DOCKER_CALLS"\n'
+                'if [ "$6" = "linux/arm64" ]; then\n'
+                '  if [ -n "$ARM_ERROR" ]; then\n'
+                '    printf "%s\\n" "$ARM_ERROR" >&2\n'
+                '    exit 125\n'
+                '  fi\n'
+                '  printf "%s\\n" "$ARM_VERSION"\n'
+                'else\n'
+                '  printf "%s\\n" "telegram_ha_bot 0.3.0"\n'
+                'fi\n'
+            )
+            docker.chmod(0o700)
+            env = dict(os.environ, PATH=f"{directory}{os.pathsep}{os.environ['PATH']}",
+                       DOCKER_CALLS=str(calls), ARM_ERROR="", ARM_VERSION="telegram_ha_bot 0.3.0")
+            command = [sys.executable, str(Path(__file__).with_name("release.py")), "verify-image",
+                       "--path", str(index), "--version", self.version, "--sha", self.sha]
+            index.write_text(json.dumps(self.manifest))
+
+            subprocess.run(command, env=env, capture_output=True, check=True)
+            self.assertFalse(calls.exists())
+            smoke = [*command, "--runtime-image", self.image]
+            subprocess.run(smoke, env=env, capture_output=True, check=True)
+            self.assertEqual(calls.read_text().splitlines(), [
+                f"run --rm --network none --platform linux/amd64 {self.image}@{self.amd64} --version",
+                f"run --rm --network none --platform linux/arm64 {self.image}@{self.arm64} --version",
+            ])
+
+            for overrides, error in [({"ARM_ERROR": "exec format error"}, "exec format error"),
+                                     ({"ARM_VERSION": "telegram_ha_bot 0.3.1"}, "0.3.1")]:
+                with self.subTest(error=error):
+                    result = subprocess.run(smoke, env={**env, **overrides}, capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("linux/arm64", result.stderr)
+                    self.assertIn(self.arm64, result.stderr)
+                    self.assertIn(error, result.stderr)
+
+            calls.unlink()
+            self.manifest["manifests"].pop()
+            index.write_text(json.dumps(self.manifest))
+            result = subprocess.run(smoke, env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("linux/amd64", result.stderr)
+            self.assertFalse(calls.exists())
 
 
 class RegistryResolutionTest(unittest.TestCase):
