@@ -1112,9 +1112,49 @@ where
 
 pub(crate) fn init_ffmpeg() {
     FFMPEG_INIT.call_once(|| {
+        unsafe { ffmpeg::ffi::av_log_set_callback(Some(log_ffmpeg_diagnostic)) };
+        ffmpeg::log::set_level(ffmpeg::log::Level::Warning);
         ffmpeg::init().expect("ffmpeg init failed");
         format::network::init();
-        ffmpeg::log::set_level(ffmpeg::log::Level::Warning);
+    });
+}
+
+// Let the generated binding choose the target's C va_list representation.
+// Native diagnostics can contain whole URLs or fragments of them. Only retain
+// LibAV metadata here; the Rust call sites report the typed operation error.
+unsafe extern "C" fn log_ffmpeg_diagnostic<Args>(
+    context: *mut std::ffi::c_void,
+    level: std::ffi::c_int,
+    _format: *const std::ffi::c_char,
+    _args: Args,
+) {
+    use ffmpeg::ffi;
+
+    // LibAV may include terminal-color bits in non-negative levels.
+    let level = if level >= 0 { level & 0xff } else { level };
+    if level <= ffi::AV_LOG_QUIET || level > unsafe { ffi::av_log_get_level() } {
+        return;
+    }
+    let severity = if level <= ffi::AV_LOG_ERROR {
+        log::Level::Error
+    } else {
+        log::Level::Warn
+    };
+    if !log::log_enabled!(target: "telegram_ha_bot::ffmpeg", severity) {
+        return;
+    }
+    // av_log documents a nullable pointer to an object whose first member is
+    // its AVClass pointer. Avoid reading names, which can include user data.
+    let category = unsafe {
+        context
+            .cast::<*const ffi::AVClass>()
+            .as_ref()
+            .and_then(|class| class.as_ref())
+            .map(|class| class.category)
+    };
+    let _ = std::panic::catch_unwind(|| {
+        log::log!(target: "telegram_ha_bot::ffmpeg", severity,
+            "operation=ffmpeg level={level} category={category:?}");
     });
 }
 
@@ -2277,6 +2317,52 @@ pub(crate) fn tmp_output_path(output_path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_ffmpeg_diagnostics_keep_metadata_without_credentials() -> Result<()> {
+        const CHILD: &str = "TELEGRAM_HA_FFMPEG_LOG_TEST_CHILD";
+        const SECRET: &str = "native-fixture-secret";
+        if std::env::var_os(CHILD).is_some() {
+            pretty_env_logger::try_init()?;
+            init_ffmpeg();
+            let fixture = c"https://user:native-fixture-secret@example.invalid/segment";
+            unsafe {
+                use ffmpeg::ffi;
+                ffi::av_log(
+                    std::ptr::null_mut(),
+                    ffi::AV_LOG_WARNING,
+                    c"Synthetic input could not be opened: %s\n".as_ptr(),
+                    fixture.as_ptr(),
+                );
+                let mut codec = ffi::avcodec_alloc_context3(std::ptr::null());
+                anyhow::ensure!(!codec.is_null(), "Could not allocate test codec context");
+                ffi::av_log(
+                    codec.cast(),
+                    ffi::AV_LOG_ERROR,
+                    c"Synthetic decoder error for %s\n".as_ptr(),
+                    fixture.as_ptr(),
+                );
+                ffi::avcodec_free_context(&mut codec);
+            }
+            return Ok(());
+        }
+
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "core::cameras::tests::native_ffmpeg_diagnostics_keep_metadata_without_credentials",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("RUST_LOG", "warn")
+            .output()?;
+        assert!(output.status.success());
+        let stderr = std::str::from_utf8(&output.stderr)?;
+        assert!(!stderr.contains(SECRET));
+        assert!(stderr.contains("operation=ffmpeg level=24 category=None"));
+        assert!(stderr.contains("operation=ffmpeg level=16 category=Some("));
+        Ok(())
+    }
     use image::ImageEncoder;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 

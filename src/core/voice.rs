@@ -4,11 +4,10 @@ use ffmpeg_next as ffmpeg;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc, Once,
+    Arc,
 };
 use tokio_util::sync::CancellationToken;
 
-static FFMPEG_INIT: Once = Once::new();
 const PCM_SAMPLE_BYTES: usize = size_of::<i16>();
 
 /// A downloaded recording belongs to every worker still using it. Cancelling
@@ -100,13 +99,6 @@ pub async fn decode_audio_file_to_pcm_mono(
     .await
 }
 
-fn init_ffmpeg() {
-    FFMPEG_INIT.call_once(|| {
-        ffmpeg::init().expect("ffmpeg init failed");
-        ffmpeg::log::set_level(ffmpeg::log::Level::Warning);
-    });
-}
-
 fn decode_audio_file_to_pcm_mono_blocking(
     path: &Path,
     sample_rate: u32,
@@ -114,7 +106,7 @@ fn decode_audio_file_to_pcm_mono_blocking(
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>> {
     anyhow::ensure!(!cancel.is_cancelled(), "Декодирование voice отменено");
-    init_ffmpeg();
+    crate::core::cameras::init_ffmpeg();
 
     let mut input_ctx = format::input(path).with_context(|| "Не удалось открыть voice-файл")?;
     let input_stream = input_ctx
