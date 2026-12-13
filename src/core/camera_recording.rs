@@ -1854,12 +1854,19 @@ async fn resolve_recording_path(config: &AppConfig, relative: &Path) -> Result<P
 }
 
 async fn read_recording_derivative(path: &Path) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+
     let metadata = tokio::fs::symlink_metadata(path).await?;
     ensure!(
         metadata.is_file(),
         "Recording derivative is not a regular file"
     );
-    Ok(tokio::fs::read(path).await?)
+    let file = tokio::fs::File::open(path).await?;
+    let mut bytes = Vec::new();
+    file.take(crate::core::cameras::TELEGRAM_PHOTO_UPLOAD_LIMIT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    Ok(bytes)
 }
 
 pub(crate) async fn recording_preview(config: &AppConfig, file_path: &str) -> Result<Vec<u8>> {
@@ -1867,7 +1874,7 @@ pub(crate) async fn recording_preview(config: &AppConfig, file_path: &str) -> Re
     let preview_path = resolve_recording_path(config, &relative).await?;
     let writer =
         match get_derivative_or_writer(config, file_path, "preview", &preview_path, |bytes| {
-            !bytes.is_empty()
+            crate::core::cameras::check_telegram_photo(bytes).is_ok()
         })
         .await?
         {
@@ -1882,12 +1889,6 @@ pub(crate) async fn recording_preview(config: &AppConfig, file_path: &str) -> Re
                 .with_context(|| {
                     format!("failed to create preview for {}", video_path.display())
                 })?;
-            ensure!(
-                !bytes.is_empty(),
-                "video preview is empty: {}",
-                video_path.display()
-            );
-
             publish_derivative_file(preview_path.clone(), bytes.clone()).await?;
 
             sqlx::query("UPDATE recording_files SET size_bytes=? WHERE path=?")
@@ -1988,7 +1989,7 @@ pub(crate) async fn cached_recording_preview(
         read_recording_derivative(&preview_path).await
     };
     match read.await {
-        Ok(bytes) if !bytes.is_empty() => Ok(Some(bytes)),
+        Ok(bytes) if crate::core::cameras::check_telegram_photo(&bytes).is_ok() => Ok(Some(bytes)),
         Ok(_) => Ok(None),
         Err(error)
             if error
@@ -4390,6 +4391,44 @@ mod ownership_tests {
     }
 
     #[tokio::test]
+    async fn archive_rebuilds_an_invalid_cover_from_a_wide_recording() -> Result<()> {
+        let _pool_test = crate::core::cameras::NATIVE_POOL_TEST_LOCK.lock().await;
+        let (config, _owner, session, _segment) = fixture(true).await?;
+        let source = "segment.mp4";
+        let history = crate::core::camera_pre_roll::prepared_wide_preview_for_test()?;
+        let now = Utc::now();
+        history
+            .write_archive_to_file(1, 1, now, now, recording_file_path(&config, source))
+            .await?;
+
+        let mut legacy = Vec::new();
+        JpegEncoder::new(&mut legacy).encode(
+            &[80; 640 * 16 * 3],
+            640,
+            16,
+            image::ColorType::Rgb8.into(),
+        )?;
+        let path = recording_preview_path(&config, source);
+        tokio::fs::write(&path, legacy).await?;
+        let segments =
+            db::camera_recording_segments::list_ready_segments(session, &config.db).await?;
+        assert!(matches!(
+            first_cached_recording_preview_lookup(&config, &segments).await,
+            CachedRecordingPreview::Missing(relative) if relative == source
+        ));
+
+        let preview = recording_preview(&config, source).await?;
+        crate::core::cameras::check_telegram_photo(&preview)?;
+        let image = image::load_from_memory(&preview)?;
+        assert_eq!((image.width(), image.height()), (640, 32));
+        assert_eq!(
+            cached_recording_preview(&config, source).await?,
+            Some(preview)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn contending_preview_reuses_the_active_writers_publication() -> Result<()> {
         let (config, _owner, _session, _segment) = fixture(true).await?;
         let source = "segment.mp4";
@@ -4403,9 +4442,10 @@ mod ownership_tests {
         }
 
         let temporary = preview_path.with_extension("tmp.jpg");
-        tokio::fs::write(&temporary, b"winner preview").await?;
+        let winner = crate::bot::utils::UI_PLACEHOLDER_BYTES;
+        tokio::fs::write(&temporary, winner).await?;
         tokio::fs::rename(temporary, preview_path).await?;
-        assert_eq!(preview.await?, b"winner preview");
+        assert_eq!(preview.await?, winner);
         writer.finish().await?;
         Ok(())
     }
@@ -4422,13 +4462,10 @@ mod ownership_tests {
             _ = tokio::time::sleep(StdDuration::from_millis(100)) => {}
         }
 
-        tokio::fs::write(
-            recording_preview_path(&config, source),
-            b"published preview",
-        )
-        .await?;
+        let published = crate::bot::utils::UI_PLACEHOLDER_BYTES;
+        tokio::fs::write(recording_preview_path(&config, source), published).await?;
         drop(connection);
-        assert_eq!(preview.await?, b"published preview");
+        assert_eq!(preview.await?, published);
         Ok(())
     }
 

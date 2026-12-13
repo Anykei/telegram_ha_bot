@@ -550,11 +550,23 @@ fn decode_bounded_snapshot(bytes: &[u8]) -> Result<image::DynamicImage> {
 pub(crate) async fn validate_telegram_photo(bytes: Vec<u8>) -> Result<Vec<u8>> {
     check_telegram_photo_size(bytes.len())?;
     run_local_media_job(move || {
-        let (width, height) = telegram_photo_dimensions(&bytes)?;
-        check_telegram_photo_geometry(width, height)?;
+        check_telegram_photo(&bytes)?;
         Ok(bytes)
     })
     .await
+}
+
+pub(super) fn check_telegram_photo(bytes: &[u8]) -> Result<()> {
+    check_telegram_photo_size(bytes.len())?;
+    anyhow::ensure!(
+        matches!(
+            image::guess_format(bytes),
+            Ok(image::ImageFormat::Jpeg | image::ImageFormat::Png)
+        ),
+        "Expected a JPEG or PNG preview"
+    );
+    let (width, height) = telegram_photo_dimensions(bytes)?;
+    check_telegram_photo_geometry(width, height)
 }
 
 fn telegram_photo_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
@@ -944,7 +956,7 @@ pub async fn extract_video_preview(input_path: PathBuf) -> Result<Vec<u8>> {
     run_isolated_job(
         CameraJobPool::LocalMedia,
         Duration::from_secs(30),
-        move || extract_video_preview_blocking(&input_path),
+        move || prepare_telegram_preview(extract_video_preview_blocking(&input_path)?, None),
     )
     .await
 }

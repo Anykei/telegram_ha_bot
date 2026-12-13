@@ -941,6 +941,11 @@ pub(crate) fn prepared_registry_for_test() -> Result<CameraPreRollRegistry> {
 }
 
 #[cfg(test)]
+pub(super) fn prepared_wide_preview_for_test() -> Result<CameraPreRollRegistry> {
+    tests::buffered_jpeg_registry_with_dimensions(640, 16)
+}
+
+#[cfg(test)]
 pub(crate) fn prepared_history_for_test(
     trigger: DateTime<Utc>,
     seconds: i64,
@@ -1128,6 +1133,13 @@ mod tests {
         Ok(())
     }
     pub(super) fn buffered_jpeg_registry() -> Result<CameraPreRollRegistry> {
+        buffered_jpeg_registry_with_dimensions(16, 16)
+    }
+
+    pub(super) fn buffered_jpeg_registry_with_dimensions(
+        width: u32,
+        height: u32,
+    ) -> Result<CameraPreRollRegistry> {
         crate::core::cameras::init_ffmpeg();
         let registry = CameraPreRollRegistry::new();
         registry.apply_limits(&[(1, 5)], MIB, MIB)?;
@@ -1137,16 +1149,16 @@ mod tests {
             let parameters = &mut *parameters.as_mut_ptr();
             parameters.codec_type = ffmpeg::ffi::AVMediaType::AVMEDIA_TYPE_VIDEO;
             parameters.codec_id = ffmpeg::ffi::AVCodecID::AV_CODEC_ID_MJPEG;
-            parameters.width = 16;
-            parameters.height = 16;
+            parameters.width = width as i32;
+            parameters.height = height as i32;
             parameters.format = ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_YUVJ420P as i32;
         }
         writer.configure(parameters, Rational::new(1, 10), 1);
         let mut jpeg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode(
-            &vec![80_u8; 16 * 16 * 3],
-            16,
-            16,
+            &vec![80_u8; (width * height * 3) as usize],
+            width,
+            height,
             image::ColorType::Rgb8.into(),
         )?;
         for index in 0..3 {
