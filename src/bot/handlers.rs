@@ -7174,6 +7174,7 @@ mod tests {
         use std::io::Cursor;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        let _pool_test = crate::core::cameras::NATIVE_POOL_TEST_LOCK.lock().await;
         let config = crate::test_support::config().await;
         let user = config.root_user;
         let chat = ChatId(i64::try_from(user)?);
@@ -7213,7 +7214,35 @@ mod tests {
         .await?;
         db::settings::set_i64(db::settings::UI_BACKGROUND_CAMERA_ID, camera, &config.db).await?;
         let detail = Payload::Camera(CameraPayload::CameraDetail { id: camera });
-        let view = router(detail.clone(), user, config.clone()).await?;
+        let mut view = router(detail.clone(), user, config.clone()).await?;
+        if view.image.as_deref() == Some(crate::bot::utils::UI_PLACEHOLDER_BYTES) {
+            // A cold render may show the placeholder while the snapshot is still in flight.
+            tokio::time::timeout(StdDuration::from_secs(5), async {
+                loop {
+                    {
+                        let cache = config.camera_snapshot_cache.lock().await;
+                        let snapshot = cache
+                            .get(&camera)
+                            .context("Camera capture was not started")?;
+                        if !snapshot.refreshing {
+                            anyhow::ensure!(
+                                snapshot.bytes.is_some(),
+                                "Camera capture failed: {}",
+                                snapshot
+                                    .last_error
+                                    .as_deref()
+                                    .unwrap_or("no frame returned")
+                            );
+                            return Ok::<_, anyhow::Error>(());
+                        }
+                    }
+                    tokio::time::sleep(StdDuration::from_millis(10)).await;
+                }
+            })
+            .await
+            .context("Timed out waiting for camera snapshot")??;
+            view = router(detail.clone(), user, config.clone()).await?;
+        }
         let prepared = view.image.as_ref().unwrap().clone();
         assert_eq!(image::guess_format(&prepared)?, image::ImageFormat::Jpeg);
         let image = image::load_from_memory(&prepared)?.into_rgb8();
