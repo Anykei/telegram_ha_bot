@@ -282,20 +282,23 @@ pub async fn get_device_by_id(id: i64, pool: &sqlx::SqlitePool) -> sqlx::Result<
         .await
 }
 
-pub async fn list_active_lights(pool: &sqlx::SqlitePool) -> anyhow::Result<Vec<Device>> {
-    let rows = sqlx::query_as::<_, Device>(
+pub(crate) async fn list_active_lights(
+    room_id: Option<i64>,
+    pool: &sqlx::SqlitePool,
+) -> anyhow::Result<Vec<(i64, String, i64)>> {
+    Ok(sqlx::query_as(
         r#"
-        SELECT id, entity_id, alias
+        SELECT id, entity_id, room_id
         FROM devices
         WHERE archived = 0
           AND entity_id LIKE 'light.%'
+          AND (?1 IS NULL OR room_id = ?1)
         ORDER BY alias, entity_id
         "#,
     )
+    .bind(room_id)
     .fetch_all(pool)
-    .await?;
-
-    Ok(rows)
+    .await?)
 }
 
 /// Retrieves the room ID associated with a device entity.
@@ -828,16 +831,26 @@ mod tests {
             VALUES
                 (1, 1, 'light.hall', 'Hall', 0),
                 (2, 1, 'switch.socket', 'Socket', 0),
-                (3, 1, 'light.old', 'Old', 1)
+                (3, 1, 'light.old', 'Old', 1),
+                (4, 2, 'light.kitchen', 'Kitchen', 0)
             "#,
         )
         .execute(&pool)
         .await?;
 
-        let lights = list_active_lights(&pool).await?;
-
-        assert_eq!(lights.len(), 1);
-        assert_eq!(lights[0].entity_id, "light.hall");
+        let lights = list_active_lights(None, &pool).await?;
+        assert_eq!(
+            lights,
+            [
+                (1, "light.hall".to_owned(), 1),
+                (4, "light.kitchen".to_owned(), 2)
+            ]
+        );
+        assert_eq!(
+            list_active_lights(Some(2), &pool).await?,
+            [(4, "light.kitchen".to_owned(), 2)]
+        );
+        assert!(list_active_lights(Some(3), &pool).await?.is_empty());
 
         Ok(())
     }

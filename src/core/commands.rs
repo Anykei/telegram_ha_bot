@@ -1186,24 +1186,15 @@ async fn parse_scoped_lights(
         let (id, area, alias) = &matching[0];
         (Some(*id), alias.clone().unwrap_or_else(|| area.clone()))
     };
-    let mut targets = Vec::new();
-    for device in db::devices::list_active_lights(&config.db).await? {
-        let Some(current_room) =
-            db::devices::get_room_id_by_entity(&device.entity_id, &config.db).await?
-        else {
-            continue;
-        };
-        if room_id.is_some_and(|id| id != current_room)
-            || !db::access::can_control_device(user, admin, device.id, &config.db).await?
-        {
-            continue;
-        }
-        targets.push(LightCommandTarget {
-            device_id: device.id,
-            entity_id: device.entity_id,
-            room_id: current_room,
-        });
-    }
+    let targets = db::devices::list_active_lights(room_id, &config.db)
+        .await?
+        .into_iter()
+        .map(|(device_id, entity_id, room_id)| LightCommandTarget {
+            device_id,
+            entity_id,
+            room_id,
+        })
+        .collect::<Vec<_>>();
     anyhow::ensure!(
         !targets.is_empty(),
         "No accessible active lights / Нет доступных активных светильников"
