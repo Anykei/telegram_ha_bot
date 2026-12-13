@@ -15,8 +15,8 @@ pub(super) async fn home(
     };
     let prepared = timeout_at(deadline, prepare_home(config, query, message)).await;
     let (view, generation) = match prepared {
-        Ok(Ok(Some(prepared))) => prepared,
-        Ok(Ok(None)) => return answer(bot, query, "denied").await,
+        Ok(Ok(Some(prepared))) if Instant::now() < deadline => prepared,
+        Ok(Ok(None)) if Instant::now() < deadline => return answer(bot, query, "denied").await,
         _ => return answer_widget_retry(bot, query).await,
     };
     answer(bot, query, "").await?;

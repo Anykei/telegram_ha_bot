@@ -123,7 +123,7 @@ async fn press(
     if dialogue.get().await?.is_none() {
         dialogue.update(crate::bot::State::Idle).await?;
     }
-    handlers::handle_callback(fake.bot.clone(), q, config.clone(), dialogue.clone()).await?;
+    handlers::handle_callback(fake.bot.clone(), q, config.clone(), dialogue.clone(), None).await?;
     wait_idle(config).await
 }
 

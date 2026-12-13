@@ -14,6 +14,17 @@ const QUEUE_CAPACITY: usize = 32;
 const MAX_CLIMATE_WORKERS: usize = 32;
 const STATE_SETTLE_TIME: Duration = Duration::from_secs(5);
 
+#[derive(Debug)]
+pub(crate) struct TemperatureEnqueueExpired;
+
+impl std::fmt::Display for TemperatureEnqueueExpired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Temperature callback expired before queue admission")
+    }
+}
+
+impl std::error::Error for TemperatureEnqueueExpired {}
+
 #[derive(Clone, Copy)]
 pub enum TemperatureCommand {
     Set(f32),
@@ -101,7 +112,19 @@ impl ClimateControls {
         device_id: i64,
         command: TemperatureCommand,
     ) -> Result<TemperatureReply> {
-        self.enqueue_inner(config, user_id, device_id, command, None)
+        self.enqueue_before(config, user_id, device_id, command, None)
+            .await
+    }
+
+    pub(crate) async fn enqueue_before(
+        &self,
+        config: Arc<AppConfig>,
+        user_id: u64,
+        device_id: i64,
+        command: TemperatureCommand,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<TemperatureReply> {
+        self.enqueue_inner(config, user_id, device_id, command, None, deadline)
             .await
     }
 
@@ -120,6 +143,7 @@ impl ClimateControls {
             device_id,
             TemperatureCommand::Set(target),
             Some(consent),
+            None,
         )
         .await
     }
@@ -131,6 +155,7 @@ impl ClimateControls {
         device_id: i64,
         command: TemperatureCommand,
         consent: Option<CriticalConsent>,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<TemperatureReply> {
         let admission_generation = crate::db::user::admission_generation(user_id, &config.db)
             .await?
@@ -140,6 +165,11 @@ impl ClimateControls {
             .context("Device missing")?
             .entity_id;
         let mut workers = self.workers.lock().unwrap();
+        let deadline_expired =
+            || deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
+        if deadline_expired() {
+            return Err(TemperatureEnqueueExpired.into());
+        }
         anyhow::ensure!(
             !self.stopping.is_cancelled(),
             "Application is stopping; temperature command was not queued"
@@ -157,6 +187,9 @@ impl ClimateControls {
             sender
         });
         let (reply, receiver) = oneshot::channel();
+        if deadline_expired() {
+            return Err(TemperatureEnqueueExpired.into());
+        }
         sender
             .try_send(Request {
                 user_id,

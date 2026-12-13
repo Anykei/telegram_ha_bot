@@ -315,7 +315,7 @@ async fn polling_delivers_both_interfaces_and_advances_past_invalid_updates() ->
         ],
         vec![json!({"update_id":17,"message":message})],
     ]);
-    let mut listener = transport::listener(fake.bot.clone(), || {});
+    let mut listener = transport::listener(fake.bot.clone(), Arc::default(), || {});
     let stop = listener.stop_token();
     let updates = listener.as_stream();
     futures_util::pin_mut!(updates);
@@ -335,6 +335,17 @@ async fn polling_delivers_both_interfaces_and_advances_past_invalid_updates() ->
         matches!(&received[1], UpdateKind::CallbackQuery(q) if is_widget(q) && q.data.as_deref() == Some("opaque-key"))
     );
     assert!(matches!(&received[2], UpdateKind::Message(m) if m.text() == Some("/start")));
+    let denied = json!({"widget_query_id":"invalid","data":"{\"denied\":true}"});
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !fake
+            .calls()
+            .iter()
+            .any(|(method, body)| method == "answerWidgetQuery" && body == &denied)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
     stop.stop();
     assert!(
         tokio::time::timeout(std::time::Duration::from_secs(1), updates.next())
@@ -354,10 +365,6 @@ async fn polling_delivers_both_interfaces_and_advances_past_invalid_updates() ->
         polls[1].1["allowed_updates"],
         json!(["message", "callback_query", "widget_query"])
     );
-    assert!(calls
-        .iter()
-        .any(|(method, body)| method == "answerWidgetQuery"
-            && body == &json!({"widget_query_id":"invalid","data":"{\"denied\":true}"})));
     Ok(())
 }
 
@@ -629,6 +636,7 @@ async fn widget_capacity_rejection_keeps_the_same_action_retryable() -> Result<(
             query(&session, key),
             config.clone(),
             dialogue.clone(),
+            None,
         )
     };
     db::user::with_test_admission_capacity(1, async {
@@ -745,6 +753,7 @@ async fn widget_ack_stays_responsive_during_widget_edit_and_classic_fallback() -
                     query(&initial, &tap_key(&initial)?),
                     config.clone(),
                     dialogue.clone(),
+                    None,
                 ),
             )
             .await
@@ -788,7 +797,8 @@ async fn widget_ack_stays_responsive_during_widget_edit_and_classic_fallback() -
             query(&current, &tap_key(&current)?)
         };
         db::user::with_test_admission_capacity(2, async {
-            handlers::handle_callback(tap_bot.bot.clone(), fresh, config.clone(), dialogue).await?;
+            handlers::handle_callback(tap_bot.bot.clone(), fresh, config.clone(), dialogue, None)
+                .await?;
             tokio::time::timeout(Duration::from_secs(3), db::wait_admission_tasks()).await?;
             anyhow::Ok(())
         })
@@ -798,6 +808,90 @@ async fn widget_ack_stays_responsive_during_widget_edit_and_classic_fallback() -
             ["light:turn_on:light.living"]
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_widget_deadline_keeps_climate_and_current_view_untouched() -> Result<()> {
+    use crate::core::climate_control::{TemperatureCommand, TemperatureEnqueueExpired};
+
+    let (config, ha) = config().await?;
+    db::devices::sync_device(
+        "climate.living",
+        "living",
+        "Термостат",
+        "climate",
+        &config.db,
+    )
+    .await?;
+    ha.states
+        .lock()
+        .unwrap()
+        .insert("climate.living".into(), "heat".into());
+    ha.attributes.lock().unwrap().insert(
+        "climate.living".into(),
+        crate::ha::models::EntityAttributes {
+            temperature: Some(22.0),
+            target_temp_step: Some(0.5),
+            min_temp: Some(16.0),
+            max_temp: Some(30.0),
+            ..Default::default()
+        },
+    );
+    let fake = FakeTelegram::new().await?;
+    let original = publish(
+        &fake,
+        &config,
+        Payload::Control(ControlPayload::DeviceControl { room: 1, device: 2 }),
+    )
+    .await?;
+    assert!(original.pages[original.index].slider.is_some());
+    let navigation = config.begin_view_update(1);
+    fake.clear();
+    let dialogue = handlers::MyDialogue::new(
+        teloxide::dispatching::dialogue::InMemStorage::new(),
+        ChatId(1),
+    );
+    let expired = Instant::now();
+    handlers::handle_callback(
+        fake.bot.clone(),
+        query(&original, "s22500"),
+        config.clone(),
+        dialogue,
+        Some(expired),
+    )
+    .await?;
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "answerWidgetQuery");
+    assert_eq!(
+        serde_json::from_str::<Value>(calls[0].1["data"].as_str().unwrap())?,
+        json!({"busy":true})
+    );
+    let current = config.html_ui.sessions.get(&1).unwrap().clone();
+    assert_eq!(
+        current.pages[current.index].seq,
+        original.pages[original.index].seq
+    );
+    assert!(!current.claimed);
+    assert!(!navigation.is_cancelled());
+    config.finish_view_update(1, &navigation);
+
+    let rejection = config
+        .climate_controls
+        .enqueue_before(
+            config.clone(),
+            1,
+            2,
+            TemperatureCommand::Step(1),
+            Some(expired),
+        )
+        .await
+        .err()
+        .context("expired climate requests must be refused")?;
+    assert!(rejection.is::<TemperatureEnqueueExpired>());
+    config.climate_controls.shutdown().await?;
+    assert!(ha.calls.lock().unwrap().is_empty());
     Ok(())
 }
 
@@ -847,6 +941,7 @@ async fn queued_widget_climate_receipt_survives_ack_failure_and_navigation() -> 
             query(&session, "s22500"),
             config.clone(),
             dialogue,
+            Some(Instant::now() + WIDGET_ACK_PREPARATION_BUDGET),
         )
         .await?;
         tokio::time::timeout(
@@ -1464,6 +1559,7 @@ async fn widget_callback_is_acknowledged_once_before_result_delivery() -> Result
         query(&session, "read"),
         config.clone(),
         dialogue,
+        None,
     )
     .await?;
     assert_eq!(fake.calls()[0].0, "answerWidgetQuery");

@@ -1,5 +1,7 @@
 //! HTML is a presentation adapter for existing routes, not a second command engine.
 pub(crate) mod chart_export;
+#[cfg(test)]
+mod ingress_tests;
 pub(crate) mod media_pending;
 mod origin;
 pub(crate) mod pending;
@@ -41,7 +43,7 @@ const GRAPH_HTML: &str = include_str!("../../../ui/widgets/dist/graph.html");
 const RANGE_HTML: &str = include_str!("../../../ui/widgets/dist/range.html");
 const TEMPERATURE_HTML: &str = include_str!("../../../ui/widgets/dist/temperature.html");
 // Leave room for the Bot API's eight-second acknowledgement request.
-const WIDGET_ACK_PREPARATION_BUDGET: Duration = Duration::from_secs(5);
+pub(super) const WIDGET_ACK_PREPARATION_BUDGET: Duration = Duration::from_secs(5);
 static SEQUENCE: AtomicU64 = AtomicU64::new(1);
 fn sequence() -> u64 {
     SEQUENCE.fetch_add(1, Ordering::Relaxed)
@@ -117,6 +119,7 @@ pub struct HtmlUi {
     ranges: DashMap<u64, range::Draft>,
     pub(crate) pending: pending::PendingCommands,
     pub(crate) media: media_pending::Registry,
+    pub(crate) ingress: Arc<transport::WidgetIngress>,
 }
 impl HtmlUi {
     pub fn new(enabled: bool) -> Self {
@@ -247,7 +250,7 @@ pub async fn reject(bot: &Bot, query: &CallbackQuery, text: &str) -> Result<()> 
     answer(bot, query, if is_widget(query) { "denied" } else { text }).await
 }
 pub fn is_widget(query: &CallbackQuery) -> bool {
-    query.chat_instance == "html-transport" && query.id.0.starts_with("html:")
+    transport::is_widget(query)
 }
 pub async fn answer(bot: &Bot, query: &CallbackQuery, text: &str) -> Result<()> {
     if is_widget(query) {
@@ -521,7 +524,7 @@ pub(super) struct AcceptedWidgetCallback {
     pub temperature: Option<handlers::QueuedCallbackTemperature>,
 }
 
-async fn answer_widget_retry(bot: &Bot, query: &CallbackQuery) -> Result<()> {
+pub(super) async fn answer_widget_retry(bot: &Bot, query: &CallbackQuery) -> Result<()> {
     transport::call(
         bot,
         "answerWidgetQuery",
@@ -653,8 +656,15 @@ async fn accept_widget_refresh(
     query: &CallbackQuery,
     config: &Arc<AppConfig>,
     snapshot: &WidgetSession,
+    deadline: Instant,
 ) -> Result<Option<AcceptedWidgetCallback>> {
-    let Some(slots) = handlers::CallbackSlots::reserve_view() else {
+    let slots = handlers::CallbackSlots::reserve_view();
+    if Instant::now() >= deadline {
+        drop(slots);
+        answer_widget_retry(bot, query).await?;
+        return Ok(None);
+    }
+    let Some(slots) = slots else {
         answer_widget_busy(bot, query, snapshot, "control.busy").await?;
         return Ok(None);
     };
@@ -677,7 +687,7 @@ pub async fn resolve(
     query: &CallbackQuery,
     config: &Arc<AppConfig>,
 ) -> Result<Option<String>> {
-    Ok(resolve_for_callback(bot, query, config)
+    Ok(resolve_for_callback(bot, query, config, None)
         .await?
         .map(|accepted| accepted.payload.to_string()))
 }
@@ -686,8 +696,14 @@ pub(super) async fn resolve_for_callback(
     bot: &Bot,
     query: &CallbackQuery,
     config: &Arc<AppConfig>,
+    deadline: Option<Instant>,
 ) -> Result<Option<AcceptedWidgetCallback>> {
-    let deadline = Instant::now() + WIDGET_ACK_PREPARATION_BUDGET;
+    let deadline = deadline.unwrap_or_else(|| Instant::now() + WIDGET_ACK_PREPARATION_BUDGET);
+    let expired = || Instant::now() >= deadline;
+    if expired() {
+        answer_widget_retry(bot, query).await?;
+        return Ok(None);
+    }
     let user = query.from.id.0;
     let Some(message) = query.message.as_ref() else {
         answer(bot, query, "denied").await?;
@@ -728,10 +744,13 @@ pub(super) async fn resolve_for_callback(
         )
     })
     .await;
-    let Ok(Ok(allowed)) = allowed else {
-        drop(guard);
-        answer_widget_retry(bot, query).await?;
-        return Ok(None);
+    let allowed = match allowed {
+        Ok(Ok(allowed)) if !expired() => allowed,
+        _ => {
+            drop(guard);
+            answer_widget_retry(bot, query).await?;
+            return Ok(None);
+        }
     };
     if !allowed {
         answer(bot, query, "denied").await?;
@@ -755,7 +774,7 @@ pub(super) async fn resolve_for_callback(
     let refresh_input =
         parts[2] == "read" && snapshot.view.next_state.is_some() && !snapshot.claimed;
     if parts[2] == "read" && !refresh_input {
-        let accepted = accept_widget_refresh(bot, query, config, &snapshot).await?;
+        let accepted = accept_widget_refresh(bot, query, config, &snapshot, deadline).await?;
         drop(guard);
         if accepted.is_some() {
             config
@@ -790,7 +809,7 @@ pub(super) async fn resolve_for_callback(
         let mut page = snapshot.pages[index].clone();
         page.seq = sequence();
         // Answer contains the same bounded page; no unrelated backend action is executed.
-        if page.json().is_err() {
+        if page.json().is_err() || expired() {
             drop(guard);
             answer_widget_retry(bot, query).await?;
             return Ok(None);
@@ -832,7 +851,7 @@ pub(super) async fn resolve_for_callback(
             .media
             .blocks(user, &snapshot.generation, &target)
     }) {
-        return accept_widget_refresh(bot, query, config, &snapshot).await;
+        return accept_widget_refresh(bot, query, config, &snapshot, deadline).await;
     }
     if let Payload::Control(super::router::ControlPayload::QuickAction { device, cmd, .. }) = action
     {
@@ -843,10 +862,17 @@ pub(super) async fn resolve_for_callback(
                 .blocks(user, *device, &snapshot.generation)
         {
             // A refreshed revision must not turn a still-pending command into a new write.
-            return accept_widget_refresh(bot, query, config, &snapshot).await;
+            return accept_widget_refresh(bot, query, config, &snapshot, deadline).await;
         }
     }
-    let Some(slots) = handlers::CallbackSlots::reserve(action) else {
+    let slots = handlers::CallbackSlots::reserve(action);
+    if expired() {
+        drop(slots);
+        drop(guard);
+        answer_widget_retry(bot, query).await?;
+        return Ok(None);
+    }
+    let Some(slots) = slots else {
         answer_widget_busy(bot, query, &snapshot, "control.busy").await?;
         return Ok(None);
     };
@@ -854,17 +880,23 @@ pub(super) async fn resolve_for_callback(
     // so a timeout during validation cannot lose an accepted receipt.
     let temperature = match timeout_at(
         deadline,
-        handlers::enqueue_callback_temperature(config, user, action),
+        handlers::enqueue_callback_temperature(config, user, action, Some(deadline)),
     )
     .await
     {
-        Ok(Ok(request)) => request,
-        Ok(Err(_)) => {
+        // A successful queue handoff owns a real effect, even if its ACK
+        // starts just after the deadline check in the climate worker registry.
+        Ok(Ok(Some(request))) => Some(request),
+        Ok(Ok(None)) if !expired() => None,
+        Ok(Err(error))
+            if !expired()
+                && !error.is::<crate::core::climate_control::TemperatureEnqueueExpired>() =>
+        {
             drop(slots);
             answer_widget_busy(bot, query, &snapshot, "climate.busy").await?;
             return Ok(None);
         }
-        Err(_) => {
+        _ => {
             drop(slots);
             drop(guard);
             answer_widget_retry(bot, query).await?;

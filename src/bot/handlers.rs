@@ -1113,6 +1113,7 @@ pub(super) async fn enqueue_callback_temperature(
     config: &Arc<AppConfig>,
     user_id: u64,
     payload: &Payload,
+    deadline: Option<tokio::time::Instant>,
 ) -> Result<Option<QueuedCallbackTemperature>> {
     let Some((room, device, command)) = payload.temperature_command() else {
         return Ok(None);
@@ -1134,7 +1135,7 @@ pub(super) async fn enqueue_callback_temperature(
         },
         config
             .climate_controls
-            .enqueue(config.clone(), user_id, device, command),
+            .enqueue_before(config.clone(), user_id, device, command, deadline),
     )
     .await?;
     Ok(Some(QueuedCallbackTemperature {
@@ -1311,7 +1312,7 @@ async fn accept_classic_callback(
     if !claimed {
         return Err(Ignore);
     }
-    let temperature = enqueue_callback_temperature(config, user, payload)
+    let temperature = enqueue_callback_temperature(config, user, payload, None)
         .await
         .map_err(|_| ClimateBusy)?;
     Ok((slots, temperature))
@@ -1323,11 +1324,14 @@ pub async fn handle_callback(
     q: CallbackQuery,
     config: Arc<AppConfig>,
     dialogue: MyDialogue,
+    widget_deadline: Option<tokio::time::Instant>,
 ) -> Result<()> {
     let user_id = q.from.id.0;
     let widget = super::html_ui::is_widget(&q);
     let (payload, slots, widget_update, temperature_request) = if widget {
-        let Some(accepted) = super::html_ui::resolve_for_callback(&bot, &q, &config).await? else {
+        let Some(accepted) =
+            super::html_ui::resolve_for_callback(&bot, &q, &config, widget_deadline).await?
+        else {
             return Ok(());
         };
         (

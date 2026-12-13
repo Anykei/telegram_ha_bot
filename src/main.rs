@@ -299,9 +299,10 @@ async fn main() -> Result<()> {
                 log::warn!("Cannot clear Telegram webhook: {error}");
             }
             let config = app_config.clone();
+            let ingress = config.html_ui.ingress.clone();
             dispatcher
                 .try_dispatch_with_listener(
-                    bot::html_ui::transport::listener(_bot.clone(), move || {
+                    bot::html_ui::transport::listener(_bot.clone(), ingress, move || {
                         config.html_ui.disable_widget_updates();
                     }),
                     LoggingErrorHandler::with_custom_text("Telegram update listener error"),

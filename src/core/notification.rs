@@ -1076,7 +1076,7 @@ mod tests {
             "message":{"message_id":42,"date":1,"chat":{"id":42,"type":"private"},"text":"Home"}}),
         )?;
         let dialogue = MyDialogue::new(InMemStorage::<State>::new(), ChatId(42));
-        let nav = tokio::spawn(handle_callback(bot, q, config.clone(), dialogue));
+        let nav = tokio::spawn(handle_callback(bot, q, config.clone(), dialogue, None));
         tokio::time::timeout(Duration::from_secs(3), nav_started.notified()).await?;
 
         let (events, rx) = mpsc::channel(1);
