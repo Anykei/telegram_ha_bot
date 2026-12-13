@@ -1,6 +1,7 @@
-FROM lukemathwalker/cargo-chef:latest-rust-1.87-slim-bookworm AS chef
-# Pin the validated release toolchain; CI also follows the latest stable Rust.
-RUN rustup toolchain install 1.99.1 --profile minimal && rustup default 1.99.1
+# Debian DSA-6684-1 fixes CVE-2026-144456 in libavformat.
+ARG FFMPEG_MIN_VERSION=7:7.1.6-0+deb13u1
+
+FROM lukemathwalker/cargo-chef:0.1.78-rust-1.99.1-slim-trixie@sha256:c7b109b68df2196f7a8e5f370c4dfd5e4b5b98151f56c2a728887610dc8d1632 AS chef
 WORKDIR /app
 
 FROM chef AS planner
@@ -9,6 +10,7 @@ RUN cargo chef prepare --recipe-path recipe.json
 
 # --- ЭТАП 2: Builder (Сборка) ---
 FROM chef AS builder
+ARG FFMPEG_MIN_VERSION
 COPY --from=planner /app/recipe.json recipe.json
 COPY --from=planner /app/vendor vendor
 
@@ -29,6 +31,7 @@ RUN apt-get update && apt-get install -y \
     libpostproc-dev \
     libswscale-dev \
     libswresample-dev \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libavformat-dev)" ge "$FFMPEG_MIN_VERSION" \
     && rm -rf /var/lib/apt/lists/*
 
 # Сборка кэша зависимостей
@@ -39,27 +42,29 @@ COPY . .
 RUN cargo build --locked --release --bin telegram_ha_bot
 
 # --- ЭТАП 3: Runtime (Финальный образ) ---
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
+ARG FFMPEG_MIN_VERSION
 
 # 1. Устанавливаем tini и системные библиотеки
 # 2. Очищаем кэш apt сразу после установки
 RUN apt-get update && apt-get install -y \
     tini \
     ca-certificates \
-    libssl3 \
+    libssl3t64 \
     libsqlite3-0 \
     libfreetype6 \
     libfontconfig1 \
-    libavformat59 \
-    libavcodec59 \
-    libavutil57 \
-    libavfilter8 \
-    libavdevice59 \
-    libpostproc56 \
-    libswscale6 \
-    libswresample4 \
+    libavformat61 \
+    libavcodec61 \
+    libavutil59 \
+    libavfilter10 \
+    libavdevice61 \
+    libpostproc58 \
+    libswscale8 \
+    libswresample5 \
     libc6-dev \
     fonts-dejavu \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libavformat61)" ge "$FFMPEG_MIN_VERSION" \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
