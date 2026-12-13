@@ -1829,7 +1829,8 @@ fn tmp_segment_path(final_path: &Path) -> PathBuf {
     }
 }
 
-pub(crate) fn recording_file_path(config: &AppConfig, file_path: &str) -> PathBuf {
+#[cfg(test)]
+fn recording_file_path(config: &AppConfig, file_path: &str) -> PathBuf {
     Path::new(&config.camera_recording_storage_root).join(file_path)
 }
 
