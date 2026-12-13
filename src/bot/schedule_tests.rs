@@ -388,6 +388,70 @@ async fn native_schedule(config: &Arc<AppConfig>, name: &str, minute: i64) -> an
 }
 
 #[tokio::test]
+async fn schedule_dispatcher_drains_a_burst_past_a_busy_target() -> anyhow::Result<()> {
+    use crate::core::{action_groups, action_schedules};
+    use crate::db::action_groups::runs;
+    use chrono::{Local, Timelike};
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    let (config, ha) = setup().await?;
+    let now = Local::now();
+    let minute = (i64::from(now.hour()) * 60 + i64::from(now.minute()) + 100) % 1440;
+    for index in 0..7 {
+        let id = native_schedule(&config, &format!("burst_{index}"), minute).await?;
+        let schedule = db::action_groups::get_action_schedule(id, &config.db)
+            .await?
+            .unwrap();
+        assert!(
+            runs::reserve(
+                &schedule,
+                "test",
+                now.timestamp(),
+                now.timestamp(),
+                &config.db
+            )
+            .await?
+        );
+    }
+    let busy_run = runs::pending(&config.db).await?.remove(0);
+    let busy = action_groups::try_lock_target(&config, busy_run.target()?).unwrap();
+    let cancel = CancellationToken::new();
+    let worker = action_schedules::spawn_action_schedule_worker(config.clone(), cancel.clone());
+
+    let wait_for_sent = async |expected| -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let sent: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM action_schedule_runs WHERE status = 'sent'",
+                )
+                .fetch_one(&config.db)
+                .await?;
+                if sent >= expected {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?
+    };
+    let result = async {
+        wait_for_sent(6).await?;
+        let pending = runs::pending(&config.db).await?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, busy_run.id);
+        drop(busy);
+        wait_for_sent(7).await
+    }
+    .await;
+    cancel.cancel();
+    worker.await?;
+    result?;
+    assert_eq!(ha.calls.lock().unwrap().len(), 7);
+    Ok(())
+}
+
+#[tokio::test]
 async fn slow_schedule_does_not_block_other_minute_or_replay_after_crash() -> anyhow::Result<()> {
     use crate::core::action_schedules::{execute_reserved_at, plan_at};
     use crate::db::action_groups::runs;
