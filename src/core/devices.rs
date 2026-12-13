@@ -20,6 +20,20 @@ pub enum InteractionResult {
     Error { error: String },
 }
 
+fn service_interaction(result: Result<()>, accepted: InteractionResult) -> InteractionResult {
+    match result {
+        Ok(()) => accepted,
+        Err(error) if super::action_results::definitely_not_sent(&error) => {
+            InteractionResult::Rejected {
+                error: "HA connection unavailable / Нет соединения с HA".into(),
+            }
+        }
+        Err(_) => InteractionResult::Error {
+            error: "HA response unavailable / Нет подтверждения HA".into(),
+        },
+    }
+}
+
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum DeviceAction {
@@ -240,31 +254,20 @@ impl SmartEntity for SmartDevice {
                     DeviceAction::SetLevel(v) => {
                         let data = serde_json::json!({ "brightness": v });
                         begin_attempt()?;
-                        return Ok(
-                            if ha
-                                .call_service_with_data(domain, "turn_on", entity_id, data)
-                                .await
-                                .is_ok()
-                            {
-                                InteractionResult::Processed
-                            } else {
-                                InteractionResult::Error {
-                                    error: "Failed to set brightness".into(),
-                                }
-                            },
-                        );
+                        return Ok(service_interaction(
+                            ha.call_service_with_data(domain, "turn_on", entity_id, data)
+                                .await,
+                            InteractionResult::Processed,
+                        ));
                     }
                     _ => return Ok(InteractionResult::RequiresDetail),
                 };
 
                 begin_attempt()?;
-                if ha.call_service(domain, service, entity_id).await.is_ok() {
-                    InteractionResult::Processed
-                } else {
-                    InteractionResult::Error {
-                        error: "HA Service Call Failed".into(),
-                    }
-                }
+                service_interaction(
+                    ha.call_service(domain, service, entity_id).await,
+                    InteractionResult::Processed,
+                )
             }
 
             Self::Climate(_) => match action {
@@ -281,15 +284,11 @@ impl SmartEntity for SmartDevice {
                     }
                     let data = serde_json::json!({"hvac_mode": mode});
                     begin_attempt()?;
-                    match ha
-                        .call_service_with_data("climate", "set_hvac_mode", entity_id, data)
-                        .await
-                    {
-                        Ok(()) => InteractionResult::ProcessedWithDetail,
-                        Err(error) => InteractionResult::Error {
-                            error: error.to_string(),
-                        },
-                    }
+                    service_interaction(
+                        ha.call_service_with_data("climate", "set_hvac_mode", entity_id, data)
+                            .await,
+                        InteractionResult::ProcessedWithDetail,
+                    )
                 }
                 DeviceAction::AdjustTemperature(direction) => {
                     if !matches!(direction, -1 | 1) {
@@ -322,26 +321,18 @@ impl SmartEntity for SmartDevice {
                     }
                     let data = serde_json::json!({ "temperature": tmp });
                     begin_attempt()?;
-                    if ha
-                        .call_service_with_data("climate", "set_temperature", entity_id, data)
-                        .await
-                        .is_ok()
-                    {
-                        InteractionResult::ProcessedWithDetail
-                    } else {
-                        InteractionResult::Error {
-                            error: "Failed to set temperature".into(),
-                        }
-                    }
+                    service_interaction(
+                        ha.call_service_with_data("climate", "set_temperature", entity_id, data)
+                            .await,
+                        InteractionResult::ProcessedWithDetail,
+                    )
                 }
                 DeviceAction::Toggle => {
                     begin_attempt()?;
-                    match ha.call_service("climate", "toggle", entity_id).await {
-                        Ok(()) => InteractionResult::Processed,
-                        Err(error) => InteractionResult::Error {
-                            error: error.to_string(),
-                        },
-                    }
+                    service_interaction(
+                        ha.call_service("climate", "toggle", entity_id).await,
+                        InteractionResult::Processed,
+                    )
                 }
                 _ => InteractionResult::RequiresDetail,
             },
@@ -363,12 +354,10 @@ impl SmartEntity for SmartDevice {
                     return Ok(InteractionResult::RequiresDetail);
                 }
                 begin_attempt()?;
-                match ha.call_service(domain, "toggle", &e.entity_id).await {
-                    Ok(()) => InteractionResult::Processed,
-                    Err(error) => InteractionResult::Error {
-                        error: error.to_string(),
-                    },
-                }
+                service_interaction(
+                    ha.call_service(domain, "toggle", &e.entity_id).await,
+                    InteractionResult::Processed,
+                )
             }
         })
     }
@@ -513,13 +502,13 @@ pub(crate) async fn handle_device_interaction_with_consent(
         }
     };
     if let Some(pending) = pending {
-        pending.finish(
-            config,
-            matches!(
-                res,
-                InteractionResult::Processed | InteractionResult::ProcessedWithDetail
-            ),
-        );
+        match res {
+            InteractionResult::Processed | InteractionResult::ProcessedWithDetail => {
+                pending.finish(config, true);
+            }
+            InteractionResult::Error { .. } => pending.finish(config, false),
+            _ => pending.discard_unsent(config),
+        }
     }
     if matches!(res, InteractionResult::Processed) {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
